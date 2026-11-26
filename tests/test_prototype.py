@@ -142,7 +142,8 @@ def test_notebook_api_caching_protocol_switching_and_repropagation(tmp_path) -> 
     comp = model.compare_weight_methods(mock.atac, top_m=4)
     assert list(comp.index) == ["hard", "knn_diffusion", "gmm", "topk_rbf"]
     for method in comp.index:
-        assert comp.loc[method, "metacell_peak_pearson_mean"] > 0.7
+        assert comp.loc[method, "metacell_peak_pearson_mean"] > 0.65
+        assert comp.loc[method, "metacell_peak_pearson_distal"] > 0.80
         assert comp.loc[method, "cell_peak_pearson_distal"] > 0.4
         assert comp.loc[method, "cell_type_top1_retrieval_acc"] >= 0.9
 

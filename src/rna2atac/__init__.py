@@ -35,11 +35,16 @@ from rna2atac.integrate import (
     evaluate_cross_modal_embedding,
     run_cross_modal_integration_benchmark,
 )
-from rna2atac.intervals import estimate_api_budget, pack_peaks_into_intervals, parse_peaks
-from rna2atac.metacells import build_metacells, compute_soft_weights
-from rna2atac.mock_data import generate_mock_multiome
+from rna2atac.intervals import (
+    PackedWindow,
+    estimate_api_budget,
+    pack_peaks_into_intervals,
+    parse_peaks,
+)
+from rna2atac.metacells import MetacellResult, build_metacells, compute_soft_weights
+from rna2atac.mock_data import MockMultiomeData, generate_mock_multiome
 from rna2atac.pipeline import PipelineResult, repropagate_with_method, run_rna2atac_pipeline
-from rna2atac.prep import prepare_rna_anndata
+from rna2atac.prep import PreparedRNA, prepare_rna_anndata
 from rna2atac.propagate import propagate_to_single_cells
 
 __version__ = "0.1.0"
@@ -49,9 +54,13 @@ __all__ = [
     "AlphaGenome2Predictor",
     "IntegrationResult",
     "MetacellPredictionResult",
+    "MetacellResult",
     "MockAlphaGenome2Predictor",
+    "MockMultiomeData",
     "MultiomeDataset",
+    "PackedWindow",
     "PipelineResult",
+    "PreparedRNA",
     "annotate_pbmc_cell_types",
     "build_metacells",
     "build_wknn_transition_matrix",

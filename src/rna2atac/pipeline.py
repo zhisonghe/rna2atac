@@ -1,4 +1,4 @@
-"""End-to-end orchestration pipeline for RNA -> Metacell -> AG2 SC_ATAC -> Single-cell ATAC."""
+"""End-to-end functional pipeline helpers wrapping `RNA2ATAC`."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from alphagenome.models.v2 import dna_client
 from rna2atac.ag2_client import (
     AlphaGenome2Predictor,
     BaseATACPredictor,
+    MetacellPredictionResult,
     PeakAggMethod,
     ProtocolChoice,
 )
@@ -43,6 +44,7 @@ class PipelineResult:
     windows: list[PackedWindow]
     budget: dict[str, int | float]
     pred_atac: ad.AnnData | None
+    metacell_predictions: MetacellPredictionResult | None = None
 
 
 def run_rna2atac_pipeline(
@@ -61,10 +63,13 @@ def run_rna2atac_pipeline(
     weight_method: WeightMethod = "knn_diffusion",
     top_m: int | None = 4,
     diffusion_steps: int = 3,
+    rbf_temperature: float = 1.0,
     propagation_scale: PropagationScale = "linear",
     window_length: int = dna_client.SEQUENCE_LENGTH_1MB,
     edge_margin: int = 32_768,
     cache_dir: str | Path | None = None,
+    max_workers: int = 1,
+    show_progress: bool = True,
     dry_run: bool = False,
     seed: int = 42,
 ) -> PipelineResult:
@@ -86,6 +91,7 @@ def run_rna2atac_pipeline(
         weight_method=weight_method,
         top_m=top_m,
         diffusion_steps=diffusion_steps,
+        rbf_temperature=rbf_temperature,
         seed=seed,
     )
     windows = pack_peaks_into_intervals(
@@ -103,6 +109,7 @@ def run_rna2atac_pipeline(
             windows=windows,
             budget=budget,
             pred_atac=None,
+            metacell_predictions=None,
         )
 
     active_predictor = predictor or AlphaGenome2Predictor(
@@ -110,12 +117,15 @@ def run_rna2atac_pipeline(
         peak_agg=peak_agg,
         cache_dir=cache_dir,
     )
-    metacell_atac = active_predictor.predict_metacell_peaks(
+    mc_preds = active_predictor.predict_metacell_peaks_all_channels(
         conditioning_adatas=metacells.conditioning_adatas,
         metacell_names=metacells.metacell_names,
         windows=windows,
         peaks_df=peaks_df,
+        show_progress=show_progress,
+        max_workers=max_workers,
     )
+    metacell_atac = mc_preds.select_protocol(protocol)
     pred_atac = propagate_to_single_cells(
         metacell_atac=metacell_atac,
         weights=metacells.weights,
@@ -124,7 +134,7 @@ def run_rna2atac_pipeline(
         metacell_names=metacells.metacell_names,
         metacell_labels=metacells.labels,
         scale=propagation_scale,
-        protocol=str(active_predictor.protocol),
+        protocol=str(protocol),
         weight_method=weight_method,
     )
     return PipelineResult(
@@ -134,6 +144,7 @@ def run_rna2atac_pipeline(
         windows=windows,
         budget=budget,
         pred_atac=pred_atac,
+        metacell_predictions=mc_preds,
     )
 
 
@@ -145,13 +156,18 @@ def repropagate_with_method(
     diffusion_steps: int = 3,
     rbf_temperature: float = 1.0,
     propagation_scale: PropagationScale = "linear",
+    protocol: ProtocolChoice | str | None = None,
     seed: int = 42,
 ) -> ad.AnnData:
-    """Swap the soft-clustering weight scheme using cached metacell ATAC with 0 extra API calls."""
+    """Swap soft-clustering weights (and optionally protocol) using cached metacell ATAC (0 API calls)."""
     if result.pred_atac is None:
         raise ValueError("Cannot repropagate a dry_run PipelineResult.")
-    mc_atac = result.pred_atac.uns["rna2atac"]["metacell_atac"]
-    protocol = result.pred_atac.uns["rna2atac"]["protocol"]
+    if protocol is not None and result.metacell_predictions is not None:
+        mc_atac = result.metacell_predictions.select_protocol(protocol)
+        active_proto = str(protocol)
+    else:
+        mc_atac = result.pred_atac.uns["rna2atac"]["metacell_atac"]
+        active_proto = result.pred_atac.uns["rna2atac"]["protocol"]
     new_weights = compute_soft_weights(
         result.prepared_rna.analysis_adata,
         labels=result.metacells.labels,
@@ -171,6 +187,6 @@ def repropagate_with_method(
         metacell_names=result.metacells.metacell_names,
         metacell_labels=result.metacells.labels,
         scale=propagation_scale,
-        protocol=protocol,
+        protocol=active_proto,
         weight_method=weight_method,
     )

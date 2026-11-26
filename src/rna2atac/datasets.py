@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,18 +86,22 @@ def download_10x_pbmc_h5(
     if dest.exists() and not force:
         return dest
 
-    tmp = dest.with_suffix(".h5.part")
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.part")
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Mozilla/5.0 (compatible; rna2atac/0.1; +https://10xgenomics.com)"},
     )
-    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as fout:
-        while True:
-            chunk = resp.read(1024 * 1024)
-            if not chunk:
-                break
-            fout.write(chunk)
-    tmp.replace(dest)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as fout:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                fout.write(chunk)
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     return dest
 
 
@@ -215,25 +220,36 @@ def load_10x_multiome_pbmc(
     *,
     min_rna_counts: int = 500,
     max_rna_counts: int = 25_000,
+    max_pct_mt: float = 20.0,
     min_atac_counts: int = 500,
     max_atac_counts: int = 100_000,
     annotate_cell_types: bool = True,
 ) -> MultiomeDataset:
-    """Download (if needed), load, QC-filter, and optionally annotate 10x Multiome PBMC."""
+    """Download (if needed), load, QC-filter (counts + %MT), and optionally annotate PBMC."""
     h5_path = download_10x_pbmc_h5(variant=variant, data_dir=data_dir)
     ds = read_10x_multiome_h5(h5_path)
 
-    rna_counts = np.asarray(ds.rna.X.sum(axis=1)).ravel()
-    atac_counts = np.asarray(ds.atac.X.sum(axis=1)).ravel()
+    rna_counts = np.asarray(ds.rna.X.sum(axis=1)).ravel().astype(np.float64)
+    atac_counts = np.asarray(ds.atac.X.sum(axis=1)).ravel().astype(np.float64)
+    if "gene_symbol" in ds.rna.var.columns:
+        mt_mask = ds.rna.var["gene_symbol"].astype(str).str.upper().str.startswith("MT-").to_numpy()
+        mt_counts = np.asarray(ds.rna.X[:, mt_mask].sum(axis=1)).ravel().astype(np.float64) if np.any(mt_mask) else np.zeros_like(rna_counts)
+        pct_mt = 100.0 * mt_counts / np.maximum(rna_counts, 1.0)
+    else:
+        pct_mt = np.zeros_like(rna_counts)
+
     keep = (
         (rna_counts >= min_rna_counts)
         & (rna_counts <= max_rna_counts)
+        & (pct_mt <= max_pct_mt)
         & (atac_counts >= min_atac_counts)
         & (atac_counts <= max_atac_counts)
     )
     keep_idx = np.flatnonzero(keep)
     rna = ds.rna[keep_idx].copy()
     atac = ds.atac[keep_idx].copy()
+    rna.obs["pct_counts_mt"] = pct_mt[keep_idx]
+    atac.obs["pct_counts_mt"] = pct_mt[keep_idx]
 
     if annotate_cell_types:
         labels = annotate_pbmc_cell_types(rna)

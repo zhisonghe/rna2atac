@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import anndata as ad
@@ -24,7 +25,6 @@ def _extract_raw_csr(adata: ad.AnnData, counts_layer: str | None) -> sp.csr_matr
     x = adata.layers[counts_layer] if counts_layer is not None else adata.X
     csr = x.tocsr().copy() if sp.issparse(x) else sp.csr_matrix(x)
 
-    # Validate integer-valued counts (allow float matrices storing whole UMI counts).
     if not np.issubdtype(csr.dtype, np.integer):
         if csr.nnz > 0 and not np.allclose(csr.data, np.round(csr.data), atol=1e-4):
             raise ValueError(
@@ -55,12 +55,25 @@ def _resolve_ensembl_ids(
     seen: set[str] = set()
     kept_ids: list[str] = []
     kept_indices: list[int] = []
+    n_duplicates = 0
     for idx, gid in enumerate(raw_ids):
         cleaned = gene_counts_condition.clean_gene_id(gid)
-        if gene_counts_condition.is_valid_ensembl_id(cleaned) and cleaned not in seen:
-            seen.add(cleaned)
-            kept_ids.append(cleaned)
-            kept_indices.append(idx)
+        if not gene_counts_condition.is_valid_ensembl_id(cleaned):
+            continue
+        if cleaned in seen:
+            n_duplicates += 1
+            continue
+        seen.add(cleaned)
+        kept_ids.append(cleaned)
+        kept_indices.append(idx)
+
+    if n_duplicates > 0:
+        warnings.warn(
+            f"Dropped {n_duplicates} duplicate Ensembl gene ID(s) after stripping version suffixes "
+            "(kept first occurrence).",
+            UserWarning,
+            stacklevel=3,
+        )
 
     if not kept_ids:
         raise ValueError(
@@ -95,8 +108,6 @@ def prepare_rna_anndata(
     csr = csr[:, gene_idx].tocsr()
     csr.eliminate_zeros()
 
-    # Keep only cells with >= min_genes_per_cell nonzero Ensembl genes
-    # (AG2 requires every conditioning cell to have > 0 non-zero genes).
     nnz_per_cell = np.diff(csr.indptr)
     min_req = max(1, int(min_genes_per_cell))
     cell_mask = nnz_per_cell >= min_req
@@ -113,7 +124,12 @@ def prepare_rna_anndata(
 
     raw_counts_adata = ad.AnnData(X=csr, obs=obs.copy(), var=var.copy())
 
-    # Build analysis copy for PCA + kNN graph.
+    if raw_counts_adata.n_obs < 3 or raw_counts_adata.n_vars < 3:
+        raise ValueError(
+            f"Need at least 3 cells and 3 valid Ensembl genes for PCA/clustering, "
+            f"got shape {raw_counts_adata.shape}."
+        )
+
     analysis = raw_counts_adata.copy()
     analysis.X = analysis.X.astype(np.float32)
     sc.pp.normalize_total(analysis, target_sum=1e4)
@@ -135,13 +151,15 @@ def prepare_rna_anndata(
     if not use_hvg:
         analysis.var["highly_variable"] = True
 
-    max_pcs = min(n_pcs, analysis.n_obs - 1, int(analysis.var["highly_variable"].sum()) - 1)
+    n_hvg_actual = int(analysis.var["highly_variable"].sum())
+    max_pcs = min(n_pcs, analysis.n_obs - 1, n_hvg_actual - 1)
     max_pcs = max(2, max_pcs)
+    solver = "arpack" if min(analysis.n_obs, n_hvg_actual) > max_pcs + 2 else "full"
     sc.tl.pca(
         analysis,
         n_comps=max_pcs,
         mask_var="highly_variable",
-        svd_solver="arpack" if analysis.n_obs > max_pcs + 2 else "full",
+        svd_solver=solver,
         random_state=random_state,
     )
     eff_neighbors = min(n_neighbors, max(2, analysis.n_obs - 1))

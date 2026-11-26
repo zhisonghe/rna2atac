@@ -4,16 +4,25 @@ version = "0.1.0"
 description = "Prototype for predicting single-cell ATAC-seq profiles from scRNA-seq via AlphaGenome 2 API for cross-modal integration"
 requires-python = ">=3.11,<3.13"
 dependencies = [
-    "alphagenome>=0.6.0",
+    "alphagenome>=2.0.0",
     "anndata>=0.10.9",
+    "h5py>=3.10.0",
     "igraph>=0.11.6",
     "leidenalg>=0.10.2",
     "numpy>=1.26.0",
     "pandas>=2.2.0",
+    "pyarrow>=15.0.0",
     "python-dotenv>=1.0.1",
     "scanpy>=1.10.3",
     "scikit-learn>=1.5.0",
     "scipy>=1.13.0",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+notebooks = [
+    "ipykernel>=6.29.0",
+    "matplotlib>=3.8.0",
 ]
 
 [project.scripts]

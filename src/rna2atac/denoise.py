@@ -36,9 +36,8 @@ def compute_atac_lsi_embedding(
         keep = np.arange(x.shape[1])
     x = x[:, keep]
 
-    # Log-TF-IDF (Signac formula: log1p(TF * IDF * 1e4)).
     row_sums = np.asarray(x.sum(axis=1)).ravel()
-    inv_row = np.where(row_sums > 0, 1.0 / row_sums, 0.0)
+    inv_row = np.divide(1.0, row_sums, out=np.zeros_like(row_sums, dtype=np.float64), where=row_sums > 0)
     tf = sp.diags(inv_row) @ x
     df = np.asarray((x > 0).sum(axis=0)).ravel()
     idf = np.log1p(n_cells / np.maximum(df, 1.0))
@@ -50,13 +49,13 @@ def compute_atac_lsi_embedding(
     svd = TruncatedSVD(n_components=k_svd, random_state=seed)
     lsi = svd.fit_transform(tfidf)
 
-    # Drop LSI component 1 if strongly correlated with sequencing depth (standard scATAC practice).
+    # Drop LSI component 1 if strongly correlated with sequencing depth; otherwise cap at n_components.
     if drop_first_component and lsi.shape[1] > 2 and np.std(row_sums) > 1e-8:
         corr = abs(float(np.corrcoef(lsi[:, 0], np.log1p(row_sums))[0, 1]))
         if corr >= depth_corr_threshold:
             lsi = lsi[:, 1:]
+    lsi = lsi[:, :n_components]
 
-    # L2-normalize cell embeddings so cosine & Euclidean neighborhoods align cleanly.
     norms = np.linalg.norm(lsi, axis=1, keepdims=True)
     return lsi / np.maximum(norms, 1e-9)
 
@@ -75,13 +74,13 @@ def build_wknn_transition_matrix(
 
     Args:
       embedding: Cell embedding matrix (N x D), e.g., ATAC LSI coordinates.
-      k: Number of nearest neighbors per cell.
+      k: Number of nearest neighbors per cell (excluding self).
       kernel:
         - `"gaussian"`: Adaptive local-bandwidth Gaussian kernel
           `exp(-(d / sigma_i)^2)` where `sigma_i` is the distance to the `ka`-th
           nearest neighbor (MAGIC / CellMapper style).
-        - `"jaccard"`: Shared-nearest-neighbor (SNN) Jaccard overlap kernel
-          (HNOCA-tools / CellMapper style).
+        - `"jaccard"`: Shared-nearest-neighbor (SNN) Jaccard overlap kernel with self
+          included in neighborhoods (Seurat / HNOCA-tools / CellMapper style).
       ka: Adaptive bandwidth neighbor rank for `"gaussian"` (defaults to `max(3, k // 3)`).
       metric: Distance metric for neighbor search (`"cosine"` or `"euclidean"`).
       symmetric: Symmetrize affinity matrix `0.5 * (W + W.T)` before row normalization.
@@ -94,28 +93,41 @@ def build_wknn_transition_matrix(
     nn = NearestNeighbors(n_neighbors=k_eff + 1, metric=metric).fit(emb)
     dists, indices = nn.kneighbors(emb)
 
-    # Drop self (position 0) for kernel calculation, then optionally add self-weight cleanly.
-    nbr_idx = indices[:, 1:]
-    nbr_dist = np.maximum(dists[:, 1:], 0.0)
+    # Explicitly exclude self by index (safe even when duplicate embeddings exist).
+    nbr_idx = np.empty((n, k_eff), dtype=np.int64)
+    nbr_dist = np.empty((n, k_eff), dtype=np.float64)
+    for i in range(n):
+        row_i = indices[i]
+        row_d = dists[i]
+        not_self = row_i != i
+        if np.sum(not_self) >= k_eff:
+            nbr_idx[i] = row_i[not_self][:k_eff]
+            nbr_dist[i] = np.maximum(row_d[not_self][:k_eff], 0.0)
+        else:
+            nbr_idx[i] = row_i[1 : k_eff + 1]
+            nbr_dist[i] = np.maximum(row_d[1 : k_eff + 1], 0.0)
 
     rows = np.repeat(np.arange(n, dtype=np.int64), k_eff)
-    cols = nbr_idx.ravel().astype(np.int64)
+    cols = nbr_idx.ravel()
 
     if kernel == "gaussian":
         ka_eff = min(k_eff - 1, max(1, (ka if ka is not None else max(3, k_eff // 3)) - 1))
         sigma = np.maximum(nbr_dist[:, ka_eff : ka_eff + 1], 1e-6)
         weights = np.exp(-((nbr_dist / sigma) ** 2)).ravel()
         w_mat = sp.csr_matrix((weights, (rows, cols)), shape=(n, n), dtype=np.float64)
+        self_weight = 1.0
     elif kernel == "jaccard":
-        # Binary kNN adjacency A; shared neighbors = A @ A.T; Jaccard = shared / (2k - shared).
+        # Include self in each cell's (k_eff + 1)-neighborhood so mutual neighbors share >= 2 nodes.
         adj = sp.csr_matrix((np.ones(rows.size, dtype=np.float64), (rows, cols)), shape=(n, n))
-        # Evaluate Jaccard on the kNN candidate edges (keeps graph sparse).
+        adj = (adj + sp.eye(n, format="csr", dtype=np.float64)).tocsr()
         shared = (adj @ adj.T).tocsr()
-        # Restrict to edges present in union of kNN graph to keep sparsity controlled.
         union_mask = ((adj + adj.T) > 0).astype(np.float64).tocsr()
         inter = shared.multiply(union_mask).tocoo()
-        jacc = inter.data / np.maximum(2.0 * k_eff - inter.data, 1.0)
+        k_plus_1 = float(k_eff + 1)
+        jacc = inter.data / np.maximum(2.0 * k_plus_1 - inter.data, 1.0)
         w_mat = sp.csr_matrix((jacc, (inter.row, inter.col)), shape=(n, n), dtype=np.float64)
+        # Diagonal of Jaccard(N(i), N(i)) is naturally 1.0; optionally keep or drop self below.
+        self_weight = None
     else:
         raise ValueError(f"Unsupported kernel={kernel!r}. Use 'gaussian' or 'jaccard'.")
 
@@ -123,9 +135,15 @@ def build_wknn_transition_matrix(
         w_mat = 0.5 * (w_mat + w_mat.T)
 
     if include_self:
+        if self_weight is not None:
+            w_mat = w_mat.tolil()
+            w_mat.setdiag(self_weight)
+            w_mat = w_mat.tocsr()
+    else:
         w_mat = w_mat.tolil()
-        w_mat.setdiag(1.0)
+        w_mat.setdiag(0.0)
         w_mat = w_mat.tocsr()
+        w_mat.eliminate_zeros()
 
     row_sums = np.asarray(w_mat.sum(axis=1)).ravel()
     inv = np.where(row_sums > 0, 1.0 / row_sums, 0.0)
@@ -158,24 +176,15 @@ def denoise_atac_wknn(
     ka: int | None = None,
     n_lsi: int = 30,
     drop_first_lsi: bool = True,
+    library_norm: bool = True,
+    target_sum: float = 1e4,
     seed: int = 42,
 ) -> ad.AnnData:
     """Smooth and denoise sparse measured scATAC-seq using ATAC-only weighted-kNN diffusion.
 
-    Args:
-      atac: Target scATAC AnnData (e.g., ENCODE cCRE counts) to denoise.
-      lsi_source_atac: Optional broader scATAC AnnData (e.g., full genome-wide peak matrix)
-        with the same cells used to build a higher-SNR ATAC LSI neighborhood graph.
-        Strictly uses measured ATAC only (zero RNA leakage).
-      k: Number of nearest neighbors in the ATAC LSI graph.
-      n_steps: Number of diffusion steps `t` in `M^t @ X` (`0` returns raw unsmoothed copy).
-      kernel: `"gaussian"` (adaptive-bandwidth Gaussian) or `"jaccard"` (SNN Jaccard).
-      ka: Adaptive bandwidth rank for `"gaussian"`.
-      n_lsi: Number of LSI components for building the ATAC neighborhood graph.
-
-    Returns:
-      New `AnnData` with denoised accessibility in `.X`, original raw matrix in `.layers["raw"]`,
-      ATAC LSI coordinates in `.obsm["X_atac_lsi"]`, and transition matrix in `.obsp["wknn_transition"]`.
+    Library-size normalizes cell counts prior to diffusion (`library_norm=True`) so deeper-
+    sequenced cells do not dominate neighborhood averages. Uses `lsi_source_atac` totals when
+    provided, otherwise `atac` totals. Strictly ATAC-only (zero RNA leakage).
     """
     src = lsi_source_atac if lsi_source_atac is not None else atac
     if src.n_obs != atac.n_obs or not np.array_equal(src.obs_names.to_numpy(), atac.obs_names.to_numpy()):
@@ -196,7 +205,14 @@ def denoise_atac_wknn(
         symmetric=True,
         include_self=True,
     )
-    denoised_x = diffuse_matrix(trans, atac.X, n_steps=n_steps)
+
+    x_in = atac.X.tocsr().astype(np.float64) if sp.issparse(atac.X) else np.asarray(atac.X, dtype=np.float64)
+    if library_norm:
+        totals = np.asarray(src.X.sum(axis=1)).ravel().astype(np.float64)
+        scale = np.divide(target_sum, totals, out=np.zeros_like(totals, dtype=np.float64), where=totals > 0)
+        x_in = sp.diags(scale) @ x_in if sp.issparse(x_in) else x_in * scale[:, None]
+
+    denoised_x = diffuse_matrix(trans, x_in, n_steps=n_steps)
 
     out = ad.AnnData(X=denoised_x, obs=atac.obs.copy(), var=atac.var.copy())
     out.layers["raw"] = atac.X.copy()
@@ -208,6 +224,7 @@ def denoise_atac_wknn(
         "kernel": str(kernel),
         "ka": ka,
         "n_lsi": int(lsi.shape[1]),
+        "library_norm": bool(library_norm),
         "used_external_lsi_source": lsi_source_atac is not None,
     }
     return out

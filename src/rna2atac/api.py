@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Sequence
 
@@ -37,33 +38,7 @@ from rna2atac.propagate import PropagationScale, propagate_to_single_cells
 
 
 class RNA2ATAC:
-    """Interactive notebook-friendly workflow for scRNA-seq -> scATAC-seq prediction via AG2.
-
-    Typical interactive usage in a Jupyter notebook::
-
-        import rna2atac
-
-        model = rna2atac.RNA2ATAC(
-            rna_adata,
-            peaks=peaks_df,
-            counts_layer="counts",
-            protocol="10x_scatac",
-            cache_dir="cache/pbmc",
-        )
-        model.build_metacells(target_k=20, weight_method="knn_diffusion", top_m=4)
-        model.metacell_summary()
-
-        model.pack_windows()
-        model.budget_summary()
-
-        pred_atac = model.predict()
-        model.track_metadata()
-
-        # Switch protocol or soft-clustering method instantaneously (0 extra API calls):
-        pred_10x_all = model.select_protocol("10x_scatac_all")
-        pred_gmm = model.repropagate(weight_method="gmm", top_m=4)
-        model.compare_weight_methods(true_atac)
-    """
+    """Interactive notebook-friendly workflow for scRNA-seq -> scATAC-seq prediction via AG2."""
 
     def __init__(
         self,
@@ -98,6 +73,20 @@ class RNA2ATAC:
         self.cache_dir: Path | None = Path(cache_dir) if cache_dir is not None else None
         self._predictor: BaseATACPredictor | None = predictor
         self.seed: int = seed
+
+        if predictor is not None:
+            if predictor.peak_agg != peak_agg:
+                warnings.warn(
+                    f"Custom predictor has peak_agg={predictor.peak_agg!r}, overriding peak_agg={peak_agg!r}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            if self.cache_dir is not None and predictor.cache_dir != self.cache_dir:
+                warnings.warn(
+                    f"Custom predictor has cache_dir={predictor.cache_dir!r}, overriding cache_dir={self.cache_dir!r}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
         self.metacells: MetacellResult | None = None
         self.windows: list[PackedWindow] | None = None
@@ -136,7 +125,10 @@ class RNA2ATAC:
         diffusion_steps: int = 3,
         rbf_temperature: float = 1.0,
     ) -> RNA2ATAC:
-        """Cluster scRNA-seq into ~`target_k` metacells and compute soft weights W."""
+        """Cluster scRNA-seq into ~`target_k` metacells and compute soft weights W.
+
+        Invalidates any previously cached in-memory predictions (`metacell_predictions`, `pred_atac`).
+        """
         self.metacells = build_metacells(
             self.prepared.analysis_adata,
             self.prepared.raw_counts_adata,
@@ -153,6 +145,9 @@ class RNA2ATAC:
         self.prepared.analysis_adata.obs["metacell_id"] = pd.Categorical(
             self.metacells.labels, categories=self.metacells.metacell_names
         )
+        # Invalidate stale predictions tied to previous metacells.
+        self.metacell_predictions = None
+        self.pred_atac = None
         return self
 
     def metacell_summary(self) -> pd.DataFrame:
@@ -167,12 +162,17 @@ class RNA2ATAC:
         window_length: int = dna_client.SEQUENCE_LENGTH_1MB,
         edge_margin: int = 32_768,
     ) -> RNA2ATAC:
-        """Greedily pack target peaks into the minimal set of AlphaGenome 2 intervals."""
+        """Greedily pack target peaks into the minimal set of AlphaGenome 2 intervals.
+
+        Invalidates any previously cached in-memory predictions (`metacell_predictions`, `pred_atac`).
+        """
         self.windows = pack_peaks_into_intervals(
             self.peaks_df,
             window_length=window_length,
             edge_margin=edge_margin,
         )
+        self.metacell_predictions = None
+        self.pred_atac = None
         return self
 
     def budget_summary(self) -> pd.Series:
@@ -192,7 +192,12 @@ class RNA2ATAC:
         progress_bar: bool = True,
         max_workers: int = 4,
     ) -> np.ndarray:
-        """Run AG2's fast scRNA autoencoder (`encode_cells`) to verify state separation."""
+        """Run AG2's fast scRNA autoencoder (`encode_cells`) to verify state separation.
+
+        When `max_cells` is None (or `>= n_obs`), stores embeddings in
+        `self.analysis_adata.obsm["X_ag2_rna"]`. When subsampling with `max_cells < n_obs`,
+        stores sampled indices in `self.analysis_adata.uns["ag2_rna_sampled_indices"]`.
+        """
         predictor = self._get_predictor()
         if not isinstance(predictor, AlphaGenome2Predictor):
             raise TypeError("`encode_cells_diagnostic` requires a live AlphaGenome2Predictor.")
@@ -200,9 +205,11 @@ class RNA2ATAC:
         if max_cells is not None and adata.n_obs > max_cells:
             rng = np.random.default_rng(self.seed)
             idx = np.sort(rng.choice(adata.n_obs, size=max_cells, replace=False))
-            return predictor.encode_cells_diagnostic(
+            emb = predictor.encode_cells_diagnostic(
                 adata[idx].copy(), progress_bar=progress_bar, max_workers=max_workers
             )
+            self.analysis_adata.uns["ag2_rna_sampled_indices"] = idx
+            return emb
         emb = predictor.encode_cells_diagnostic(
             adata, progress_bar=progress_bar, max_workers=max_workers
         )
@@ -237,7 +244,7 @@ class RNA2ATAC:
             show_progress=show_progress,
             max_workers=max_workers,
         )
-        return self.select_protocol(self.protocol, propagation_scale=propagation_scale)
+        return self.select_protocol(self.protocol, propagation_scale=propagation_scale, inplace=True)
 
     def track_metadata(self) -> pd.DataFrame:
         """Return the AG2 SC_ATAC track metadata DataFrame (all 5 protocol channels)."""
@@ -250,16 +257,17 @@ class RNA2ATAC:
         protocol: ProtocolChoice | str,
         *,
         propagation_scale: PropagationScale | None = None,
+        inplace: bool = True,
     ) -> ad.AnnData:
-        """Switch the SC_ATAC protocol channel instantaneously using cached predictions (0 API calls)."""
+        """Switch the SC_ATAC protocol channel instantaneously using cached predictions (0 API calls).
+
+        If `inplace=True` (default), updates `self.protocol` and `self.pred_atac`.
+        """
         if self.metacell_predictions is None or self.metacells is None:
             raise RuntimeError("Call `.predict()` first.")
         scale = propagation_scale or self._propagation_scale
-        self.protocol = protocol
-        self._propagation_scale = scale
-
         mc_atac = self.metacell_predictions.select_protocol(protocol)
-        self.pred_atac = propagate_to_single_cells(
+        out = propagate_to_single_cells(
             metacell_atac=mc_atac,
             weights=self.metacells.weights,
             peaks_df=self.peaks_df,
@@ -270,7 +278,11 @@ class RNA2ATAC:
             protocol=str(protocol),
             weight_method=self.metacells.weight_method,
         )
-        return self.pred_atac
+        if inplace:
+            self.protocol = protocol
+            self._propagation_scale = scale
+            self.pred_atac = out
+        return out
 
     def repropagate(
         self,
@@ -281,8 +293,12 @@ class RNA2ATAC:
         rbf_temperature: float = 1.0,
         propagation_scale: PropagationScale | None = None,
         protocol: ProtocolChoice | str | None = None,
+        inplace: bool = False,
     ) -> ad.AnnData:
-        """Re-propagate cached metacell ATAC to single cells with a new soft-weight method (0 API calls)."""
+        """Re-propagate cached metacell ATAC to single cells with a new soft-weight method (0 API calls).
+
+        By default `inplace=False` (returns a new AnnData without mutating `self.pred_atac`).
+        """
         if self.metacell_predictions is None or self.metacells is None:
             raise RuntimeError("Call `.predict()` first.")
         active_proto = protocol or self.protocol
@@ -300,7 +316,7 @@ class RNA2ATAC:
             rbf_temperature=rbf_temperature,
             random_state=self.seed,
         )
-        return propagate_to_single_cells(
+        out = propagate_to_single_cells(
             metacell_atac=mc_atac,
             weights=new_weights,
             peaks_df=self.peaks_df,
@@ -311,18 +327,25 @@ class RNA2ATAC:
             protocol=str(active_proto),
             weight_method=weight_method,
         )
+        if inplace:
+            self.pred_atac = out
+        return out
 
     def evaluate(
         self,
         true_atac: ad.AnnData,
         *,
         pred_atac: ad.AnnData | None = None,
+        library_norm_true: bool = True,
     ) -> pd.Series:
         """Evaluate predicted scATAC against paired ground-truth scATAC."""
         target = pred_atac if pred_atac is not None else self.pred_atac
         if target is None:
             raise RuntimeError("Call `.predict()` first or pass `pred_atac`.")
-        return pd.Series(evaluate_predictions(target, true_atac), name="metrics")
+        return pd.Series(
+            evaluate_predictions(target, true_atac, library_norm_true=library_norm_true),
+            name="metrics",
+        )
 
     def compare_weight_methods(
         self,
@@ -331,7 +354,10 @@ class RNA2ATAC:
         methods: Sequence[WeightMethod] = ("hard", "knn_diffusion", "gmm", "topk_rbf"),
         top_m: int | None = 4,
         diffusion_steps: int = 3,
+        rbf_temperature: float = 1.0,
+        propagation_scale: PropagationScale | None = None,
         protocol: ProtocolChoice | str | None = None,
+        library_norm_true: bool = True,
     ) -> pd.DataFrame:
         """Benchmark multiple soft-clustering propagation schemes with zero extra API calls."""
         rows = []
@@ -340,9 +366,11 @@ class RNA2ATAC:
                 weight_method=method,
                 top_m=top_m,
                 diffusion_steps=diffusion_steps,
+                rbf_temperature=rbf_temperature,
+                propagation_scale=propagation_scale,
                 protocol=protocol,
             )
-            metrics = evaluate_predictions(alt, true_atac)
+            metrics = evaluate_predictions(alt, true_atac, library_norm_true=library_norm_true)
             rows.append({"weight_method": method, **metrics})
         return pd.DataFrame(rows).set_index("weight_method")
 
@@ -357,6 +385,7 @@ class RNA2ATAC:
         k_mnn: int = 20,
         k_anchor: int = 30,
         hybrid_ag2_weight: float = 0.5,
+        denoise_gene_activity: bool = False,
     ) -> tuple[pd.DataFrame, dict[str, IntegrationResult]]:
         """Run the unpaired cross-modal integration benchmark (AG2 vs GeneActivity vs Hybrid)."""
         target = pred_atac if pred_atac is not None else self.pred_atac
@@ -372,6 +401,7 @@ class RNA2ATAC:
             k_mnn=k_mnn,
             k_anchor=k_anchor,
             hybrid_ag2_weight=hybrid_ag2_weight,
+            denoise_gene_activity=denoise_gene_activity,
             seed=self.seed,
         )
 

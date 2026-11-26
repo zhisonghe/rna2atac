@@ -1,7 +1,8 @@
-"""ENCODE GRCh38 cCRE (Registry V4/V3) loader, ATAC-to-cCRE mapper, and window selector."""
+"""ENCODE GRCh38 cCRE (Registry V4/V3) loader, ATAC-to-cCRE mapper, and window selectors."""
 
 from __future__ import annotations
 
+import os
 import urllib.request
 from pathlib import Path
 from typing import Literal, Sequence
@@ -21,7 +22,6 @@ ENCODE_CCRE_URLS: dict[CCREVersion, str] = {
     "v3": "https://downloads.wenglab.org/V3/GRCh38-cCREs.bed",
 }
 
-# Standard regulatory enhancer + promoter classes in ENCODE Registry V4 (and V3 equivalents).
 DEFAULT_ENHANCER_PROMOTER_CLASSES: tuple[str, ...] = (
     "PLS",
     "pELS",
@@ -30,7 +30,6 @@ DEFAULT_ENHANCER_PROMOTER_CLASSES: tuple[str, ...] = (
 
 
 def _classify_ccre_peak_type(ccre_class: str) -> str:
-    """Map ENCODE cCRE class tags into broad promoter/enhancer/other categories."""
     tag = str(ccre_class).split(",")[0].strip()
     if tag == "PLS":
         return "promoter"
@@ -57,18 +56,22 @@ def download_encode_ccres(
     if dest.exists() and not force:
         return dest
 
-    tmp = dest.with_suffix(".bed.part")
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.part")
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Mozilla/5.0 (compatible; rna2atac/0.1)"},
     )
-    with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as fout:
-        while True:
-            chunk = resp.read(2 * 1024 * 1024)
-            if not chunk:
-                break
-            fout.write(chunk)
-    tmp.replace(dest)
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as fout:
+            while True:
+                chunk = resp.read(2 * 1024 * 1024)
+                if not chunk:
+                    break
+                fout.write(chunk)
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     return dest
 
 
@@ -79,10 +82,7 @@ def load_encode_ccres(
     ccre_classes: Sequence[str] | None = DEFAULT_ENHANCER_PROMOTER_CLASSES,
     use_parquet_cache: bool = True,
 ) -> pd.DataFrame:
-    """Load ENCODE GRCh38 cCREs into a standardized DataFrame with fast parquet caching.
-
-    Columns: `peak_id` (`EH38E...`), `chrom`, `start`, `end`, `rdhs_id`, `ccre_class`, `peak_type`.
-    """
+    """Load ENCODE GRCh38 cCREs into a standardized DataFrame with fast parquet caching."""
     out_dir = Path(data_dir)
     parquet_path = out_dir / f"GRCh38-cCREs.{version}.parquet"
 
@@ -109,7 +109,9 @@ def load_encode_ccres(
         df["peak_type"] = df["ccre_primary"].map(_classify_ccre_peak_type)
         df = df.sort_values(["chrom", "start", "end"]).reset_index(drop=True)
         if use_parquet_cache:
-            df.to_parquet(parquet_path, index=False)
+            tmp_pq = parquet_path.with_name(f"{parquet_path.name}.{os.getpid()}.tmp")
+            df.to_parquet(tmp_pq, index=False)
+            tmp_pq.replace(parquet_path)
 
     if ccre_classes is not None:
         allowed = set(ccre_classes)
@@ -122,15 +124,15 @@ def map_atac_to_ccres(
     atac: ad.AnnData,
     ccres_df: pd.DataFrame,
     *,
-    min_overlap_bp: int = 1,
+    min_overlap_bp: int = 50,
     drop_empty_ccres: bool = True,
 ) -> ad.AnnData:
     """Project a peak-level scATAC AnnData onto the universal ENCODE cCRE vocabulary.
 
-    Uses vectorized per-chromosome interval overlap (no external `bedtools` required).
-    When a measured ATAC peak overlaps multiple cCREs, its fragment count is assigned
-    proportionally to overlap length (or 1.0 when overlapping a single cCRE) so total
-    counts are conserved cleanly.
+    Requires at least `min_overlap_bp` (default 50 bp) of overlap so wide peaks barely
+    grazing a flanking cCRE do not leak spurious counts. Weights each peak-cCRE overlap
+    by `overlap / max(peak_len, sum(overlaps))` so a grazed cCRE only receives the fraction
+    of the peak overlapping it, while total assigned weight never exceeds 1.0 per peak.
     """
     for col in ("chrom", "start", "end"):
         if col not in atac.var.columns:
@@ -150,12 +152,10 @@ def map_atac_to_ccres(
         if c_grp is None or len(c_grp) == 0:
             continue
 
-        # Sort cCREs by start for O(log M) searchsorted overlap lookup.
         c_order = np.argsort(c_grp["start"].to_numpy(dtype=np.int64))
         c_idx_sorted = c_grp.index.to_numpy(dtype=np.int64)[c_order]
         c_starts = c_grp["start"].to_numpy(dtype=np.int64)[c_order]
         c_ends = c_grp["end"].to_numpy(dtype=np.int64)[c_order]
-        # Track prefix max end so we never miss wide earlier cCREs.
         max_ccre_len = int(np.max(c_ends - c_starts))
 
         p_indices = p_grp.index.to_numpy(dtype=np.int64)
@@ -178,8 +178,14 @@ def map_atac_to_ccres(
             hits = np.flatnonzero(ov >= min_overlap_bp)
             if hits.size == 0:
                 continue
-            weights = ov[hits].astype(np.float64)
-            weights /= weights.sum()
+            ov_hits = ov[hits].astype(np.float64)
+            # Fraction of overlapping cCREs or peak: prevents 1-bp grazing from taking 100% weight
+            # while conserving total weight <= 1.0 when multiple cCREs sit inside one peak.
+            ccre_lens = np.maximum((c_ends[lo:hi][hits] - c_starts[lo:hi][hits]).astype(np.float64), 1.0)
+            frac_of_ccre = np.minimum(1.0, ov_hits / ccre_lens)
+            total_w = float(frac_of_ccre.sum())
+            weights = frac_of_ccre / total_w if total_w > 1.0 else frac_of_ccre
+
             p_i = int(p_indices[k])
             for h_idx, w in zip(hits, weights):
                 local_p.append(p_i)
@@ -217,6 +223,30 @@ def map_atac_to_ccres(
     return ad.AnnData(X=ccre_x, obs=atac.obs.copy(), var=var)
 
 
+def _enforce_max_windows(
+    chosen: pd.DataFrame,
+    *,
+    score_col: str,
+    max_windows: int,
+    window_length: int,
+    edge_margin: int,
+) -> pd.DataFrame:
+    """Pack `chosen` peaks and trim lowest-scoring windows if packing exceeds `max_windows`."""
+    ordered = chosen.sort_values(["chrom", "start", "end"]).reset_index(drop=True)
+    windows = pack_peaks_into_intervals(ordered, window_length=window_length, edge_margin=edge_margin)
+    if len(windows) <= max_windows:
+        return ordered
+    win_scores = [
+        (float(ordered.iloc[list(w.peak_indices)][score_col].sum()), w) for w in windows
+    ]
+    win_scores.sort(key=lambda pair: -pair[0])
+    kept_idx: list[int] = []
+    for _, w in win_scores[:max_windows]:
+        kept_idx.extend(w.peak_indices)
+    kept_idx = sorted(set(kept_idx))
+    return ordered.iloc[kept_idx].sort_values(["chrom", "start", "end"]).reset_index(drop=True)
+
+
 def select_genome_wide_ccres(
     atac_ccre: ad.AnnData,
     *,
@@ -228,13 +258,7 @@ def select_genome_wide_ccres(
     min_ccres_per_window: int = 20,
     prefer_enhancers_and_promoters: bool = True,
 ) -> pd.DataFrame:
-    """Select an unbiased, genome-wide set of active ENCODE cCREs packed into `<= max_windows`.
-
-    Ranks 1-Mb genomic bins across the entire human genome purely by their density of
-    variable active cCREs in the measured scATAC dataset (zero RNA leakage and zero
-    hand-picked marker loci), so a fixed AG2 API budget covers the maximum number of
-    informative regulatory elements.
-    """
+    """Select an unbiased, genome-wide set of active ENCODE cCREs packed into `<= max_windows`."""
     n_cells = max(1, atac_ccre.n_obs)
     open_frac = np.asarray((atac_ccre.X > 0).sum(axis=0)).ravel() / n_cells
     active_mask = open_frac >= min_cell_frac
@@ -251,25 +275,23 @@ def select_genome_wide_ccres(
     active["open_frac"] = p
     active["bern_var"] = p * (1.0 - p)
 
-    # Bin into non-overlapping usable-span bins genome-wide so each chosen bin fits 1 AG2 window.
     eff_margin = min(max(0, int(edge_margin)), window_length // 8)
     bin_span = window_length - 2 * eff_margin
-    active["_bin_id"] = (
-        active["chrom"].astype(str) + ":" + (active["start"].to_numpy() // bin_span).astype(str)
-    )
+    bin_idx = active["start"].to_numpy(dtype=np.int64) // bin_span
+    # Exclude elements crossing past the usable span of their bin so each bin packs into <=1 window.
+    fits_bin = active["end"].to_numpy(dtype=np.int64) <= (bin_idx + 1) * bin_span
+    active = active.loc[fits_bin].copy().reset_index(drop=True)
+    bin_idx = bin_idx[fits_bin]
+    active["_bin_id"] = active["chrom"].astype(str) + ":" + bin_idx.astype(str)
 
     bin_stats = (
         active.groupby("_bin_id", sort=False)
         .agg(n_ccres=("peak_id", "count"), total_var=("bern_var", "sum"))
         .reset_index()
     )
-    bin_stats = bin_stats[bin_stats["n_ccres"] >= min_ccres_per_window]
-    if len(bin_stats) == 0:
-        bin_stats = (
-            active.groupby("_bin_id", sort=False)
-            .agg(n_ccres=("peak_id", "count"), total_var=("bern_var", "sum"))
-            .reset_index()
-        )
+    filtered = bin_stats[bin_stats["n_ccres"] >= min_ccres_per_window]
+    if len(filtered) >= max_windows:
+        bin_stats = filtered
 
     top_bins = bin_stats.nlargest(max_windows, "total_var")["_bin_id"].tolist()
     chosen = active[active["_bin_id"].isin(top_bins)].copy()
@@ -281,10 +303,14 @@ def select_genome_wide_ccres(
             .head(max_ccres_per_window)
         )
 
-    chosen = chosen.drop(columns=["_bin_id"]).sort_values(["chrom", "start", "end"]).reset_index(drop=True)
-    # Verify greedy packing respects the requested window count.
-    _ = pack_peaks_into_intervals(chosen, window_length=window_length, edge_margin=edge_margin)
-    return chosen
+    chosen = chosen.drop(columns=["_bin_id"])
+    return _enforce_max_windows(
+        chosen,
+        score_col="bern_var",
+        max_windows=max_windows,
+        window_length=window_length,
+        edge_margin=edge_margin,
+    )
 
 
 def select_da_ccre_windows(
@@ -295,7 +321,8 @@ def select_da_ccre_windows(
     max_windows: int = 8,
     window_length: int = dna_client.SEQUENCE_LENGTH_1MB,
     edge_margin: int = 32_768,
-    min_cell_frac: float = 0.02,
+    min_cell_frac: float = 0.005,
+    min_cluster_open_frac: float = 0.05,
     max_ccres_per_window: int | None = 150,
     min_ccres_per_window: int = 15,
     atac_cluster_resolution: float = 0.6,
@@ -303,10 +330,10 @@ def select_da_ccre_windows(
 ) -> pd.DataFrame:
     """Select genome-wide 1-Mb windows enriched for ATAC-differentially-accessible cCREs.
 
-    Unlike raw Bernoulli variance (which favors gene-dense housekeeping promoters on chr19),
-    this clusters the measured ATAC manifold alone (zero RNA leakage!), scores each cCRE by
-    its between-cluster variance ratio (F-ratio), and picks the top `max_windows` 1-Mb bins
-    by total differential accessibility—by default focused on distal enhancers (`dELS`).
+    Clusters measured ATAC alone (zero RNA leakage), filters cCREs using per-cluster open
+    fraction (`min_cluster_open_frac` so rare-cell-type enhancers survive), scores each cCRE
+    by binary between-cluster variance ratio (`da_eta_sq` = Var_between / Var_total), and
+    packs the top `<= max_windows` 1-Mb bins strictly within the window budget.
     """
     import scanpy as sc
 
@@ -318,7 +345,6 @@ def select_da_ccre_windows(
     ):
         src = src[atac_ccre.obs_names].copy()
 
-    # Cluster measured ATAC alone to identify unsupervised chromatin states.
     lsi = compute_atac_lsi_embedding(src, n_components=25, drop_first_component=True, seed=seed)
     tmp_obs = ad.AnnData(X=np.zeros((src.n_obs, 1), dtype=np.float32), obs=src.obs.copy())
     tmp_obs.obsm["X_lsi"] = lsi
@@ -349,40 +375,50 @@ def select_da_ccre_windows(
             f"No active cCREs match classes={ccre_classes!r} and min_cell_frac={min_cell_frac}."
         )
 
-    # Compute between-cluster variance ratio on library-normalized log1p binary/count accessibility.
     x_sub = atac_ccre.X[:, keep_idx]
     x_csr = x_sub.tocsr().astype(np.float32) if sp.issparse(x_sub) else sp.csr_matrix(x_sub, dtype=np.float32)
-    # Binary accessibility per cell per cCRE is robust to fragment depth outliers.
     x_bin = (x_csr > 0).astype(np.float32)
     grand_mean = np.asarray(x_bin.mean(axis=0)).ravel().astype(np.float64)
     tot_var = np.maximum(grand_mean * (1.0 - grand_mean), 1e-6)
 
     between_var = np.zeros_like(grand_mean)
+    max_cl_open = np.zeros_like(grand_mean)
     for u in uniq_cl:
         m = np.flatnonzero(cl == u)
         cl_mean = np.asarray(x_bin[m].mean(axis=0)).ravel().astype(np.float64)
         between_var += (len(m) / n_cells) * (cl_mean - grand_mean) ** 2
-    da_score = between_var / tot_var
+        max_cl_open = np.maximum(max_cl_open, cl_mean)
+
+    da_eta_sq = between_var / tot_var
+
+    # Retain cCREs open in >= min_cluster_open_frac of at least one ATAC cluster.
+    cl_pass = max_cl_open >= min_cluster_open_frac
+    if np.any(cl_pass):
+        keep_idx = keep_idx[cl_pass]
+        da_eta_sq = da_eta_sq[cl_pass]
+        max_cl_open = max_cl_open[cl_pass]
 
     active = var.iloc[keep_idx].copy().reset_index(drop=True)
     active["open_frac"] = open_frac[keep_idx]
-    active["da_f_ratio"] = da_score
+    active["max_cluster_open_frac"] = max_cl_open
+    active["da_eta_sq"] = da_eta_sq
 
     eff_margin = min(max(0, int(edge_margin)), window_length // 8)
     bin_span = window_length - 2 * eff_margin
-    active["_bin_id"] = (
-        active["chrom"].astype(str) + ":" + (active["start"].to_numpy() // bin_span).astype(str)
-    )
+    bin_idx = active["start"].to_numpy(dtype=np.int64) // bin_span
+    fits_bin = active["end"].to_numpy(dtype=np.int64) <= (bin_idx + 1) * bin_span
+    active = active.loc[fits_bin].copy().reset_index(drop=True)
+    bin_idx = bin_idx[fits_bin]
+    active["_bin_id"] = active["chrom"].astype(str) + ":" + bin_idx.astype(str)
 
-    # Score each 1-Mb bin by sum of top DA cCREs inside it (prevents sheer peak count dominating).
     bin_stats = (
-        active.sort_values("da_f_ratio", ascending=False)
+        active.sort_values("da_eta_sq", ascending=False)
         .groupby("_bin_id", sort=False)
         .apply(
             lambda g: pd.Series(
                 {
                     "n_ccres": len(g),
-                    "da_sum": float(g["da_f_ratio"].head(max_ccres_per_window or len(g)).sum()),
+                    "da_sum": float(g["da_eta_sq"].head(max_ccres_per_window or len(g)).sum()),
                 }
             ),
             include_groups=False,
@@ -397,11 +433,16 @@ def select_da_ccre_windows(
     chosen = active[active["_bin_id"].isin(top_bins)].copy()
     if max_ccres_per_window is not None:
         chosen = (
-            chosen.sort_values("da_f_ratio", ascending=False)
+            chosen.sort_values("da_eta_sq", ascending=False)
             .groupby("_bin_id", group_keys=False)
             .head(max_ccres_per_window)
         )
 
-    chosen = chosen.drop(columns=["_bin_id"]).sort_values(["chrom", "start", "end"]).reset_index(drop=True)
-    _ = pack_peaks_into_intervals(chosen, window_length=window_length, edge_margin=edge_margin)
-    return chosen
+    chosen = chosen.drop(columns=["_bin_id"])
+    return _enforce_max_windows(
+        chosen,
+        score_col="da_eta_sq",
+        max_windows=max_windows,
+        window_length=window_length,
+        edge_margin=edge_margin,
+    )
