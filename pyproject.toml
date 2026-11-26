@@ -1,0 +1,32 @@
+[project]
+name = "rna2atac4integration"
+version = "0.1.0"
+description = "Prototype for predicting single-cell ATAC-seq profiles from scRNA-seq via AlphaGenome 2 API for cross-modal integration"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "alphagenome>=0.6.0",
+    "anndata>=0.10.9",
+    "igraph>=0.11.6",
+    "leidenalg>=0.10.2",
+    "numpy>=1.26.0",
+    "pandas>=2.2.0",
+    "python-dotenv>=1.0.1",
+    "scanpy>=1.10.3",
+    "scikit-learn>=1.5.0",
+    "scipy>=1.13.0",
+]
+
+[project.scripts]
+rna2atac = "rna2atac.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rna2atac"]

@@ -1,0 +1,6 @@
+ENCODE Database Terms Notification
+Notified user to review ENCODE API and data use terms at:
+https://www.encodeproject.org/help/rest-api/
+and ENCODE SCREEN cCRE Registry V4 downloads at:
+https://screen.wenglab.org/downloads
+Timestamp: 2026-11-26T14:49:00+01:00

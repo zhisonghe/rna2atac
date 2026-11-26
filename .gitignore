@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
+.env
+data/
+outputs/
+cache/
+*.h5ad
+*.h5
+*.npz
+*.parquet
