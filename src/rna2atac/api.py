@@ -1,7 +1,8 @@
-"""Notebook-first interactive Python API for RNA -> ATAC prediction via AlphaGenome 2."""
+"""Notebook-first interactive Python API for RNA -> ATAC prediction (AlphaGenome 2 & Sequoia)."""
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import Sequence
 from pathlib import Path
@@ -35,10 +36,16 @@ from rna2atac.metacells import (
 )
 from rna2atac.prep import PreparedRNA, prepare_rna_anndata
 from rna2atac.propagate import PropagationScale, propagate_to_single_cells
+from rna2atac.sequoia_client import SequoiaATACPredictor
 
 
 class RNA2ATAC:
-    """Interactive notebook-friendly workflow for scRNA-seq -> scATAC-seq prediction via AG2."""
+    """Interactive notebook-friendly workflow for scRNA-seq -> scATAC-seq prediction.
+
+    Supports both **AlphaGenome 2** (`AlphaGenome2Predictor` / `MockAlphaGenome2Predictor`) and
+    pretrained **Sequoia** Part 1 accessibility models (`SequoiaATACPredictor` /
+    `MockSequoiaATACPredictor`) through a unified workflow.
+    """
 
     def __init__(
         self,
@@ -47,7 +54,7 @@ class RNA2ATAC:
         *,
         counts_layer: str | None = None,
         gene_id_col: str | None = None,
-        protocol: ProtocolChoice | str = "10x_scatac",
+        protocol: ProtocolChoice | str | None = None,
         peak_agg: PeakAggMethod = "mean",
         cache_dir: str | Path | None = None,
         predictor: BaseATACPredictor | None = None,
@@ -58,24 +65,29 @@ class RNA2ATAC:
         seed: int = 42,
     ) -> None:
         self.peaks_df: pd.DataFrame = parse_peaks(peaks)
+        require_ensembl_ids = predictor.requires_ensembl_ids if predictor is not None else True
         self.prepared: PreparedRNA = prepare_rna_anndata(
             rna_adata,
             counts_layer=counts_layer,
             gene_id_col=gene_id_col,
+            require_ensembl_ids=require_ensembl_ids,
             min_genes_per_cell=min_genes_per_cell,
             n_top_genes=n_top_genes,
             n_pcs=n_pcs,
             n_neighbors=n_neighbors,
             random_state=seed,
         )
-        self.protocol: ProtocolChoice | str = protocol
+        default_proto: ProtocolChoice | str = (
+            predictor.default_protocol if predictor is not None else "10x_scatac"
+        )
+        self.protocol: ProtocolChoice | str = protocol if protocol is not None else default_proto
         self.peak_agg: PeakAggMethod = peak_agg
         self.cache_dir: Path | None = Path(cache_dir) if cache_dir is not None else None
         self._predictor: BaseATACPredictor | None = predictor
         self.seed: int = seed
 
         if predictor is not None:
-            if predictor.peak_agg != peak_agg:
+            if predictor.requires_windows and predictor.peak_agg != peak_agg:
                 warnings.warn(
                     f"Custom predictor has peak_agg={predictor.peak_agg!r}, overriding peak_agg={peak_agg!r}.",
                     UserWarning,
@@ -95,13 +107,18 @@ class RNA2ATAC:
         self._propagation_scale: PropagationScale = "linear"
 
     @property
+    def backend_name(self) -> str:
+        """Active ATAC prediction backend name (`'alphagenome2'` or `'sequoia'`)."""
+        return self._predictor.backend_name if self._predictor is not None else "alphagenome2"
+
+    @property
     def analysis_adata(self) -> ad.AnnData:
         """Log-normalized AnnData holding PCA, kNN graph, and optional AG2 diagnostics."""
         return self.prepared.analysis_adata
 
     @property
     def raw_counts_adata(self) -> ad.AnnData:
-        """Validated raw integer UMI count AnnData with Ensembl IDs for AG2 conditioning."""
+        """Validated raw integer UMI count AnnData for AG2 or Sequoia conditioning."""
         return self.prepared.raw_counts_adata
 
     def _get_predictor(self) -> BaseATACPredictor:
@@ -117,7 +134,7 @@ class RNA2ATAC:
         self,
         *,
         target_k: int = 20,
-        max_cells_per_metacell: int = dna_client.MAX_CONDITIONING_CELLS,
+        max_cells_per_metacell: int | None = None,
         min_cells_per_metacell: int = 15,
         sampling: SamplingMethod = "core",
         weight_method: WeightMethod = "knn_diffusion",
@@ -129,17 +146,28 @@ class RNA2ATAC:
 
         Invalidates any previously cached in-memory predictions (`metacell_predictions`, `pred_atac`).
         """
+        enforce_ag2 = self._predictor.requires_ensembl_ids if self._predictor is not None else True
+        effective_max_cells = (
+            max_cells_per_metacell
+            if max_cells_per_metacell is not None
+            else (
+                self._predictor.max_conditioning_cells
+                if self._predictor is not None
+                else dna_client.MAX_CONDITIONING_CELLS
+            )
+        )
         self.metacells = build_metacells(
             self.prepared.analysis_adata,
             self.prepared.raw_counts_adata,
             target_k=target_k,
-            max_cells_per_metacell=max_cells_per_metacell,
+            max_cells_per_metacell=effective_max_cells,
             min_cells_per_metacell=min_cells_per_metacell,
             sampling=sampling,
             weight_method=weight_method,
             top_m=top_m,
             diffusion_steps=diffusion_steps,
             rbf_temperature=rbf_temperature,
+            enforce_ag2_limit=enforce_ag2,
             seed=self.seed,
         )
         self.prepared.analysis_adata.obs["metacell_id"] = pd.Categorical(
@@ -165,6 +193,7 @@ class RNA2ATAC:
         """Greedily pack target peaks into the minimal set of AlphaGenome 2 intervals.
 
         Invalidates any previously cached in-memory predictions (`metacell_predictions`, `pred_atac`).
+        For peak-level backends like Sequoia (`requires_windows=False`), packing is optional.
         """
         self.windows = pack_peaks_into_intervals(
             self.peaks_df,
@@ -176,9 +205,24 @@ class RNA2ATAC:
         return self
 
     def budget_summary(self) -> pd.Series:
-        """Inspect the exact AlphaGenome 2 API call count before making live requests."""
+        """Inspect the prediction workload (AG2 remote API calls or Sequoia local peak batches)."""
         if self.metacells is None:
             raise RuntimeError("Call `.build_metacells()` first.")
+        predictor = self._predictor
+        if predictor is not None and not predictor.requires_windows:
+            n_peaks = len(self.peaks_df)
+            batch_size = getattr(predictor, "peak_batch_size", 256)
+            return pd.Series(
+                {
+                    "backend": predictor.backend_name,
+                    "n_metacells": len(self.metacells.metacell_names),
+                    "n_peaks": n_peaks,
+                    "peak_batch_size": int(batch_size),
+                    "n_peak_batches": int(math.ceil(n_peaks / max(1, int(batch_size)))),
+                    "total_api_calls": 0,
+                },
+                name="sequoia_budget",
+            )
         if self.windows is None:
             self.pack_windows()
         assert self.windows is not None
@@ -221,25 +265,50 @@ class RNA2ATAC:
         *,
         protocol: ProtocolChoice | str | None = None,
         propagation_scale: PropagationScale = "linear",
+        direct_single_cell: bool = False,
+        smooth_tf_knn: bool = False,
+        smooth_tf_steps: int = 1,
         show_progress: bool = True,
         max_workers: int = 1,
     ) -> ad.AnnData:
-        """Run AG2 SC_ATAC prediction (cached across all 5 channels) and propagate to single cells."""
-        if self.metacells is None:
-            self.build_metacells()
-        if self.windows is None:
-            self.pack_windows()
-        assert self.metacells is not None and self.windows is not None
+        """Run ATAC prediction (via AG2 or Sequoia) and return single-cell predicted ATAC `AnnData`.
 
+        When `direct_single_cell=False` (default), predicts at the metacell level and propagates to
+        single cells using soft-membership weights `W`. When `direct_single_cell=True` (supported by
+        `SequoiaATACPredictor`), scores every single cell directly without metacell compression.
+        """
+        predictor = self._get_predictor()
         if protocol is not None:
             self.protocol = protocol
         self._propagation_scale = propagation_scale
 
-        predictor = self._get_predictor()
+        if direct_single_cell:
+            if not isinstance(predictor, SequoiaATACPredictor):
+                raise TypeError(
+                    f"Predictor {predictor.predictor_id!r} does not support `direct_single_cell=True`. "
+                    "Use a SequoiaATACPredictor (or MockSequoiaATACPredictor) for direct single-cell inference."
+                )
+            self.metacell_predictions = None
+            self.pred_atac = predictor.predict_cells(
+                self.raw_counts_adata,
+                self.peaks_df,
+                analysis_adata=self.analysis_adata,
+                smooth_tf_knn=smooth_tf_knn,
+                smooth_tf_steps=smooth_tf_steps,
+                show_progress=show_progress,
+            )
+            return self.pred_atac
+
+        if self.metacells is None:
+            self.build_metacells()
+        if predictor.requires_windows and self.windows is None:
+            self.pack_windows()
+        assert self.metacells is not None
+
         self.metacell_predictions = predictor.predict_metacell_peaks_all_channels(
             conditioning_adatas=self.metacells.conditioning_adatas,
             metacell_names=self.metacells.metacell_names,
-            windows=self.windows,
+            windows=self.windows or [],
             peaks_df=self.peaks_df,
             show_progress=show_progress,
             max_workers=max_workers,
@@ -420,9 +489,18 @@ class RNA2ATAC:
         n_cells, n_genes = self.raw_counts_adata.shape
         n_peaks = len(self.peaks_df)
         k_str = str(len(self.metacells.metacell_names)) if self.metacells else "not built"
-        w_str = str(len(self.windows)) if self.windows else "not packed"
+        w_str = (
+            str(len(self.windows))
+            if self.windows
+            else (
+                "n/a"
+                if self._predictor is not None and not self._predictor.requires_windows
+                else "not packed"
+            )
+        )
         pred_str = "ready" if self.pred_atac is not None else "not run"
         return (
-            f"RNA2ATAC(cells={n_cells}, ensembl_genes={n_genes}, peaks={n_peaks}, "
-            f"metacells={k_str}, windows={w_str}, protocol={self.protocol!r}, status={pred_str})"
+            f"RNA2ATAC(backend={self.backend_name!r}, cells={n_cells}, genes={n_genes}, "
+            f"peaks={n_peaks}, metacells={k_str}, windows={w_str}, "
+            f"protocol={self.protocol!r}, status={pred_str})"
         )

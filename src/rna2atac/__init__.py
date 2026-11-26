@@ -1,7 +1,9 @@
-"""RNA-to-ATAC prediction prototype built around AlphaGenome 2."""
+"""RNA-to-ATAC prediction prototype supporting AlphaGenome 2 and Sequoia backends."""
 
 from rna2atac.ag2_client import (
     AlphaGenome2Predictor,
+    BaseATACPredictor,
+    BaseWindowATACPredictor,
     MetacellPredictionResult,
     MockAlphaGenome2Predictor,
     select_sc_atac_track_indices,
@@ -45,22 +47,43 @@ from rna2atac.metacells import MetacellResult, build_metacells, compute_soft_wei
 from rna2atac.mock_data import MockMultiomeData, generate_mock_multiome
 from rna2atac.pipeline import PipelineResult, repropagate_with_method, run_rna2atac_pipeline
 from rna2atac.prep import PreparedRNA, prepare_rna_anndata
-from rna2atac.propagate import propagate_to_single_cells
+from rna2atac.propagate import PropagationScale, propagate_to_single_cells
+from rna2atac.sequoia_client import (
+    MockSequoiaAccessibilityModel,
+    MockSequoiaATACPredictor,
+    SequoiaAccessibilityProtocol,
+    SequoiaATACPredictor,
+    SequoiaModelBundle,
+    extract_peak_one_hot_windows,
+    extract_sequoia_tf_expression,
+    load_sequoia_motif_matrix,
+    load_sequoia_peak_embeddings,
+    smooth_tf_expression_knn,
+    write_mock_genome_fasta,
+)
 
 __version__ = "0.1.0"
 
 __all__ = [
     "RNA2ATAC",
     "AlphaGenome2Predictor",
+    "BaseATACPredictor",
+    "BaseWindowATACPredictor",
     "IntegrationResult",
     "MetacellPredictionResult",
     "MetacellResult",
     "MockAlphaGenome2Predictor",
     "MockMultiomeData",
+    "MockSequoiaATACPredictor",
+    "MockSequoiaAccessibilityModel",
     "MultiomeDataset",
     "PackedWindow",
     "PipelineResult",
     "PreparedRNA",
+    "PropagationScale",
+    "SequoiaATACPredictor",
+    "SequoiaAccessibilityProtocol",
+    "SequoiaModelBundle",
     "annotate_pbmc_cell_types",
     "build_metacells",
     "build_wknn_transition_matrix",
@@ -74,9 +97,13 @@ __all__ = [
     "estimate_api_budget",
     "evaluate_cross_modal_embedding",
     "evaluate_predictions",
+    "extract_peak_one_hot_windows",
+    "extract_sequoia_tf_expression",
     "generate_mock_multiome",
     "load_10x_multiome_pbmc",
     "load_encode_ccres",
+    "load_sequoia_motif_matrix",
+    "load_sequoia_peak_embeddings",
     "map_atac_to_ccres",
     "pack_peaks_into_intervals",
     "parse_peaks",
@@ -90,4 +117,6 @@ __all__ = [
     "select_dense_pilot_peaks",
     "select_genome_wide_ccres",
     "select_sc_atac_track_indices",
+    "smooth_tf_expression_knn",
+    "write_mock_genome_fasta",
 ]

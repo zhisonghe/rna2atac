@@ -174,13 +174,21 @@ def _select_conditioning_cells(
     pca_coords: Float64Array,
     centroids_pca: Float64Array,
     *,
-    max_cells: int,
+    max_cells: int | None,
     sampling: SamplingMethod,
+    enforce_ag2_limit: bool,
     seed: int,
 ) -> dict[str, ad.AnnData]:
-    """Select at most `min(max_cells, MAX_CONDITIONING_CELLS)` raw-count cells per metacell."""
-    cell_cap = min(max_cells, dna_client.MAX_CONDITIONING_CELLS)
-    if sampling == "random":
+    """Select raw-count conditioning cells per metacell (capped at 256 for AlphaGenome 2)."""
+    cell_cap: int | None
+    if max_cells is None:
+        cell_cap = dna_client.MAX_CONDITIONING_CELLS if enforce_ag2_limit else None
+    elif enforce_ag2_limit:
+        cell_cap = min(max_cells, dna_client.MAX_CONDITIONING_CELLS)
+    else:
+        cell_cap = int(max_cells)
+
+    if sampling == "random" and cell_cap is not None and enforce_ag2_limit:
         labeled_raw = raw_counts_adata.copy()
         labeled_raw.obs["_mc_label"] = labels
         return dict(
@@ -194,15 +202,19 @@ def _select_conditioning_cells(
             )
         )
 
-    # Core sampling selects cells closest to each cluster centroid in PCA space.
+    rng = np.random.default_rng(seed)
     selected_slices: dict[str, ad.AnnData] = {}
     for mc_idx, mc_name in enumerate(metacell_names):
         member_indices = np.flatnonzero(labels == mc_name)
-        if len(member_indices) > cell_cap:
-            dists_to_centroid = np.linalg.norm(
-                pca_coords[member_indices] - centroids_pca[mc_idx], axis=1
-            )
-            chosen_indices = np.sort(member_indices[np.argsort(dists_to_centroid)[:cell_cap]])
+        if cell_cap is not None and len(member_indices) > cell_cap:
+            if sampling == "random":
+                chosen_indices = np.sort(rng.choice(member_indices, size=cell_cap, replace=False))
+            else:
+                # Core sampling selects cells closest to each cluster centroid in PCA space.
+                dists_to_centroid = np.linalg.norm(
+                    pca_coords[member_indices] - centroids_pca[mc_idx], axis=1
+                )
+                chosen_indices = np.sort(member_indices[np.argsort(dists_to_centroid)[:cell_cap]])
         else:
             chosen_indices = member_indices
         selected_slices[mc_name] = raw_counts_adata[chosen_indices].copy()
@@ -380,13 +392,14 @@ def build_metacells(
     raw_counts_adata: ad.AnnData,
     *,
     target_k: int = 20,
-    max_cells_per_metacell: int = dna_client.MAX_CONDITIONING_CELLS,
+    max_cells_per_metacell: int | None = dna_client.MAX_CONDITIONING_CELLS,
     min_cells_per_metacell: int = 15,
     sampling: SamplingMethod = "core",
     weight_method: WeightMethod = "knn_diffusion",
     top_m: int | None = 4,
     diffusion_steps: int = 3,
     rbf_temperature: float = 1.0,
+    enforce_ag2_limit: bool = True,
     seed: int = 42,
 ) -> MetacellResult:
     """Cluster scRNA-seq into ~`target_k` metacells and compute soft membership matrix `W`."""
@@ -408,6 +421,7 @@ def build_metacells(
         centroids_pca=centroids_pca,
         max_cells=max_cells_per_metacell,
         sampling=sampling,
+        enforce_ag2_limit=enforce_ag2_limit,
         seed=seed,
     )
 

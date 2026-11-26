@@ -24,6 +24,13 @@ notebooks = [
     "ipykernel>=6.29.0",
     "matplotlib>=3.8.0",
 ]
+# Optional dependencies for running real pretrained Sequoia checkpoints (also install
+# `sequoia-sc` from https://github.com/quadbio/sequoia).
+sequoia = [
+    "pyfaidx>=0.8.2",
+    "pyyaml>=6.0",
+    "torch>=2.6.0",
+]
 
 [project.scripts]
 rna2atac = "rna2atac.cli:main"

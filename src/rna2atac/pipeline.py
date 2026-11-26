@@ -52,12 +52,12 @@ def run_rna2atac_pipeline(
     peaks: pd.DataFrame | Sequence[str] | Path | str,
     *,
     predictor: BaseATACPredictor | None = None,
-    protocol: ProtocolChoice | str = "10x_scatac",
+    protocol: ProtocolChoice | str | None = None,
     peak_agg: PeakAggMethod = "mean",
     counts_layer: str | None = None,
     gene_id_col: str | None = None,
     target_k: int = 20,
-    max_cells_per_metacell: int = dna_client.MAX_CONDITIONING_CELLS,
+    max_cells_per_metacell: int | None = None,
     min_cells_per_metacell: int = 15,
     sampling: SamplingMethod = "core",
     weight_method: WeightMethod = "knn_diffusion",
@@ -73,33 +73,61 @@ def run_rna2atac_pipeline(
     dry_run: bool = False,
     seed: int = 42,
 ) -> PipelineResult:
-    """Run the full human scRNA-seq -> AlphaGenome 2 SC_ATAC -> single-cell ATAC pipeline."""
+    """Run the full human scRNA-seq -> ATAC prediction (AG2 or Sequoia) -> single-cell pipeline."""
     peaks_df = parse_peaks(peaks)
+    active_protocol: ProtocolChoice | str = (
+        protocol
+        if protocol is not None
+        else (predictor.default_protocol if predictor is not None else "10x_scatac")
+    )
+    require_ensembl = predictor.requires_ensembl_ids if predictor is not None else True
+    requires_windows = predictor.requires_windows if predictor is not None else True
+    effective_max_cells = (
+        max_cells_per_metacell
+        if max_cells_per_metacell is not None
+        else (
+            predictor.max_conditioning_cells
+            if predictor is not None
+            else dna_client.MAX_CONDITIONING_CELLS
+        )
+    )
+
     prepared = prepare_rna_anndata(
         rna_adata,
         counts_layer=counts_layer,
         gene_id_col=gene_id_col,
+        require_ensembl_ids=require_ensembl,
         random_state=seed,
     )
     metacells = build_metacells(
         prepared.analysis_adata,
         prepared.raw_counts_adata,
         target_k=target_k,
-        max_cells_per_metacell=max_cells_per_metacell,
+        max_cells_per_metacell=effective_max_cells,
         min_cells_per_metacell=min_cells_per_metacell,
         sampling=sampling,
         weight_method=weight_method,
         top_m=top_m,
         diffusion_steps=diffusion_steps,
         rbf_temperature=rbf_temperature,
+        enforce_ag2_limit=require_ensembl,
         seed=seed,
     )
-    windows = pack_peaks_into_intervals(
-        peaks_df,
-        window_length=window_length,
-        edge_margin=edge_margin,
-    )
-    budget = estimate_api_budget(len(metacells.metacell_names), windows)
+    if requires_windows:
+        windows = pack_peaks_into_intervals(
+            peaks_df,
+            window_length=window_length,
+            edge_margin=edge_margin,
+        )
+        budget = estimate_api_budget(len(metacells.metacell_names), windows)
+    else:
+        windows = []
+        budget = {
+            "n_metacells": len(metacells.metacell_names),
+            "n_windows": 0,
+            "n_peaks": len(peaks_df),
+            "total_api_calls": 0,
+        }
 
     if dry_run:
         return PipelineResult(
@@ -113,7 +141,7 @@ def run_rna2atac_pipeline(
         )
 
     active_predictor = predictor or AlphaGenome2Predictor(
-        protocol=protocol,
+        protocol=active_protocol,
         peak_agg=peak_agg,
         cache_dir=cache_dir,
     )
@@ -125,7 +153,7 @@ def run_rna2atac_pipeline(
         show_progress=show_progress,
         max_workers=max_workers,
     )
-    metacell_atac = mc_preds.select_protocol(protocol)
+    metacell_atac = mc_preds.select_protocol(active_protocol)
     pred_atac = propagate_to_single_cells(
         metacell_atac=metacell_atac,
         weights=metacells.weights,
@@ -134,7 +162,7 @@ def run_rna2atac_pipeline(
         metacell_names=metacells.metacell_names,
         metacell_labels=metacells.labels,
         scale=propagation_scale,
-        protocol=str(protocol),
+        protocol=str(active_protocol),
         weight_method=weight_method,
     )
     return PipelineResult(

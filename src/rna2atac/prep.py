@@ -59,20 +59,23 @@ def _extract_raw_umi_csr(adata: ad.AnnData, counts_layer: str | None) -> sp.csr_
     return count_csr
 
 
-def _resolve_unique_ensembl_ids(
+def _resolve_unique_gene_ids(
     adata: ad.AnnData,
     gene_id_col: str | None = None,
+    *,
+    require_ensembl_ids: bool = True,
 ) -> tuple[list[str], Int64Array]:
-    """Filter and deduplicate valid human Ensembl gene IDs (`ENSG...`).
+    """Filter and deduplicate gene identifiers (Ensembl IDs for AG2, or gene symbols for Sequoia).
 
-    Strips version suffixes (e.g., `ENSG00000167286.12` -> `ENSG00000167286`) via
-    AlphaGenome's `clean_gene_id` and emits a warning if duplicates are dropped.
+    When `require_ensembl_ids=True`, strips version suffixes (e.g., `ENSG00000167286.12` ->
+    `ENSG00000167286`) via AlphaGenome's `clean_gene_id` and drops non-Ensembl entries.
+    When `require_ensembl_ids=False`, retains all non-empty unique gene identifiers.
 
     Returns:
-        Tuple of `(cleaned_ensembl_ids, kept_column_indices)`.
+        Tuple of `(resolved_gene_ids, kept_column_indices)`.
 
     Raises:
-        ValueError: If no valid Ensembl gene IDs are found.
+        ValueError: If no valid gene identifiers remain.
     """
     var_df = as_dataframe(adata.var)
     raw_gene_ids = (
@@ -87,9 +90,14 @@ def _resolve_unique_ensembl_ids(
     n_duplicates = 0
 
     for col_idx, raw_id in enumerate(raw_gene_ids):
-        cleaned_id = gene_counts_condition.clean_gene_id(raw_id)
-        if not gene_counts_condition.is_valid_ensembl_id(cleaned_id):
-            continue
+        if require_ensembl_ids:
+            cleaned_id = gene_counts_condition.clean_gene_id(raw_id)
+            if not gene_counts_condition.is_valid_ensembl_id(cleaned_id):
+                continue
+        else:
+            cleaned_id = str(raw_id).strip()
+            if not cleaned_id or cleaned_id.lower() == "nan":
+                continue
         if cleaned_id in seen_ids:
             n_duplicates += 1
             continue
@@ -98,19 +106,25 @@ def _resolve_unique_ensembl_ids(
         kept_indices.append(col_idx)
 
     if n_duplicates > 0:
+        id_kind = (
+            "Ensembl gene ID(s) after stripping version suffixes"
+            if require_ensembl_ids
+            else "gene ID(s)"
+        )
         warnings.warn(
-            f"Dropped {n_duplicates} duplicate Ensembl gene ID(s) after stripping version suffixes "
-            "(kept first occurrence).",
+            f"Dropped {n_duplicates} duplicate {id_kind} (kept first occurrence).",
             UserWarning,
             stacklevel=3,
         )
 
     if not kept_ids:
         col_hint = f" or `adata.var[{gene_id_col!r}]`" if gene_id_col else ""
-        raise ValueError(
-            f"No valid human Ensembl gene IDs (ENSG...) found in `adata.var_names`{col_hint}. "
-            "AlphaGenome 2 requires Ensembl gene IDs for cell_conditioning."
-        )
+        if require_ensembl_ids:
+            raise ValueError(
+                f"No valid human Ensembl gene IDs (ENSG...) found in `adata.var_names`{col_hint}. "
+                "AlphaGenome 2 requires Ensembl gene IDs for cell_conditioning."
+            )
+        raise ValueError(f"No valid gene identifiers found in `adata.var_names`{col_hint}.")
 
     return kept_ids, np.asarray(kept_indices, dtype=np.int64)
 
@@ -120,22 +134,26 @@ def prepare_rna_anndata(
     *,
     counts_layer: str | None = None,
     gene_id_col: str | None = None,
+    require_ensembl_ids: bool = True,
     min_genes_per_cell: int = 1,
     n_top_genes: int = 2000,
     n_pcs: int = 30,
     n_neighbors: int = 15,
     random_state: int = 42,
 ) -> PreparedRNA:
-    """Validate raw counts + Ensembl IDs and compute PCA/kNN graph for clustering.
+    """Validate raw counts + gene IDs and compute PCA/kNN graph for clustering.
 
     Args:
         adata: Input human scRNA-seq AnnData object.
         counts_layer: Optional `.layers` key storing raw integer UMI counts. If `None`,
             `adata.X` is used.
-        gene_id_col: Optional `.var` column containing Ensembl gene IDs. If `None`,
+        gene_id_col: Optional `.var` column containing gene IDs. If `None`,
             `adata.var_names` is used.
-        min_genes_per_cell: Minimum number of non-zero Ensembl genes required per cell
-            (clamped to `>= 1` because AG2 rejects empty cells).
+        require_ensembl_ids: If `True` (default, required by AlphaGenome 2), retain only valid
+            human `ENSG...` IDs. If `False` (e.g., for Sequoia with gene-symbol inputs),
+            retain all unique non-empty gene names.
+        min_genes_per_cell: Minimum number of non-zero genes required per cell
+            (clamped to `>= 1` so conditioning cells are non-empty).
         n_top_genes: Maximum number of highly variable genes selected for PCA.
         n_pcs: Target number of principal components.
         n_neighbors: Number of neighbors for the Scanpy RNA kNN graph.
@@ -145,34 +163,40 @@ def prepare_rna_anndata(
         `PreparedRNA` holding `analysis_adata` and `raw_counts_adata` with identical cell order.
 
     Raises:
-        ValueError: If counts are non-integer/negative, no Ensembl IDs exist, or fewer
+        ValueError: If counts are non-integer/negative, no valid gene IDs exist, or fewer
             than 3 cells / 3 genes remain after filtering.
     """
     raw_csr = _extract_raw_umi_csr(adata, counts_layer=counts_layer)
-    ensembl_ids, kept_gene_idx = _resolve_unique_ensembl_ids(adata, gene_id_col=gene_id_col)
+    resolved_ids, kept_gene_idx = _resolve_unique_gene_ids(
+        adata,
+        gene_id_col=gene_id_col,
+        require_ensembl_ids=require_ensembl_ids,
+    )
     filtered_csr = raw_csr[:, kept_gene_idx].tocsr()
     filtered_csr.eliminate_zeros()
 
-    # AlphaGenome 2 requires every conditioning cell to have at least 1 non-zero gene count.
+    # Conditioning cells must contain at least 1 non-zero gene count.
     expressed_genes_per_cell = np.diff(filtered_csr.indptr)
     min_required_genes = max(1, int(min_genes_per_cell))
     valid_cell_mask = expressed_genes_per_cell >= min_required_genes
     if not np.any(valid_cell_mask):
-        raise ValueError(f"No cells have at least {min_required_genes} non-zero Ensembl genes.")
+        gene_label = "Ensembl genes" if require_ensembl_ids else "genes"
+        raise ValueError(f"No cells have at least {min_required_genes} non-zero {gene_label}.")
 
     filtered_csr = filtered_csr[valid_cell_mask].tocsr()
     filtered_csr.eliminate_zeros()
 
     obs_df = as_dataframe(adata.obs).iloc[np.flatnonzero(valid_cell_mask)].copy()
     var_df = as_dataframe(adata.var).iloc[kept_gene_idx].copy()
-    var_df.index = ensembl_ids
-    var_df.index.name = "ensembl_id"
+    var_df.index = resolved_ids
+    var_df.index.name = "ensembl_id" if require_ensembl_ids else "gene_id"
 
     raw_counts_adata = ad.AnnData(X=filtered_csr, obs=obs_df.copy(), var=var_df.copy())
 
     if raw_counts_adata.n_obs < 3 or raw_counts_adata.n_vars < 3:
+        gene_label = "valid Ensembl genes" if require_ensembl_ids else "valid genes"
         raise ValueError(
-            f"Need at least 3 cells and 3 valid Ensembl genes for PCA/clustering, "
+            f"Need at least 3 cells and 3 {gene_label} for PCA/clustering, "
             f"got shape {raw_counts_adata.shape}."
         )
 

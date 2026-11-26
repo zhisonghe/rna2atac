@@ -7,32 +7,47 @@ import json
 
 import anndata as ad
 
-from rna2atac.ag2_client import MockAlphaGenome2Predictor
+from rna2atac.ag2_client import BaseATACPredictor, MockAlphaGenome2Predictor
 from rna2atac.api import RNA2ATAC
 from rna2atac.mock_data import generate_mock_multiome
+from rna2atac.sequoia_client import MockSequoiaATACPredictor
 
 
 def _cmd_mock_demo(args: argparse.Namespace) -> None:
-    print("Generating synthetic human multiome dataset...")
+    print(f"Generating synthetic human multiome dataset (backend={args.backend})...")
     mock = generate_mock_multiome(
         n_cells=args.n_cells,
         n_genes=args.n_genes,
         n_peaks=args.n_peaks,
         seed=args.seed,
     )
-    predictor = MockAlphaGenome2Predictor(
-        peaks_df=mock.peaks_df,
-        tf_to_peak_weights=mock.tf_to_peak_weights,
-        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
-        protocol=args.protocol,
-        cache_dir=args.cache_dir,
-        seed=args.seed,
-    )
+    predictor: BaseATACPredictor
+    if args.backend == "sequoia":
+        protocol = args.protocol or "sequoia"
+        predictor = MockSequoiaATACPredictor(
+            peaks_df=mock.peaks_df,
+            tf_to_peak_weights=mock.tf_to_peak_weights,
+            constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+            rna_for_stats=mock.rna,
+            protocol=protocol,
+            cache_dir=args.cache_dir,
+            seed=args.seed,
+        )
+    else:
+        protocol = args.protocol or "10x_scatac"
+        predictor = MockAlphaGenome2Predictor(
+            peaks_df=mock.peaks_df,
+            tf_to_peak_weights=mock.tf_to_peak_weights,
+            constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+            protocol=protocol,
+            cache_dir=args.cache_dir,
+            seed=args.seed,
+        )
     model = RNA2ATAC(
         mock.rna,
         mock.peaks_df,
         predictor=predictor,
-        protocol=args.protocol,
+        protocol=protocol,
         cache_dir=args.cache_dir,
         seed=args.seed,
     )
@@ -43,15 +58,16 @@ def _cmd_mock_demo(args: argparse.Namespace) -> None:
         weight_method=args.weight_method,
         top_m=args.top_m,
     )
-    model.pack_windows()
+    if predictor.requires_windows:
+        model.pack_windows()
 
-    print("\n=== API Budget Summary ===")
+    print("\n=== Budget Summary ===")
     print(json.dumps(model.budget_summary().to_dict(), indent=2))
 
     model.predict(show_progress=False, max_workers=args.max_workers)
     print(
-        f"Mock predictor stats: calls={predictor.api_calls_made}, cache_hits={predictor.cache_hits}, "
-        f"protocol={args.protocol}"
+        f"Mock predictor stats: backend={args.backend}, calls={predictor.api_calls_made}, "
+        f"cache_hits={predictor.cache_hits}, protocol={protocol}"
     )
 
     print("\n=== Soft-Weight Method Comparison (Zero Extra API Calls) ===")
@@ -118,13 +134,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_mock = sub.add_parser("mock-demo", help="Run end-to-end prototype demo on synthetic data.")
+    p_mock.add_argument("--backend", default="ag2", choices=["ag2", "sequoia"])
     p_mock.add_argument("--n-cells", type=int, default=600)
     p_mock.add_argument("--n-genes", type=int, default=300)
     p_mock.add_argument("--n-peaks", type=int, default=120)
     p_mock.add_argument("--target-k", type=int, default=12)
     p_mock.add_argument("--min-cells-per-metacell", type=int, default=15)
     p_mock.add_argument("--sampling", default="core", choices=["core", "random"])
-    p_mock.add_argument("--protocol", default="10x_scatac")
+    p_mock.add_argument("--protocol", default=None)
     p_mock.add_argument(
         "--weight-method",
         default="knn_diffusion",

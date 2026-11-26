@@ -36,6 +36,7 @@ ProtocolChoice = Literal[
     "share_seq",
     "easy_sci_atac",
     "sci_atac",
+    "sequoia",
     "mean_all",
 ]
 PeakAggMethod = Literal["mean", "sum", "max"]
@@ -174,6 +175,8 @@ def select_sc_atac_track_indices(
             for idx, desc in enumerate(descriptions)
             if ("sciatac" in desc) and ("easysci" not in desc)
         ]
+    elif protocol == "sequoia":
+        matched = [idx for idx, desc in enumerate(descriptions) if "sequoia" in desc]
     elif isinstance(protocol, str) and protocol.startswith("regex:"):
         pattern = re.compile(protocol[len("regex:") :], flags=re.IGNORECASE)
         matched = [idx for idx, desc in enumerate(descriptions) if pattern.search(desc)]
@@ -182,9 +185,10 @@ def select_sc_atac_track_indices(
         raise ValueError(
             f"Unsupported protocol={protocol!r}. Live AlphaGenome 2 SC_ATAC provides "
             f"5 tracks (`scATAC-seq 10X` cellranger/bowtie2, `SHARE-seq`, `EasySci-ATAC`, "
-            f"`sciATAC-seq`) and does not have a separate 10x Multiome channel.\n"
-            f"Use '10x_scatac' (default), '10x_scatac_all', '10x_scatac_bowtie2', "
-            f"'share_seq', 'easy_sci_atac', 'sci_atac', 'mean_all', or 'regex:<pattern>'.\n"
+            f"`sciATAC-seq`) and does not have a separate 10x Multiome channel; Sequoia provides "
+            f"a single `'sequoia'` accessibility track.\n"
+            f"Use '10x_scatac' (default for AG2), '10x_scatac_all', '10x_scatac_bowtie2', "
+            f"'share_seq', 'easy_sci_atac', 'sci_atac', 'sequoia', 'mean_all', or 'regex:<pattern>'.\n"
             f"Available tracks:\n{available}"
         )
 
@@ -271,16 +275,25 @@ def pool_all_channels_over_peaks(
 
 
 class BaseATACPredictor(ABC):
-    """Abstract base class for predicting metacell-by-peak `SC_ATAC` matrices over windows."""
+    """Abstract base class shared by all RNA-to-ATAC backends (AlphaGenome 2, Sequoia, mocks)."""
+
+    backend_name: str = "alphagenome2"
+    default_protocol: ProtocolChoice | str = "10x_scatac"
+    requires_windows: bool = True
+    requires_ensembl_ids: bool = True
+    max_conditioning_cells: int | None = dna_client.MAX_CONDITIONING_CELLS
+    supports_direct_single_cell: bool = False
 
     def __init__(
         self,
         *,
-        protocol: ProtocolChoice | str = "10x_scatac",
+        protocol: ProtocolChoice | str | None = None,
         peak_agg: PeakAggMethod = "mean",
         cache_dir: str | Path | None = None,
     ) -> None:
-        self.protocol: ProtocolChoice | str = protocol
+        self.protocol: ProtocolChoice | str = (
+            protocol if protocol is not None else self.default_protocol
+        )
         self.peak_agg: PeakAggMethod = peak_agg
         self.cache_dir: Path | None = Path(cache_dir) if cache_dir is not None else None
         if self.cache_dir is not None:
@@ -291,8 +304,46 @@ class BaseATACPredictor(ABC):
 
     @property
     def predictor_id(self) -> str:
-        """Predictor class tag included in cache keys so live and mock runs never collide."""
+        """Predictor class tag included in cache keys so backends and mocks never collide."""
         return type(self).__name__
+
+    @abstractmethod
+    def predict_metacell_peaks_all_channels(
+        self,
+        conditioning_adatas: dict[str, ad.AnnData],
+        metacell_names: Sequence[str],
+        windows: Sequence[PackedWindow],
+        peaks_df: pd.DataFrame,
+        *,
+        show_progress: bool = True,
+        max_workers: int = 1,
+    ) -> MetacellPredictionResult:
+        """Predict `(K_metacells, N_peaks, N_channels)` accessibility scores."""
+
+    def predict_metacell_peaks(
+        self,
+        conditioning_adatas: dict[str, ad.AnnData],
+        metacell_names: Sequence[str],
+        windows: Sequence[PackedWindow],
+        peaks_df: pd.DataFrame,
+        *,
+        show_progress: bool = True,
+        max_workers: int = 1,
+    ) -> Float32Array:
+        """Predict a `(K_metacells, N_peaks)` `SC_ATAC` matrix for `self.protocol`."""
+        result = self.predict_metacell_peaks_all_channels(
+            conditioning_adatas=conditioning_adatas,
+            metacell_names=metacell_names,
+            windows=windows,
+            peaks_df=peaks_df,
+            show_progress=show_progress,
+            max_workers=max_workers,
+        )
+        return result.select_protocol(self.protocol)
+
+
+class BaseWindowATACPredictor(BaseATACPredictor):
+    """Window-based `BaseATACPredictor` (AlphaGenome 2 and compatible genomic-interval tracks)."""
 
     @abstractmethod
     def _predict_window_track(
@@ -476,27 +527,6 @@ class BaseATACPredictor(ABC):
             cache_hits=self.cache_hits - hits_before,
         )
 
-    def predict_metacell_peaks(
-        self,
-        conditioning_adatas: dict[str, ad.AnnData],
-        metacell_names: Sequence[str],
-        windows: Sequence[PackedWindow],
-        peaks_df: pd.DataFrame,
-        *,
-        show_progress: bool = True,
-        max_workers: int = 1,
-    ) -> Float32Array:
-        """Predict a `(K_metacells, N_peaks)` `SC_ATAC` matrix for `self.protocol`."""
-        result = self.predict_metacell_peaks_all_channels(
-            conditioning_adatas=conditioning_adatas,
-            metacell_names=metacell_names,
-            windows=windows,
-            peaks_df=peaks_df,
-            show_progress=show_progress,
-            max_workers=max_workers,
-        )
-        return result.select_protocol(self.protocol)
-
 
 def _resolve_api_key(explicit_key: str | None) -> str | None:
     """Resolve `ALPHAGENOME_API_KEY` without mutating global `os.environ`.
@@ -517,7 +547,7 @@ def _resolve_api_key(explicit_key: str | None) -> str | None:
     return None
 
 
-class AlphaGenome2Predictor(BaseATACPredictor):
+class AlphaGenome2Predictor(BaseWindowATACPredictor):
     """Live AlphaGenome 2 API client for human scRNA-conditioned `SC_ATAC` prediction."""
 
     def __init__(
@@ -600,7 +630,7 @@ class AlphaGenome2Predictor(BaseATACPredictor):
         raise last_error
 
 
-class MockAlphaGenome2Predictor(BaseATACPredictor):
+class MockAlphaGenome2Predictor(BaseWindowATACPredictor):
     """Thread-safe offline mock AG2 predictor mirroring the exact 5 live `SC_ATAC` channels."""
 
     MOCK_PROTOCOLS: tuple[dict[str, str], ...] = (

@@ -1,6 +1,10 @@
-# `rna2atac` — AlphaGenome 2 RNA → ATAC Prediction for Cross-Modal Integration
+# `rna2atac` — RNA → ATAC Prediction for Cross-Modal Integration (AlphaGenome 2 & Sequoia)
 
-A notebook-first Python package for predicting single-cell chromatin accessibility (`scATAC-seq`) profiles from human `scRNA-seq` data using Google DeepMind's **AlphaGenome 2** (`alphagenome.models.v2`) expression conditioning (`cell_conditioning`), with universal **ENCODE Registry V4 GRCh38 cCRE** feature mapping, **ATAC-only weighted-kNN diffusion denoising**, and **unpaired cross-modal integration benchmarking**.
+A notebook-first Python package for predicting single-cell chromatin accessibility (`scATAC-seq`) profiles from human `scRNA-seq` data using either:
+* **AlphaGenome 2** (`alphagenome.models.v2`, `AlphaGenome2Predictor`) expression conditioning (`cell_conditioning`), or
+* **Sequoia** (`quadbio/sequoia`, `SequoiaATACPredictor`) Part 1 chromatin accessibility models (`AccessibilityModel` / `JointModel` checkpoints taking peak genomic sequences or embeddings + TF expression),
+
+paired with universal **ENCODE Registry V4 GRCh38 cCRE** feature mapping, **ATAC-only weighted-kNN diffusion denoising**, and **unpaired cross-modal integration benchmarking**.
 
 For full experimental history, design decisions, code-review hardening log, and PBMC 3k benchmark tables, see [`docs/progress_report.md`](docs/progress_report.md).
 
@@ -43,6 +47,14 @@ printf "Enter ALPHAGENOME_API_KEY (typing hidden): " && read -s val && echo && e
 ```
 
 `AlphaGenome2Predictor` resolves `ALPHAGENOME_API_KEY` lazily on cache misses without mutating `os.environ` (precedence: explicit `api_key` → `os.environ` → workspace `.env` → `~/.env`), so 100%-cached notebooks run offline without an API key.
+
+### Optional: Sequoia Backend Setup (`quadbio/sequoia`)
+To run real pretrained Sequoia Part 1 accessibility checkpoints (`model.pt` saved by `sequoia.JointModel.save()`), install the optional `sequoia` extra together with `sequoia-sc` (offline mock testing with `MockSequoiaATACPredictor` requires no extra installation):
+
+```bash
+uv sync --python 3.12 --extra sequoia
+uv pip install "git+https://github.com/quadbio/sequoia.git"
+```
 
 ---
 
@@ -134,11 +146,49 @@ summary, results = model.benchmark_integration(
 summary[["rel_pair_dist_median", "within_ct_rel_dist_median", "foscttm", "label_transfer_acc_rna2atac"]]
 ```
 
+### Example 3: Sequoia Backend (Offline Mock & Pretrained Checkpoint)
+
+```python
+import rna2atac
+
+# --- A. Offline mock validation (no PyTorch or Sequoia installation required) ---
+mock = rna2atac.generate_mock_multiome(n_cells=600, n_genes=300, n_peaks=120, seed=42)
+sq_mock = rna2atac.MockSequoiaATACPredictor(
+    peaks_df=mock.peaks_df,
+    tf_to_peak_weights=mock.tf_to_peak_weights,
+    constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+    rna_for_stats=mock.rna,
+    cache_dir="cache/sequoia_mock_demo",
+)
+model = rna2atac.RNA2ATAC(mock.rna, peaks=mock.peaks_df, predictor=sq_mock, cache_dir="cache/sequoia_mock_demo")
+
+# Mode 1: Metacell workflow + soft-weight propagation (apples-to-apples with AG2; no 1-Mb packing needed)
+pred_mc = model.build_metacells(target_k=12).predict()
+model.compare_weight_methods(mock.atac)
+
+# Mode 2: Native direct single-cell prediction with optional TF-kNN smoothing
+pred_sc = model.predict(direct_single_cell=True, smooth_tf_knn=True)
+
+# --- B. Real pretrained Sequoia checkpoint (when available) ---
+# predictor = rna2atac.SequoiaATACPredictor(
+#     checkpoint_path="runs/pbmc/model.pt",        # or model=loaded_joint_model
+#     tf_names="processed/tfs_with_motif.txt",     # only needed if training files are not on disk
+#     genome_fasta="/path/to/hg38.fa",             # for CrestedEncoder / AlphaGenomeEncoder models
+#     # peak_embeddings="processed/peaks_ag.npz",  # or for SequenceEmbeddings models
+#     # motifs="processed/motifs.npz",             # if accessibility_tf_binding=True
+#     device="cuda",
+#     cache_dir="cache/pbmc_sequoia",
+# )
+# model = rna2atac.RNA2ATAC(rna_adata, peaks=target_peaks, predictor=predictor)
+# pred_atac = model.predict(direct_single_cell=True, smooth_tf_knn=True)
+```
+
 ### Bonus: CLI Usage
 
 ```bash
-# Offline mock benchmark
-.venv/bin/rna2atac mock-demo --target-k 12 --protocol 10x_scatac --max-workers 4
+# Offline mock benchmark (AlphaGenome 2 or Sequoia backend)
+.venv/bin/rna2atac mock-demo --backend ag2 --target-k 12 --protocol 10x_scatac --max-workers 4
+.venv/bin/rna2atac mock-demo --backend sequoia --target-k 12
 
 # Estimate live AG2 budget without making API calls (--output is optional with --dry-run)
 .venv/bin/rna2atac predict --rna-h5ad my_rna.h5ad --peaks-bed peaks.bed --dry-run
@@ -203,13 +253,24 @@ All types below are exported directly from `rna2atac`:
 * `run_rna2atac_pipeline(rna_adata, peaks, *, predictor=None, protocol="10x_scatac", ..., max_workers=1, dry_run=False, seed=42) -> PipelineResult`
 * `repropagate_with_method(result, *, weight_method, top_m=4, diffusion_steps=3, rbf_temperature=1.0, propagation_scale="linear", protocol=None, seed=42) -> AnnData`
 
-#### Genomic Intervals & AlphaGenome 2 Clients (`intervals`, `ag2_client`)
+#### Genomic Intervals, AlphaGenome 2 & Sequoia Clients (`intervals`, `ag2_client`, `sequoia_client`)
 * `parse_peaks(peaks) -> DataFrame`
 * `pack_peaks_into_intervals(peaks_df, *, window_length=1_048_576, edge_margin=32_768) -> list[PackedWindow]`
 * `estimate_api_budget(n_metacells, windows) -> dict`
+* `BaseATACPredictor` / `BaseWindowATACPredictor` — shared predictor ABCs (`backend_name`, `default_protocol`, `requires_windows`, `requires_ensembl_ids`, `max_conditioning_cells`, `supports_direct_single_cell`).
 * `AlphaGenome2Predictor(*, api_key=None, protocol="10x_scatac", peak_agg="mean", cache_dir=None, max_retries=4, base_backoff_s=2.0, timeout=120.0)`
 * `MockAlphaGenome2Predictor(peaks_df, tf_to_peak_weights, constitutive_baseline, *, protocol="10x_scatac", peak_agg="mean", cache_dir=None, resolution=128, noise_std=0.05, seed=42)`
 * `select_sc_atac_track_indices(metadata, protocol="10x_scatac") -> ndarray`
+* `SequoiaATACPredictor(*, model=None, checkpoint_path=None, data=None, genome_fasta=None, peak_embeddings=None, standardize_embeddings=False, standardize_stats_path=None, motifs=None, tf_names=None, tf_mean=None, tf_std=None, acc_log_lib_reference=None, seq_len=None, gene_symbol_col=None, reference_library_size=None, metacell_tf_agg="mean_log1p", peak_batch_size=256, cell_chunk_size=2048, device=None, protocol="sequoia", cache_dir=None)`
+  * Also exposes `.predict_cells(rna_adata, peaks_df, *, analysis_adata=None, smooth_tf_knn=False, smooth_tf_steps=1, show_progress=True) -> AnnData` for direct single-cell prediction without metacells.
+* `SequoiaModelBundle.from_joint_model(joint_model)` / `SequoiaModelBundle.from_checkpoint(checkpoint_path, *, data=None, tf_names=None, device=None)`
+* `MockSequoiaATACPredictor(...)` / `MockSequoiaAccessibilityModel(...)` — pure-NumPy offline Sequoia mock exercising the full adapter pipeline (precomputed embeddings, `pyfaidx` FASTA one-hot windows, TF-binding motifs, caching, metacell & single-cell inference).
+* `extract_peak_one_hot_windows(peaks_df, genome_fasta, *, seq_len=2114) -> ndarray`
+* `load_sequoia_peak_embeddings(embeddings_source, peaks_df, *, standardize=False, standardize_stats_path=None) -> ndarray`
+* `load_sequoia_motif_matrix(motifs_source, peaks_df) -> ndarray`
+* `extract_sequoia_tf_expression(rna_adata, tf_names, *, gene_symbol_col=None, reference_library_size=None) -> tuple[ndarray, list[str]]`
+* `smooth_tf_expression_knn(tf_matrix, connectivities, *, n_steps=1, include_self=True) -> ndarray`
+* `write_mock_genome_fasta(peaks_df, fasta_path, *, tf_to_peak_weights=None, constitutive_baseline=None, seq_len=256, seed=42) -> Path`
 
 #### ENCODE cCREs & ATAC Denoising (`ccres`, `denoise`)
 * `download_encode_ccres(version="v4", data_dir="data/encode_ccres", *, force=False) -> Path`

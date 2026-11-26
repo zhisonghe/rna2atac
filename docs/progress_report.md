@@ -138,3 +138,28 @@ With mid-rank tie correction and fixed `gmm`/`topk_rbf`, **all three soft-cluste
    * **Cross-cohort out-of-sample test:** Select `dELS` windows on `pbmc_3k` and evaluate unseen `pbmc_10k`, plus an imbalanced-proportion stress test (downsampling one lineage 5× in ATAC).
    * **Harder biology:** Benchmark on continuous differentiation (e.g., BMMC hematopoiesis / brain organoids where chromatin priming precedes transcription).
    * **Graph/OT integration backends:** Plug AG2-predicted `dELS` into **GLUE** (state-aware regulatory guidance graph) or **moscot / Optimal Transport**.
+
+---
+
+## 6. Alternative Backend: Sequoia Part 1 Chromatin Accessibility Model (`quadbio/sequoia`)
+
+### 6.1 API Inspection & Architectural Alignment
+Following inspection of `quadbio/sequoia` (`sequoia.api.model.JointModel`, `sequoia.api.inference.InferenceMixin`, `sequoia.models.accessibility.AccessibilityModel`, `sequoia.api.sequence`, and `sequoia.utils.regulators`), we incorporated Sequoia's Part 1 chromatin accessibility model as a first-class drop-in alternative to AlphaGenome 2:
+
+| Dimension | AlphaGenome 2 (`AlphaGenome2Predictor`) | Sequoia Part 1 (`SequoiaATACPredictor`) |
+| :--- | :--- | :--- |
+| **Granularity** | 1-Mb genomic intervals (`pack_peaks_into_intervals`) + remote gRPC API | Peak-level local PyTorch inference (no 1-Mb window packing required) |
+| **Sequence input** | Internal GRCh38 reference sequence on AG2 server | Precomputed peak embeddings (`SequenceEmbeddings` `.npz`/array) **or** on-the-fly `ACGT` one-hot DNA windows from `genome_fasta` (`CrestedEncoder` 2,114 bp / `AlphaGenomeEncoder` 5,000 bp) |
+| **RNA conditioning input** | Raw integer UMI counts on unique human Ensembl IDs (`ENSG...`), $\le 256$ cells/metacell | Library-normalized `log1p` TF expression on ordered TF gene symbols (`build_tf_expr` scaling + training `tf_mean`/`tf_std` z-scoring or `HillInput`), optional `motifs` when `accessibility.needs_motifs=True` |
+| **Cell aggregation** | Metacells ($K$) + soft-membership propagation $W$ | Supports **both** metacell workflow (`mean_log1p` matching Sequoia `tf_knn` scale, or `pseudobulk`) **and** native `direct_single_cell=True` (with optional RNA kNN TF smoothing `smooth_tf_knn=True`) |
+| **Output & caching** | 5 protocol channels (`sc_atac_track_metadata.csv`) | 1 `"sequoia"` accessibility channel (`sequoia_track_metadata.csv`, isolated content-addressed v3 `.npz` cache) |
+
+### 6.2 Implementation Summary
+1. **Generalized Predictor Hierarchy (`ag2_client.py`, `prep.py`, `metacells.py`):**
+   * Split `BaseATACPredictor` (capability flags: `backend_name`, `default_protocol`, `requires_windows`, `requires_ensembl_ids`, `max_conditioning_cells`, `supports_direct_single_cell`) from `BaseWindowATACPredictor` (AG2 window-track loop), preserving 100% backwards compatibility.
+   * Extended `prepare_rna_anndata(..., require_ensembl_ids=...)` and `build_metacells(..., max_cells_per_metacell=None, enforce_ag2_limit=...)` so Sequoia accepts both Ensembl-indexed (with `var["gene_symbol"]`) and gene-symbol-only `AnnData` inputs without AG2's 256-cell cap.
+2. **Sequoia Backend (`sequoia_client.py`):**
+   * `SequoiaModelBundle.from_joint_model(...)` and `SequoiaModelBundle.from_checkpoint(...)`: loads a saved `JointModel.save()` checkpoint via `JointModel.load` when original training files are present, or reconstructs standalone `AccessibilityModel` directly from `ckpt["options"]` + `ckpt["accessibility"]` + `ckpt["tf_mean"]` + `ckpt["tf_std"]` when a portable checkpoint is shared without the original training dataset.
+   * Lazy imports for `torch` and `sequoia` (declared under optional `[project.optional-dependencies] sequoia` in `pyproject.toml`), so AG2-only environments remain lightweight.
+   * Full mock validation suite (`MockSequoiaAccessibilityModel`, `MockSequoiaATACPredictor`, `write_mock_genome_fasta`, and `tests/test_sequoia_backend.py`) exercising precomputed `.npz` embeddings, `pyfaidx` FASTA one-hot window fetching, `tf_binding` motifs, `JointModel` duck-typing, AG2/Sequoia shared-directory cache isolation, metacell propagation, direct single-cell prediction (`smooth_tf_knn=True`), gene-symbol-only inputs, functional pipeline, and CLI (`rna2atac mock-demo --backend sequoia`).
+   * *Pending real biological benchmark:* Once a pretrained Sequoia accessibility checkpoint (`model.pt`) for human PBMCs (or another shared multiome cohort) is available, drop `SequoiaATACPredictor(checkpoint_path=..., genome_fasta=...)` directly into `RNA2ATAC` to compare Sequoia vs. AlphaGenome 2 head-to-head on the exact same ENCODE4 cCRE integration benchmark.
