@@ -12,11 +12,13 @@ For full experimental history, design decisions, code-review hardening log, and 
 
 ## Workflow Overview
 
-1. **Preprocess & Validate (`prep.py`):** Verify raw integer UMI counts and unique human Ensembl IDs (`ENSG...`) required by AG2 `cell_conditioning`, while computing PCA + kNN graph on log-normalized RNA.
-2. **Metacell Aggregation & Soft Weights (`metacells.py`):** Cluster scRNA-seq via post-merge binary-searched Leiden clustering to a target API budget $K$ (merging tiny clusters by RNA kNN connectivity, sampling up to 256 cells per metacell) and build a sparse row-stochastic soft-membership matrix $W \in \mathbb{R}_{\ge 0}^{N \times K}$ (`knn_diffusion` default, plus fixed-mean QDA `gmm`, intra-cluster `topk_rbf`, and `hard`).
-3. **Regulatory Vocabulary & Greedy Packing (`ccres.py`, `intervals.py`):** Map measured scATAC onto universal **ENCODE Registry V4 GRCh38 cCREs** (`dELS`, `pELS`, `PLS`, `min_overlap_bp=50`), select ATAC-differentially-accessible distal enhancers (`select_da_ccre_windows`, strictly ATAC-only), and pack them into the minimal number of 1-Mb AG2 windows.
-4. **AlphaGenome 2 `SC_ATAC` Prediction (`ag2_client.py`):** Query `OutputType.SC_ATAC` across `(metacell × window)` pairs in parallel (`max_workers`) with **thread-safe, content-addressed 5-channel disk caching** (default protocol: `10x_scatac` = `scATAC-seq 10X` cellranger).
-5. **Single-Cell Propagation & Integration (`propagate.py`, `denoise.py`, `integrate.py`):** Propagate metacell predictions back to single cells via $\hat{A}_{\text{cell}} = W \hat{A}_{\text{metacell}}$, optionally denoise measured scATAC (and symmetrically `GeneActivity`) with ATAC-only weighted-kNN diffusion (`cellmapper`/`HNOCA-tools` style), and benchmark unpaired cross-modal integration (linear chord relative distance, mid-rank tie-corrected FOSCTTM, label transfer, and Hybrid complementarity).
+1. **Preprocess & Validate (`prep.py`):** Verify raw integer UMI counts and gene IDs (unique human Ensembl `ENSG...` IDs for AlphaGenome 2, or gene symbols / Ensembl IDs with `var["gene_symbol"]` for Sequoia), while computing PCA + kNN graph on log-normalized RNA.
+2. **Metacell Aggregation & Soft Weights (`metacells.py`):** Cluster scRNA-seq via post-merge binary-searched Leiden clustering to a target budget $K$ (merging tiny clusters by RNA kNN connectivity; capped at $\le 256$ cells/metacell for AG2, uncapped for Sequoia) and build a sparse row-stochastic soft-membership matrix $W \in \mathbb{R}_{\ge 0}^{N \times K}$ (`knn_diffusion` default, plus fixed-mean QDA `gmm`, intra-cluster `topk_rbf`, and `hard`). *(Optional for Sequoia, which also supports direct single-cell prediction.)*
+3. **Regulatory Vocabulary & Greedy Packing (`ccres.py`, `intervals.py`):** Map measured scATAC onto universal **ENCODE Registry V4 GRCh38 cCREs** (`dELS`, `pELS`, `PLS`, `min_overlap_bp=50`), select ATAC-differentially-accessible distal enhancers (`select_da_ccre_windows`, strictly ATAC-only), and—for AlphaGenome 2—pack them into the minimal number of 1-Mb windows.
+4. **Chromatin Accessibility Prediction (`ag2_client.py` / `sequoia_client.py`):**
+   * **AlphaGenome 2 (`AlphaGenome2Predictor`):** Query `OutputType.SC_ATAC` across `(metacell × window)` pairs in parallel (`max_workers`) with **thread-safe, content-addressed 5-channel disk caching** (default protocol: `10x_scatac` = `scATAC-seq 10X` cellranger).
+   * **Sequoia (`SequoiaATACPredictor`):** Run a pretrained Sequoia Part 1 `AccessibilityModel` locally over target peaks (precomputed peak embeddings or on-the-fly `pyfaidx` FASTA one-hot windows + library-normalized `log1p` TF expression, plus optional `motifs`) at either metacell level or directly per single cell (`direct_single_cell=True`), with isolated content-addressed disk caching.
+5. **Single-Cell Propagation & Integration (`propagate.py`, `denoise.py`, `integrate.py`):** Propagate metacell predictions back to single cells via $\hat{A}_{\text{cell}} = W \hat{A}_{\text{metacell}}$ (or use direct Sequoia single-cell predictions), optionally denoise measured scATAC (and symmetrically `GeneActivity`) with ATAC-only weighted-kNN diffusion (`cellmapper`/`HNOCA-tools` style), and benchmark unpaired cross-modal integration (linear chord relative distance, mid-rank tie-corrected FOSCTTM, label transfer, and Hybrid complementarity).
 
 ---
 
@@ -207,7 +209,7 @@ RNA2ATAC(
     *,
     counts_layer=None,
     gene_id_col=None,
-    protocol="10x_scatac",
+    protocol=None,
     peak_agg="mean",
     cache_dir=None,
     predictor=None,
@@ -221,17 +223,19 @@ RNA2ATAC(
 
 | Parameter / Attribute / Method | Description |
 | :--- | :--- |
-| `rna_adata` | Human `anndata.AnnData` with raw integer UMI counts (in `.X` or `counts_layer`) and Ensembl gene IDs (`ENSG...` in `.var_names` or `gene_id_col`). |
+| `rna_adata` | Human `anndata.AnnData` with raw integer UMI counts (in `.X` or `counts_layer`). AlphaGenome 2 requires Ensembl gene IDs (`ENSG...` in `.var_names` or `gene_id_col`); Sequoia accepts either Ensembl-indexed AnnData (with `var["gene_symbol"]`) or gene-symbol-indexed AnnData. |
 | `peaks` | Target regulatory regions: `DataFrame` (`chrom`, `start`, `end`), path to BED/TSV file, or sequence of `"chr1:start-end"` / `"chr1-start-end"` strings. |
-| `protocol` | Live AG2 `SC_ATAC` protocol channel selector: **`"10x_scatac"`** / `"10x_scatac_cellranger"` *(default)*, `"10x_scatac_bowtie2"`, `"10x_scatac_all"`, `"share_seq"`, `"easy_sci_atac"`, `"sci_atac"`, `"mean_all"`, or `"regex:<pattern>"`. |
-| `.analysis_adata` / `.raw_counts_adata` | Properties returning the log-normalized PCA/kNN `AnnData` and the validated raw integer CSR `AnnData` for AG2 conditioning. |
-| `.build_metacells(*, target_k=20, max_cells_per_metacell=256, min_cells_per_metacell=15, sampling="core", weight_method="knn_diffusion", top_m=4, diffusion_steps=3, rbf_temperature=1.0)` | Runs post-merge Leiden clustering, subsamples $\le 256$ cells per metacell, builds sparse soft-membership matrix $W$, and invalidates any prior in-memory predictions. |
+| `protocol` | Channel selector. Defaults to `predictor.default_protocol`: **`"10x_scatac"`** / `"10x_scatac_cellranger"` for AG2 (also `"10x_scatac_bowtie2"`, `"10x_scatac_all"`, `"share_seq"`, `"easy_sci_atac"`, `"sci_atac"`, `"mean_all"`, or `"regex:<pattern>"`) and **`"sequoia"`** for Sequoia. |
+| `predictor` | Optional `BaseATACPredictor` backend (`AlphaGenome2Predictor` default if `None`, `MockAlphaGenome2Predictor`, `SequoiaATACPredictor`, or `MockSequoiaATACPredictor`). |
+| `.backend_name` | Active prediction backend name (`"alphagenome2"` or `"sequoia"`). |
+| `.analysis_adata` / `.raw_counts_adata` | Properties returning the log-normalized PCA/kNN `AnnData` and the validated raw integer CSR `AnnData` for AG2 or Sequoia conditioning. |
+| `.build_metacells(*, target_k=20, max_cells_per_metacell=None, min_cells_per_metacell=15, sampling="core", weight_method="knn_diffusion", top_m=4, diffusion_steps=3, rbf_temperature=1.0)` | Runs post-merge Leiden clustering, selects conditioning cells (`<= 256` default for AG2; uncapped default for Sequoia), builds sparse soft-membership matrix $W$, and invalidates any prior in-memory predictions. |
 | `.metacell_summary()` | Returns a `DataFrame` with `n_cells_total`, `n_cells_conditioning`, and `total_soft_weight_mass` per metacell. |
-| `.pack_windows(*, window_length=1_048_576, edge_margin=32_768)` | Greedily packs `peaks` into minimal AG2 windows (`16384`, `131072`, `524288`, or `1048576` bp) and invalidates prior in-memory predictions. |
-| `.budget_summary()` | Returns a `Series` (`n_metacells`, `n_windows`, `n_peaks`, `avg_peaks_per_window`, `total_api_calls`) prior to live inference. |
-| `.encode_cells_diagnostic(*, max_cells=None, progress_bar=True, max_workers=4)` | Runs AG2's fast scRNA autoencoder (`DnaClient.encode_cells`). Stores full embeddings in `.analysis_adata.obsm["X_ag2_rna"]` (or sampled indices in `.uns["ag2_rna_sampled_indices"]` when `max_cells < n_obs`). |
-| `.predict(*, protocol=None, propagation_scale="linear", show_progress=True, max_workers=1)` | Queries AG2 (or hits content-addressed v3 cache) across all 5 `SC_ATAC` channels, pools over target peaks, and propagates to single cells. Returns `AnnData` (`X`, `layers["log1p"]`, `layers["zscore"]`, `obsm["metacell_weights"]`, `uns["rna2atac"]`). |
-| `.track_metadata()` | Returns the `DataFrame` of all 5 live AG2 `SC_ATAC` channels. |
+| `.pack_windows(*, window_length=1_048_576, edge_margin=32_768)` | Greedily packs `peaks` into minimal AG2 windows (`16384`, `131072`, `524288`, or `1048576` bp) and invalidates prior in-memory predictions. Optional/unnecessary for Sequoia (`requires_windows=False`). |
+| `.budget_summary()` | Returns a `Series` summarizing the prediction workload before inference (AG2 remote API call count, or Sequoia local peak-batch count with `total_api_calls=0`). |
+| `.encode_cells_diagnostic(*, max_cells=None, progress_bar=True, max_workers=4)` | Runs AG2's fast scRNA autoencoder (`DnaClient.encode_cells`, AG2-only). Stores full embeddings in `.analysis_adata.obsm["X_ag2_rna"]` (or sampled indices in `.uns["ag2_rna_sampled_indices"]` when `max_cells < n_obs`). |
+| `.predict(*, protocol=None, propagation_scale="linear", direct_single_cell=False, smooth_tf_knn=False, smooth_tf_steps=1, show_progress=True, max_workers=1)` | Runs AG2 or Sequoia prediction (with content-addressed v3 caching) and returns single-cell predicted ATAC `AnnData` (`X`, `layers["log1p"]`, `layers["zscore"]`, `uns["rna2atac"]`). With `direct_single_cell=True` (Sequoia only), scores every cell directly without metacells, optionally smoothing TF expression along the RNA kNN graph (`smooth_tf_knn=True`). |
+| `.track_metadata()` | Returns the `DataFrame` of predicted track channels (5 channels for AG2; 1 channel for Sequoia). |
 | `.select_protocol(protocol, *, propagation_scale=None, inplace=True)` | Switches the active `SC_ATAC` channel using cached multi-channel predictions (**0 extra API calls**). |
 | `.repropagate(*, weight_method="knn_diffusion", top_m=4, diffusion_steps=3, rbf_temperature=1.0, propagation_scale=None, protocol=None, inplace=False)` | Recomputes single-cell ATAC under a different soft-clustering weight scheme (**0 extra API calls**). |
 | `.evaluate(true_atac, *, pred_atac=None, library_norm_true=True)` | Returns a `Series` of per-peak correlations (cell & metacell, stratified by `peak_type`), `n_peaks_valid`, and symmetric metacell / cell-type top-1 retrieval. |
@@ -246,11 +250,11 @@ RNA2ATAC(
 All types below are exported directly from `rna2atac`:
 
 #### Preprocessing, Metacells & Functional Pipeline (`prep`, `metacells`, `propagate`, `pipeline`)
-* `prepare_rna_anndata(adata, *, counts_layer=None, gene_id_col=None, min_genes_per_cell=1, n_top_genes=2000, n_pcs=30, n_neighbors=15, random_state=42) -> PreparedRNA`
-* `build_metacells(analysis_adata, raw_counts_adata, *, target_k=20, max_cells_per_metacell=256, min_cells_per_metacell=15, sampling="core", weight_method="knn_diffusion", top_m=4, diffusion_steps=3, rbf_temperature=1.0, seed=42) -> MetacellResult`
+* `prepare_rna_anndata(adata, *, counts_layer=None, gene_id_col=None, require_ensembl_ids=True, min_genes_per_cell=1, n_top_genes=2000, n_pcs=30, n_neighbors=15, random_state=42) -> PreparedRNA`
+* `build_metacells(analysis_adata, raw_counts_adata, *, target_k=20, max_cells_per_metacell=256, min_cells_per_metacell=15, sampling="core", weight_method="knn_diffusion", top_m=4, diffusion_steps=3, rbf_temperature=1.0, enforce_ag2_limit=True, seed=42) -> MetacellResult`
 * `compute_soft_weights(analysis_adata, labels, metacell_names, centroids_pca, *, method="knn_diffusion", top_m=4, diffusion_steps=3, diffusion_alpha=0.5, rbf_temperature=1.0, random_state=42) -> csr_matrix`
 * `propagate_to_single_cells(metacell_atac, weights, peaks_df, cell_obs, metacell_names, *, metacell_labels=None, scale="linear", protocol="10x_scatac", weight_method="knn_diffusion") -> AnnData`
-* `run_rna2atac_pipeline(rna_adata, peaks, *, predictor=None, protocol="10x_scatac", ..., max_workers=1, dry_run=False, seed=42) -> PipelineResult`
+* `run_rna2atac_pipeline(rna_adata, peaks, *, predictor=None, protocol=None, ..., max_workers=1, dry_run=False, seed=42) -> PipelineResult`
 * `repropagate_with_method(result, *, weight_method, top_m=4, diffusion_steps=3, rbf_temperature=1.0, propagation_scale="linear", protocol=None, seed=42) -> AnnData`
 
 #### Genomic Intervals, AlphaGenome 2 & Sequoia Clients (`intervals`, `ag2_client`, `sequoia_client`)
@@ -315,9 +319,11 @@ RNA2ATAC4integration/
 │   ├── 03_pbmc_ccre_integration.ipynb     # ENCODE4 cCRE unpaired integration benchmark
 │   └── 04_pbmc_denoise_and_k_sweep.ipynb  # wKNN ATAC denoising + metacell-K & sampling sweeps
 ├── src/rna2atac/
-│   ├── api.py                             # Primary notebook-first RNA2ATAC class
+│   ├── _matrix.py                         # Shared typed sparse/dense matrix & normalization helpers
+│   ├── api.py                             # Primary notebook-first RNA2ATAC class (AG2 + Sequoia)
 │   ├── prep.py / metacells.py / propagate.py
-│   ├── intervals.py / ag2_client.py
+│   ├── intervals.py / ag2_client.py       # Window packing + AlphaGenome 2 predictor & mock
+│   ├── sequoia_client.py                  # Sequoia Part 1 accessibility predictor, loader & mock
 │   ├── ccres.py / denoise.py
 │   ├── integrate.py / evaluate.py
 │   ├── datasets.py / mock_data.py
@@ -325,20 +331,24 @@ RNA2ATAC4integration/
 └── tests/
     ├── test_prototype.py
     ├── test_integration_and_ccres.py
-    └── test_regressions.py
+    ├── test_regressions.py
+    └── test_sequoia_backend.py            # Sequoia adapter, FASTA, motifs, cache & direct-SC tests
 ```
 
 ---
 
-## Running Tests
+## Running Tests & Quality Checks
 
 ```bash
 .venv/bin/pytest -v
+.venv/bin/ruff check src tests
+.venv/bin/mypy src/rna2atac
 ```
 
 ---
 
 ## Data & API Terms
 * **AlphaGenome 2 API:** Subject to Google DeepMind AlphaGenome terms ([https://deepmind.google.com/science/alphagenome/](https://deepmind.google.com/science/alphagenome/)).
+* **Sequoia (`quadbio/sequoia`):** Pretrained accessibility models are loaded via `sequoia-sc` ([https://github.com/quadbio/sequoia](https://github.com/quadbio/sequoia)).
 * **ENCODE Registry V4 cCREs:** Subject to ENCODE data use policies ([https://www.encodeproject.org/help/rest-api/](https://www.encodeproject.org/help/rest-api/)).
 * **10x Genomics PBMC Multiome:** Public demonstration datasets from 10x Genomics.

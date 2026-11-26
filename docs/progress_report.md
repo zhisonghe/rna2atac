@@ -1,7 +1,7 @@
 # Progress Report & Design Decision Log — `RNA2ATAC4integration`
 
 **Last updated:** 2026-11-26  
-**Project goal:** Evaluate and build a reusable Python package around the **AlphaGenome 2 (AG2)** API to predict single-cell chromatin accessibility (`scATAC-seq`) profiles from human `scRNA-seq` data, and use those sequence-grounded predictions as a complementary bridge for **unpaired scRNA-seq ↔ scATAC-seq cross-modal integration**.
+**Project goal:** Evaluate and build a reusable Python package supporting **AlphaGenome 2 (AG2)** and **Sequoia** (`quadbio/sequoia` Part 1 chromatin accessibility models) to predict single-cell chromatin accessibility (`scATAC-seq`) profiles from human `scRNA-seq` data, and use those sequence-grounded predictions as a complementary bridge for **unpaired scRNA-seq ↔ scATAC-seq cross-modal integration**.
 
 ---
 
@@ -65,6 +65,7 @@ Unpaired ("diagonal") single-cell RNA–ATAC integration faces an unshared featu
 Two independent reviews (Scientific/Statistical Rigor + Code/API Quality) identified and drove fixes for:
 * **Scientific fixes:** Mid-rank tie correction in `FOSCTTM`/`top5pct_recall`; linear chord relative distance + off-diagonal median masking; fixed `GeneActivity` (gene-length norm + full-library HVG selection + symmetric `denoise_gene_activity=True`); raw ATAC LSI-1 depth filtering; fixed-mean QDA `gmm` & intra-cluster `topk_rbf`; library normalization before wKNN diffusion + self-inclusive SNN `jaccard`; per-cluster open-fraction filtering & `da_eta_sq` naming in `select_da_ccre_windows`; `min_overlap_bp=50` in `map_atac_to_ccres`; library-normalized pseudobulk `evaluate_predictions`; `%MT <= 20%` QC in `load_10x_multiome_pbmc`; `local6Mb` vs `fullLSI` denoising ablation and `core` vs `random` sampling ablation.
 * **Engineering fixes:** Content-addressed v3 cache keys (fixing `mc_000` collisions); thread-safe `_ensure_client()`, deterministic per-call mock RNG, and atomic metadata CSV writes; positional-index + bounds/infinite-loop guards in `pack_peaks_into_intervals`; stale prediction invalidation in `RNA2ATAC.build_metacells()`/`.pack_windows()`; `alphagenome>=2.0.0` + direct deps (`h5py`, `pyarrow`, `tqdm`) in `pyproject.toml`; transient-only gRPC retries with jitter; strict containment check in `pool_all_channels_over_peaks`; 9 dedicated regression tests (`tests/test_regressions.py`, all `18/18` tests passing).
+* **Python package readability & strict-typing pass (`python-pro` skill, commit `f309fed`):** Extracted shared typed sparse/dense matrix & normalization helpers (`src/rna2atac/_matrix.py`), refactored all source modules for descriptive self-documenting variable names, comprehensive Google-style docstrings (`Args`/`Returns`/`Raises`), `pathlib` paths, and modern Python 3.11+ typing (`X | None`, `collections.abc`), and enforced `ruff` + `mypy --strict` in `pyproject.toml` (`0` lint warnings, `0` mypy errors).
 
 ---
 
@@ -163,3 +164,14 @@ Following inspection of `quadbio/sequoia` (`sequoia.api.model.JointModel`, `sequ
    * Lazy imports for `torch` and `sequoia` (declared under optional `[project.optional-dependencies] sequoia` in `pyproject.toml`), so AG2-only environments remain lightweight.
    * Full mock validation suite (`MockSequoiaAccessibilityModel`, `MockSequoiaATACPredictor`, `write_mock_genome_fasta`, and `tests/test_sequoia_backend.py`) exercising precomputed `.npz` embeddings, `pyfaidx` FASTA one-hot window fetching, `tf_binding` motifs, `JointModel` duck-typing, AG2/Sequoia shared-directory cache isolation, metacell propagation, direct single-cell prediction (`smooth_tf_knn=True`), gene-symbol-only inputs, functional pipeline, and CLI (`rna2atac mock-demo --backend sequoia`).
    * *Pending real biological benchmark:* Once a pretrained Sequoia accessibility checkpoint (`model.pt`) for human PBMCs (or another shared multiome cohort) is available, drop `SequoiaATACPredictor(checkpoint_path=..., genome_fasta=...)` directly into `RNA2ATAC` to compare Sequoia vs. AlphaGenome 2 head-to-head on the exact same ENCODE4 cCRE integration benchmark.
+
+### 6.3 Mock Validation & Quality Verification (Commit `ac6243a`)
+* **Test suite (`tests/test_sequoia_backend.py` — 7 new tests, `25/25` total passing):**
+  1. `RNA2ATAC` metacell workflow + soft-weight propagation + unpaired cross-modal integration benchmark (`MockSequoiaATACPredictor` without 1-Mb packing: `metacell_peak_pearson_distal > 0.75`, `cell_type_top1_retrieval_acc >= 0.80`, `FOSCTTM < 0.25`, `label_transfer_acc > 75%`).
+  2. Native direct single-cell prediction (`direct_single_cell=True`) with and without RNA kNN TF smoothing (`smooth_tf_knn=True`), plus `TypeError` guard when invoked on AG2.
+  3. Gene-symbol-only `AnnData` (no `ENSG...` IDs), case-insensitive TF matching, warning + zero-fill on missing TFs, and error on zero TF overlap.
+  4. On-the-fly FASTA sequence backbone via real `pyfaidx` (`write_mock_genome_fasta` -> `extract_peak_one_hot_windows` `(P, 256, 4)` `uint8` -> `embed()` -> batched scoring).
+  5. Shuffled `.npz` peak embeddings (`ids`, `embeddings`) + standardization, `.npz` motif scores (`needs_motifs=True`), and `SequoiaModelBundle.from_joint_model(...)` duck-typed adapter.
+  6. Shared `cache_dir` isolation between AG2 (`sc_atac_track_metadata.csv`) and Sequoia (`sequoia_track_metadata.csv`), 100% cache hit on replay with bit-identical outputs, and proper cache miss when switching `metacell_tf_agg` (`"mean_log1p"` vs `"pseudobulk"`).
+  7. Functional pipeline (`run_rna2atac_pipeline`), CLI (`rna2atac mock-demo --backend sequoia`), and helpful `ImportError` / `FileNotFoundError` on missing checkpoint dependencies.
+* **Static analysis:** `ruff format` / `ruff check src tests` clean (`0` issues); `mypy src/rna2atac` (`strict = true`) clean across all `17` source files.
