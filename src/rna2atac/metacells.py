@@ -12,75 +12,93 @@ import scanpy as sc
 import scipy.sparse as sp
 from alphagenome.models.v2 import dna_client, gene_counts_condition
 
+from rna2atac._matrix import Float64Array, as_csr_matrix, as_dataframe
+
 WeightMethod = Literal["knn_diffusion", "topk_rbf", "gmm", "hard"]
 SamplingMethod = Literal["core", "random"]
 
 
 @dataclass
 class MetacellResult:
-    """Metacell assignments, AG2 conditioning slices, and soft-membership matrix W."""
+    """Metacell assignments, AG2 conditioning slices, and soft-membership matrix `W`.
 
-    labels: np.ndarray  # shape (N,), string metacell IDs
-    metacell_names: list[str]  # length K, ordered
-    conditioning_adatas: dict[str, ad.AnnData]  # each <= MAX_CONDITIONING_CELLS
-    weights: sp.csr_matrix  # shape (N, K), row-stochastic soft membership W
-    centroids_pca: np.ndarray  # shape (K, D)
-    metadata: pd.DataFrame  # length K summary per metacell
+    Attributes:
+        labels: Hard cluster ID per cell (`shape=(n_cells,)`).
+        metacell_names: Ordered list of canonical metacell IDs (`mc_000`, `mc_001`, ...).
+        conditioning_adatas: Mapping from metacell ID to raw-count `AnnData` slice
+            (`<= MAX_CONDITIONING_CELLS` cells) ready for AG2 `cell_conditioning`.
+        weights: Sparse row-stochastic soft-membership matrix `W` (`shape=(n_cells, n_metacells)`).
+        centroids_pca: Mean PCA coordinate of each metacell (`shape=(n_metacells, n_pcs)`).
+        metadata: Summary table with cell counts and total soft-weight mass per metacell.
+        resolution_used: Leiden resolution chosen by binary search.
+        weight_method: Soft-membership scheme used to compute `weights`.
+    """
+
+    labels: np.ndarray
+    metacell_names: list[str]
+    conditioning_adatas: dict[str, ad.AnnData]
+    weights: sp.csr_matrix
+    centroids_pca: Float64Array
+    metadata: pd.DataFrame
     resolution_used: float
     weight_method: WeightMethod
 
 
 def _merge_small_clusters(
     labels: np.ndarray,
-    pca: np.ndarray,
+    pca_coords: Float64Array,
     min_cells: int,
     connectivities: sp.spmatrix | None = None,
 ) -> np.ndarray:
     """Iteratively merge clusters smaller than `min_cells` into their strongest kNN neighbor cluster.
 
-    Uses summed RNA kNN graph connectivity when available (respecting manifold topology and
-    avoiding cross-lineage Euclidean merges), falling back to nearest PCA centroid only for
-    disconnected components.
+    Uses summed RNA kNN graph connectivity when available so rare subpopulations merge along
+    the transcriptomic manifold rather than across lineage boundaries in Euclidean PCA space.
     """
-    labels = labels.astype(object).copy()
-    conn = connectivities.tocsr() if connectivities is not None else None
+    merged_labels = labels.astype(object).copy()
+    conn_csr = connectivities.tocsr() if connectivities is not None else None
 
     while True:
-        uniq, counts = np.unique(labels, return_counts=True)
-        if len(uniq) <= 1 or int(counts.min()) >= min_cells:
+        unique_labels, cluster_sizes = np.unique(merged_labels, return_counts=True)
+        if len(unique_labels) <= 1 or int(np.min(cluster_sizes)) >= min_cells:
             break
-        smallest_idx = int(np.argmin(counts))
-        smallest_label = uniq[smallest_idx]
-        small_mask = np.flatnonzero(labels == smallest_label)
 
-        target_label = None
-        if conn is not None:
-            sub_conn = conn[small_mask]
-            best_score = 0.0
-            for u_idx, u in enumerate(uniq):
-                if u_idx == smallest_idx:
+        smallest_pos = int(np.argmin(cluster_sizes))
+        smallest_label = unique_labels[smallest_pos]
+        small_cell_idx = np.flatnonzero(merged_labels == smallest_label)
+
+        best_target_label = None
+        if conn_csr is not None:
+            small_rows_conn = conn_csr[small_cell_idx]
+            best_connectivity = 0.0
+            for candidate_pos, candidate_label in enumerate(unique_labels):
+                if candidate_pos == smallest_pos:
                     continue
-                other_mask = np.flatnonzero(labels == u)
-                # Normalized mean connectivity per cell pair edge weight.
-                score = float(sub_conn[:, other_mask].sum())
-                if score > best_score:
-                    best_score = score
-                    target_label = u
+                candidate_cell_idx = np.flatnonzero(merged_labels == candidate_label)
+                edge_weight_sum = float(small_rows_conn[:, candidate_cell_idx].sum())
+                if edge_weight_sum > best_connectivity:
+                    best_connectivity = edge_weight_sum
+                    best_target_label = candidate_label
 
-        if target_label is None:
-            centroids = np.vstack([pca[labels == u].mean(axis=0) for u in uniq])
-            dists = np.linalg.norm(centroids - centroids[smallest_idx], axis=1)
-            dists[smallest_idx] = np.inf
-            target_label = uniq[int(np.argmin(dists))]
+        # Fallback for disconnected graph components: nearest cluster centroid in PCA space.
+        if best_target_label is None:
+            centroids = np.vstack(
+                [pca_coords[merged_labels == lbl].mean(axis=0) for lbl in unique_labels]
+            )
+            centroid_dists = np.linalg.norm(centroids - centroids[smallest_pos], axis=1)
+            centroid_dists[smallest_pos] = np.inf
+            best_target_label = unique_labels[int(np.argmin(centroid_dists))]
 
-        labels[small_mask] = target_label
+        merged_labels[small_cell_idx] = best_target_label
 
-    # Canonicalize names: mc_000, mc_001, ... ordered by descending size (dynamic width if K >= 1000).
-    uniq, counts = np.unique(labels, return_counts=True)
-    order = np.argsort(-counts)
-    width = max(3, len(str(len(order))))
-    remap = {uniq[idx]: f"mc_{rank:0{width}d}" for rank, idx in enumerate(order)}
-    return np.asarray([remap[v] for v in labels], dtype=object)
+    # Canonicalize names by descending cluster size (dynamic zero-padding if K >= 1000).
+    unique_labels, cluster_sizes = np.unique(merged_labels, return_counts=True)
+    size_order = np.argsort(-cluster_sizes)
+    pad_width = max(3, len(str(len(size_order))))
+    canonical_map = {
+        unique_labels[idx]: f"mc_{rank:0{pad_width}d}" for rank, idx in enumerate(size_order)
+    }
+    return np.asarray([canonical_map[lbl] for lbl in merged_labels], dtype=object)
 
 
 def _run_leiden_to_target_k(
@@ -92,130 +110,143 @@ def _run_leiden_to_target_k(
     max_iters: int = 12,
 ) -> tuple[np.ndarray, float]:
     """Binary-search Leiden resolution on post-merge cluster count to approach `target_k`."""
-    pca = np.asarray(analysis_adata.obsm["X_pca"], dtype=np.float64)
-    conn = analysis_adata.obsp.get("connectivities")
+    pca_coords: Float64Array = np.asarray(analysis_adata.obsm["X_pca"], dtype=np.float64)
+    conn_graph = analysis_adata.obsp.get("connectivities")
     max_feasible_k = max(2, analysis_adata.n_obs // max(1, min_cells))
-    eff_target = max(2, min(target_k, max_feasible_k))
+    effective_target_k = max(2, min(target_k, max_feasible_k))
 
-    def _eval_res(res: float) -> tuple[np.ndarray, int]:
+    def _cluster_at_resolution(resolution: float) -> tuple[np.ndarray, int]:
         sc.tl.leiden(
             analysis_adata,
-            resolution=res,
+            resolution=resolution,
             key_added="_mc_leiden",
             flavor="igraph",
             n_iterations=2,
             directed=False,
             random_state=random_state,
         )
-        raw = analysis_adata.obs["_mc_leiden"].astype(str).to_numpy()
-        merged = _merge_small_clusters(raw, pca=pca, min_cells=min_cells, connectivities=conn)
+        raw_labels = analysis_adata.obs["_mc_leiden"].astype(str).to_numpy()
+        merged = _merge_small_clusters(
+            raw_labels,
+            pca_coords=pca_coords,
+            min_cells=min_cells,
+            connectivities=conn_graph,
+        )
         return merged, len(np.unique(merged))
 
-    lo, hi = 0.05, 8.0
-    # Expand upper bound dynamically if `hi` still yields fewer than `eff_target` clusters.
-    best_labels, k_hi = _eval_res(hi)
-    best_res = hi
-    best_diff = abs(k_hi - eff_target)
-    while k_hi < eff_target and hi < 64.0:
-        lo = hi
-        hi *= 2.0
-        lbl, k_hi = _eval_res(hi)
-        diff = abs(k_hi - eff_target)
-        if diff < best_diff:
-            best_diff, best_labels, best_res = diff, lbl, hi
+    res_low, res_high = 0.05, 8.0
+    # Expand the upper resolution bound dynamically if `res_high` still under-splits.
+    best_labels, high_k = _cluster_at_resolution(res_high)
+    best_resolution = res_high
+    best_gap = abs(high_k - effective_target_k)
+    while high_k < effective_target_k and res_high < 64.0:
+        res_low = res_high
+        res_high *= 2.0
+        candidate_labels, high_k = _cluster_at_resolution(res_high)
+        gap = abs(high_k - effective_target_k)
+        if gap < best_gap:
+            best_gap, best_labels, best_resolution = gap, candidate_labels, res_high
 
     for _ in range(max_iters):
-        mid = 0.5 * (lo + hi)
-        merged, k = _eval_res(mid)
-        diff = abs(k - eff_target)
-        if diff < best_diff:
-            best_diff = diff
-            best_labels = merged
-            best_res = mid
-        if k == eff_target:
+        res_mid = 0.5 * (res_low + res_high)
+        candidate_labels, mid_k = _cluster_at_resolution(res_mid)
+        gap = abs(mid_k - effective_target_k)
+        if gap < best_gap:
+            best_gap, best_labels, best_resolution = gap, candidate_labels, res_mid
+        if mid_k == effective_target_k:
             break
-        if k < eff_target:
-            lo = mid
+        if mid_k < effective_target_k:
+            res_low = res_mid
         else:
-            hi = mid
+            res_high = res_mid
 
-    # Clean up temporary working column.
-    if "_mc_leiden" in analysis_adata.obs.columns:
-        del analysis_adata.obs["_mc_leiden"]
+    obs_df = as_dataframe(analysis_adata.obs)
+    if "_mc_leiden" in obs_df.columns:
+        analysis_adata.obs = obs_df.drop(columns=["_mc_leiden"])
 
-    return best_labels, best_res
+    return best_labels, best_resolution
 
 
 def _select_conditioning_cells(
-    raw_adata: ad.AnnData,
+    raw_counts_adata: ad.AnnData,
     labels: np.ndarray,
     metacell_names: list[str],
-    pca: np.ndarray,
-    centroids: np.ndarray,
+    pca_coords: Float64Array,
+    centroids_pca: Float64Array,
     *,
     max_cells: int,
     sampling: SamplingMethod,
     seed: int,
 ) -> dict[str, ad.AnnData]:
-    """Select <= `max_cells` representative raw-count cells per metacell for AG2."""
-    cap = min(max_cells, dna_client.MAX_CONDITIONING_CELLS)
+    """Select at most `min(max_cells, MAX_CONDITIONING_CELLS)` raw-count cells per metacell."""
+    cell_cap = min(max_cells, dna_client.MAX_CONDITIONING_CELLS)
     if sampling == "random":
-        tmp = raw_adata.copy()
-        tmp.obs["_mc_label"] = labels
-        return gene_counts_condition.subsample(
-            tmp,
-            n_cells=cap,
-            label_key="_mc_label",
-            label_values=metacell_names,
-            seed=seed,
-            copy=True,
+        labeled_raw = raw_counts_adata.copy()
+        labeled_raw.obs["_mc_label"] = labels
+        return dict(
+            gene_counts_condition.subsample(
+                labeled_raw,
+                n_cells=cell_cap,
+                label_key="_mc_label",
+                label_values=metacell_names,
+                seed=seed,
+                copy=True,
+            )
         )
 
-    result: dict[str, ad.AnnData] = {}
-    for k_idx, mc_name in enumerate(metacell_names):
-        member_idx = np.flatnonzero(labels == mc_name)
-        if len(member_idx) > cap:
-            dists = np.linalg.norm(pca[member_idx] - centroids[k_idx], axis=1)
-            chosen = np.sort(member_idx[np.argsort(dists)[:cap]])
+    # Core sampling selects cells closest to each cluster centroid in PCA space.
+    selected_slices: dict[str, ad.AnnData] = {}
+    for mc_idx, mc_name in enumerate(metacell_names):
+        member_indices = np.flatnonzero(labels == mc_name)
+        if len(member_indices) > cell_cap:
+            dists_to_centroid = np.linalg.norm(
+                pca_coords[member_indices] - centroids_pca[mc_idx], axis=1
+            )
+            chosen_indices = np.sort(member_indices[np.argsort(dists_to_centroid)[:cell_cap]])
         else:
-            chosen = member_idx
-        result[mc_name] = raw_adata[chosen].copy()
-    return result
+            chosen_indices = member_indices
+        selected_slices[mc_name] = raw_counts_adata[chosen_indices].copy()
+    return selected_slices
 
 
-def _sparsify_and_normalize_rows(weights: np.ndarray, top_m: int | None) -> sp.csr_matrix:
-    """Keep top-m entries per cell (if set), drop explicit zeros, and row-normalize to sum to 1."""
-    w = np.maximum(np.asarray(weights, dtype=np.float64), 0.0)
-    n_cells, k = w.shape
-    if top_m is not None and 0 < top_m < k:
-        top_idx = np.argpartition(-w, kth=top_m - 1, axis=1)[:, :top_m]
-        rows = np.repeat(np.arange(n_cells), top_m)
-        cols = top_idx.ravel()
-        vals = w[rows, cols]
-        sparse_w = sp.csr_matrix((vals, (rows, cols)), shape=(n_cells, k))
+def _sparsify_and_normalize_rows(
+    dense_weights: Float64Array,
+    top_m: int | None,
+) -> sp.csr_matrix:
+    """Retain each cell's top-`m` metacell affinities, drop explicit zeros, and row-normalize."""
+    nonneg_weights = np.maximum(np.asarray(dense_weights, dtype=np.float64), 0.0)
+    n_cells, n_metacells = nonneg_weights.shape
+
+    if top_m is not None and 0 < top_m < n_metacells:
+        top_cols = np.argpartition(-nonneg_weights, kth=top_m - 1, axis=1)[:, :top_m]
+        row_idx = np.repeat(np.arange(n_cells), top_m)
+        col_idx = top_cols.ravel()
+        sparse_weights = sp.csr_matrix(
+            (nonneg_weights[row_idx, col_idx], (row_idx, col_idx)),
+            shape=(n_cells, n_metacells),
+        )
     else:
-        sparse_w = sp.csr_matrix(w)
+        sparse_weights = sp.csr_matrix(nonneg_weights)
 
-    sparse_w.eliminate_zeros()
-    row_sums = np.asarray(sparse_w.sum(axis=1)).ravel()
-    zero_rows = row_sums <= 0
-    if np.any(zero_rows):
-        dense = sparse_w.toarray()
-        dense[zero_rows] = 1.0 / k
-        sparse_w = sp.csr_matrix(dense)
-        row_sums = np.asarray(sparse_w.sum(axis=1)).ravel()
+    sparse_weights.eliminate_zeros()
+    row_sums = np.asarray(sparse_weights.sum(axis=1)).ravel()
+    zero_mass_rows = row_sums <= 0
+    if np.any(zero_mass_rows):
+        repaired = sparse_weights.toarray()
+        repaired[zero_mass_rows] = 1.0 / n_metacells
+        sparse_weights = sp.csr_matrix(repaired)
+        row_sums = np.asarray(sparse_weights.sum(axis=1)).ravel()
 
-    inv = sp.diags(1.0 / row_sums)
-    out = (inv @ sparse_w).tocsr()
-    out.eliminate_zeros()
-    return out
+    normalized = (sp.diags(1.0 / row_sums) @ sparse_weights).tocsr()
+    normalized.eliminate_zeros()
+    return normalized
 
 
 def compute_soft_weights(
     analysis_adata: ad.AnnData,
     labels: np.ndarray,
     metacell_names: list[str],
-    centroids_pca: np.ndarray,
+    centroids_pca: Float64Array,
     *,
     method: WeightMethod = "knn_diffusion",
     top_m: int | None = 4,
@@ -224,95 +255,122 @@ def compute_soft_weights(
     rbf_temperature: float = 1.0,
     random_state: int = 42,
 ) -> sp.csr_matrix:
-    """Compute row-stochastic soft-membership weights W (N_cells x K_metacells).
+    """Compute row-stochastic soft-membership weights `W` (`n_cells x n_metacells`).
 
-    Supported methods:
-      - `knn_diffusion`: Degree-normalized random walk `(1 - alpha) * I + alpha * P_conn`
-        on the RNA kNN graph starting from cluster indicators.
-      - `topk_rbf`: Intra-cluster-scaled Gaussian kernel over metacell centroids in PCA space
-        (uses each metacell's own intra-cluster spread `sigma_k`, preventing cross-lineage bleed).
-      - `gmm`: Fixed-mean diagonal Gaussian posterior `P(k | x_i)` anchored strictly at
-        `centroids_pca` with per-cluster empirical diagonal covariances (no EM centroid drift).
-      - `hard`: One-hot cluster assignment baseline.
+    Args:
+        analysis_adata: Preprocessed RNA AnnData containing `obsm["X_pca"]` and
+            `obsp["connectivities"]`.
+        labels: Hard metacell label per cell.
+        metacell_names: Ordered canonical metacell names.
+        centroids_pca: PCA centroids for each metacell (`shape=(n_metacells, n_pcs)`).
+        method: Soft-assignment strategy:
+            - `"knn_diffusion"`: Degree-normalized random walk `(1 - alpha) * I + alpha * P_conn`
+              starting from hard cluster indicators.
+            - `"topk_rbf"`: Per-metacell intra-cluster-scaled Gaussian kernel in PCA space.
+            - `"gmm"`: Fixed-mean diagonal Gaussian posterior (QDA) anchored at `centroids_pca`
+              so posterior column `j` always corresponds to metacell `j`.
+            - `"hard"`: One-hot cluster indicator baseline.
+        top_m: Maximum number of non-zero metacell weights retained per cell (`None` = dense).
+        diffusion_steps: Number of random-walk steps for `"knn_diffusion"`.
+        diffusion_alpha: Neighbor mixing weight in `[0, 1]` for `"knn_diffusion"`.
+        rbf_temperature: Multiplicative bandwidth factor for `"topk_rbf"`.
+        random_state: Reserved for API compatibility.
+
+    Returns:
+        Row-stochastic `scipy.sparse.csr_matrix` of shape `(n_cells, n_metacells)`.
+
+    Raises:
+        ValueError: If `method` is not recognized.
     """
-    _ = random_state  # kept for API compatibility
+    _ = random_state
     n_cells = analysis_adata.n_obs
-    k = len(metacell_names)
-    name_to_idx = {name: i for i, name in enumerate(metacell_names)}
-    label_idx = np.asarray([name_to_idx[v] for v in labels], dtype=np.int64)
+    n_metacells = len(metacell_names)
+    name_to_col = {name: col_idx for col_idx, name in enumerate(metacell_names)}
+    label_col_idx = np.asarray([name_to_col[str(lbl)] for lbl in labels], dtype=np.int64)
 
     if method == "hard":
         return sp.csr_matrix(
-            (np.ones(n_cells, dtype=np.float64), (np.arange(n_cells), label_idx)),
-            shape=(n_cells, k),
+            (np.ones(n_cells, dtype=np.float64), (np.arange(n_cells), label_col_idx)),
+            shape=(n_cells, n_metacells),
         )
 
-    pca = np.asarray(analysis_adata.obsm["X_pca"], dtype=np.float64)
+    pca_coords: Float64Array = np.asarray(analysis_adata.obsm["X_pca"], dtype=np.float64)
 
     if method == "knn_diffusion":
-        conn = analysis_adata.obsp["connectivities"].tocsr().astype(np.float64)
-        deg = np.asarray(conn.sum(axis=1)).ravel()
-        inv_deg = np.where(deg > 0, 1.0 / deg, 0.0)
-        p_conn = sp.diags(inv_deg) @ conn
-        # Uniform self-retention regardless of node degree.
-        alpha = float(np.clip(diffusion_alpha, 0.0, 1.0))
-        trans = (1.0 - alpha) * sp.eye(n_cells, format="csr", dtype=np.float64) + alpha * p_conn
-        row_sums = np.asarray(trans.sum(axis=1)).ravel()
-        trans = sp.diags(np.where(row_sums > 0, 1.0 / row_sums, 1.0)) @ trans
+        conn_csr = as_csr_matrix(analysis_adata.obsp["connectivities"], dtype=np.float64)
+        node_degrees = np.asarray(conn_csr.sum(axis=1)).ravel()
+        inv_degrees = np.divide(
+            1.0, node_degrees, out=np.zeros_like(node_degrees), where=node_degrees > 0
+        )
+        row_stochastic_conn = sp.diags(inv_degrees) @ conn_csr
 
-        prob = np.zeros((n_cells, k), dtype=np.float64)
-        prob[np.arange(n_cells), label_idx] = 1.0
+        # Uniform self-retention across hubs and peripheral nodes.
+        alpha = float(np.clip(diffusion_alpha, 0.0, 1.0))
+        transition = (1.0 - alpha) * sp.eye(
+            n_cells, format="csr", dtype=np.float64
+        ) + alpha * row_stochastic_conn
+        trans_row_sums = np.asarray(transition.sum(axis=1)).ravel()
+        inv_trans_sums = np.divide(
+            1.0, trans_row_sums, out=np.ones_like(trans_row_sums), where=trans_row_sums > 0
+        )
+        transition = sp.diags(inv_trans_sums) @ transition
+
+        membership_probs = np.zeros((n_cells, n_metacells), dtype=np.float64)
+        membership_probs[np.arange(n_cells), label_col_idx] = 1.0
         for _ in range(max(1, diffusion_steps)):
-            prob = trans @ prob
-        return _sparsify_and_normalize_rows(prob, top_m=top_m)
+            membership_probs = transition @ membership_probs
+        return _sparsify_and_normalize_rows(membership_probs, top_m=top_m)
 
     if method == "topk_rbf":
-        dists_sq = (
-            np.sum(pca**2, axis=1, keepdims=True)
+        squared_dists = (
+            np.sum(pca_coords**2, axis=1, keepdims=True)
             + np.sum(centroids_pca**2, axis=1, keepdims=True).T
-            - 2.0 * (pca @ centroids_pca.T)
+            - 2.0 * (pca_coords @ centroids_pca.T)
         )
-        dists_sq = np.maximum(dists_sq, 0.0)
-        dists = np.sqrt(dists_sq)
+        euclidean_dists = np.sqrt(np.maximum(squared_dists, 0.0))
 
-        # Per-metacell intra-cluster spread (median distance of cluster members to own centroid).
-        cluster_sigmas = np.zeros(k, dtype=np.float64)
-        for j in range(k):
-            members = np.flatnonzero(label_idx == j)
-            if members.size >= 2:
-                cluster_sigmas[j] = float(np.median(dists[members, j]))
-        global_fallback = float(np.median(cluster_sigmas[cluster_sigmas > 0])) if np.any(cluster_sigmas > 0) else 1.0
-        cluster_sigmas = np.where(cluster_sigmas > 1e-6, cluster_sigmas, global_fallback)
-        sigma = cluster_sigmas[None, :] * max(rbf_temperature, 1e-3)
+        # Use each metacell's own intra-cluster spread (median member distance to centroid)
+        # so distant unrelated lineages do not bleed mass into tight discrete clusters.
+        intra_cluster_sigmas = np.zeros(n_metacells, dtype=np.float64)
+        for mc_idx in range(n_metacells):
+            member_idx = np.flatnonzero(label_col_idx == mc_idx)
+            if member_idx.size >= 2:
+                intra_cluster_sigmas[mc_idx] = float(np.median(euclidean_dists[member_idx, mc_idx]))
+        positive_sigmas = intra_cluster_sigmas[intra_cluster_sigmas > 0]
+        fallback_sigma = float(np.median(positive_sigmas)) if positive_sigmas.size > 0 else 1.0
+        safe_sigmas = np.where(intra_cluster_sigmas > 1e-6, intra_cluster_sigmas, fallback_sigma)
+        bandwidth = safe_sigmas[None, :] * max(rbf_temperature, 1e-3)
 
-        logits = -0.5 * (dists / sigma) ** 2
+        logits = -0.5 * (euclidean_dists / bandwidth) ** 2
         logits -= logits.max(axis=1, keepdims=True)
-        probs = np.exp(logits)
-        return _sparsify_and_normalize_rows(probs, top_m=top_m)
+        return _sparsify_and_normalize_rows(np.exp(logits), top_m=top_m)
 
     if method == "gmm":
-        # Fixed-mean diagonal Gaussian posterior (QDA) strictly anchored to Leiden centroids
-        # so posterior column j ALWAYS corresponds to metacell j's AG2 prediction.
-        d = pca.shape[1]
+        # Fixed-mean diagonal Gaussian posterior (QDA) anchored strictly at `centroids_pca`
+        # so posterior column `j` cannot drift or swap away from AG2's `metacell_atac[j]`.
+        n_dims = pca_coords.shape[1]
         reg_covar = 1e-3
-        log_probs = np.zeros((n_cells, k), dtype=np.float64)
-        global_var = np.maximum(np.var(pca, axis=0), reg_covar)
-        for j in range(k):
-            members = np.flatnonzero(label_idx == j)
-            prior = max(members.size, 1) / float(n_cells)
-            mu = centroids_pca[j]
-            if members.size >= 3:
-                var = np.var(pca[members], axis=0) + reg_covar
-            else:
-                var = global_var + reg_covar
-            diff = pca - mu[None, :]
-            quad = np.sum((diff**2) / var[None, :], axis=1)
-            log_det = float(np.sum(np.log(var)))
-            log_probs[:, j] = np.log(prior) - 0.5 * (d * np.log(2.0 * np.pi) + log_det + quad)
+        log_posteriors = np.zeros((n_cells, n_metacells), dtype=np.float64)
+        global_variance = np.maximum(np.var(pca_coords, axis=0), reg_covar)
 
-        log_probs -= log_probs.max(axis=1, keepdims=True)
-        probs = np.exp(log_probs)
-        return _sparsify_and_normalize_rows(probs, top_m=top_m)
+        for mc_idx in range(n_metacells):
+            member_idx = np.flatnonzero(label_col_idx == mc_idx)
+            cluster_prior = max(member_idx.size, 1) / float(n_cells)
+            cluster_mean = centroids_pca[mc_idx]
+            cluster_var = (
+                np.var(pca_coords[member_idx], axis=0) + reg_covar
+                if member_idx.size >= 3
+                else global_variance + reg_covar
+            )
+            centered = pca_coords - cluster_mean[None, :]
+            mahalanobis_sq = np.sum((centered**2) / cluster_var[None, :], axis=1)
+            log_det = float(np.sum(np.log(cluster_var)))
+            log_posteriors[:, mc_idx] = np.log(cluster_prior) - 0.5 * (
+                n_dims * np.log(2.0 * np.pi) + log_det + mahalanobis_sq
+            )
+
+        log_posteriors -= log_posteriors.max(axis=1, keepdims=True)
+        return _sparsify_and_normalize_rows(np.exp(log_posteriors), top_m=top_m)
 
     raise ValueError(f"Unknown weight_method={method!r}.")
 
@@ -331,23 +389,23 @@ def build_metacells(
     rbf_temperature: float = 1.0,
     seed: int = 42,
 ) -> MetacellResult:
-    """Cluster scRNA-seq into ~`target_k` metacells and compute soft membership matrix W."""
-    labels, res_used = _run_leiden_to_target_k(
+    """Cluster scRNA-seq into ~`target_k` metacells and compute soft membership matrix `W`."""
+    labels, resolution_used = _run_leiden_to_target_k(
         analysis_adata,
         target_k=target_k,
         min_cells=min_cells_per_metacell,
         random_state=seed,
     )
-    pca = np.asarray(analysis_adata.obsm["X_pca"], dtype=np.float64)
+    pca_coords: Float64Array = np.asarray(analysis_adata.obsm["X_pca"], dtype=np.float64)
     metacell_names = sorted(np.unique(labels).tolist())
-    centroids_pca = np.vstack([pca[labels == name].mean(axis=0) for name in metacell_names])
+    centroids_pca = np.vstack([pca_coords[labels == name].mean(axis=0) for name in metacell_names])
 
     conditioning_adatas = _select_conditioning_cells(
-        raw_adata=raw_counts_adata,
+        raw_counts_adata=raw_counts_adata,
         labels=labels,
         metacell_names=metacell_names,
-        pca=pca,
-        centroids=centroids_pca,
+        pca_coords=pca_coords,
+        centroids_pca=centroids_pca,
         max_cells=max_cells_per_metacell,
         sampling=sampling,
         seed=seed,
@@ -365,19 +423,16 @@ def build_metacells(
         random_state=seed,
     )
 
-    col_mass = np.asarray(weights.sum(axis=0)).ravel()
-    meta_rows = []
-    for k_idx, mc_name in enumerate(metacell_names):
-        n_total = int(np.sum(labels == mc_name))
-        n_cond = int(conditioning_adatas[mc_name].n_obs)
-        meta_rows.append(
-            {
-                "metacell_id": mc_name,
-                "n_cells_total": n_total,
-                "n_cells_conditioning": n_cond,
-                "total_soft_weight_mass": float(col_mass[k_idx]),
-            }
-        )
+    total_mass_per_metacell = np.asarray(weights.sum(axis=0)).ravel()
+    summary_rows = [
+        {
+            "metacell_id": mc_name,
+            "n_cells_total": int(np.sum(labels == mc_name)),
+            "n_cells_conditioning": int(conditioning_adatas[mc_name].n_obs),
+            "total_soft_weight_mass": float(total_mass_per_metacell[mc_idx]),
+        }
+        for mc_idx, mc_name in enumerate(metacell_names)
+    ]
 
     return MetacellResult(
         labels=labels.astype(str),
@@ -385,7 +440,7 @@ def build_metacells(
         conditioning_adatas=conditioning_adatas,
         weights=weights,
         centroids_pca=centroids_pca,
-        metadata=pd.DataFrame(meta_rows).set_index("metacell_id"),
-        resolution_used=res_used,
+        metadata=pd.DataFrame(summary_rows).set_index("metacell_id"),
+        resolution_used=resolution_used,
         weight_method=weight_method,
     )

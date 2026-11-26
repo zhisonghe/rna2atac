@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import re
 import warnings
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
 
 import numpy as np
 import pandas as pd
@@ -45,15 +45,21 @@ SUPPORTED_WINDOW_LENGTHS: tuple[int, ...] = tuple(
     sorted(dna_client.SUPPORTED_SEQUENCE_LENGTHS.values())
 )
 
-# Consistent delimiter patterns: "chr1:100-200" (any contig), "chr1-100-200", or "chr1_100_200".
-_PEAK_RE = re.compile(
+# Consistent coordinate formats: "chr1:100-200", "chr1-100-200", or "chr1_100_200".
+_PEAK_COORD_PATTERN = re.compile(
     r"^(?:([A-Za-z0-9_.]+):(\d+)-(\d+)|([A-Za-z0-9_.]+)-(\d+)-(\d+)|([A-Za-z0-9_.]+)_(\d+)_(\d+))$"
 )
 
 
 @dataclass(frozen=True)
 class PackedWindow:
-    """An AlphaGenome-sized genomic interval covering a subset of target peaks."""
+    """An AlphaGenome-sized genomic interval covering a subset of target peaks.
+
+    Attributes:
+        window_id: Human-readable window label (`win_0000_chr1_start_end`).
+        interval: Exact `alphagenome.data.genome.Interval` passed to AG2.
+        peak_indices: Tuple of positional indices (`0..len(peaks_df)-1`) contained in `interval`.
+    """
 
     window_id: str
     interval: genome.Interval
@@ -61,10 +67,12 @@ class PackedWindow:
 
     @property
     def n_peaks(self) -> int:
+        """Number of target peaks covered by this window."""
         return len(self.peak_indices)
 
 
-def _empty_peaks_df() -> pd.DataFrame:
+def _empty_peaks_dataframe() -> pd.DataFrame:
+    """Return an empty peak DataFrame with canonical column names and dtypes."""
     return pd.DataFrame(
         {
             "peak_id": pd.Series(dtype="object"),
@@ -75,49 +83,68 @@ def _empty_peaks_df() -> pd.DataFrame:
     )
 
 
-def _validate_peaks_df(df: pd.DataFrame) -> pd.DataFrame:
-    if len(df) == 0:
-        return df.reset_index(drop=True)
-    starts = df["start"].to_numpy(dtype=np.int64)
-    ends = df["end"].to_numpy(dtype=np.int64)
+def _validate_and_deduplicate_peaks(peaks_df: pd.DataFrame) -> pd.DataFrame:
+    """Ensure valid 0-based half-open intervals (`0 <= start < end`) and unique `peak_id`s."""
+    if len(peaks_df) == 0:
+        return peaks_df.reset_index(drop=True)
+
+    starts = peaks_df["start"].to_numpy(dtype=np.int64)
+    ends = peaks_df["end"].to_numpy(dtype=np.int64)
     if np.any(starts < 0):
         raise ValueError("Peak `start` coordinates must be >= 0.")
     if np.any(ends <= starts):
         raise ValueError("Peak `end` coordinates must be strictly greater than `start`.")
-    if df["peak_id"].duplicated().any():
-        n_dup = int(df["peak_id"].duplicated().sum())
+
+    if peaks_df["peak_id"].duplicated().any():
+        n_duplicates = int(peaks_df["peak_id"].duplicated().sum())
         warnings.warn(
-            f"Detected {n_dup} duplicate peak_id entries; deduplicating by keeping first occurrence.",
+            f"Detected {n_duplicates} duplicate peak_id entries; deduplicating by keeping first occurrence.",
             UserWarning,
             stacklevel=3,
         )
-        df = df.drop_duplicates(subset=["peak_id"], keep="first")
-    return df.reset_index(drop=True)
+        peaks_df = peaks_df.drop_duplicates(subset=["peak_id"], keep="first")
+
+    return peaks_df.reset_index(drop=True)
 
 
 def parse_peaks(peaks: pd.DataFrame | Sequence[str] | Path | str) -> pd.DataFrame:
     """Parse target peaks into a standardized DataFrame (`peak_id`, `chrom`, `start`, `end`).
 
-    Accepts:
-      - DataFrame with `chrom` (or `chr`/`chromosome`), `start`, `end` columns
-      - Path to a BED / TSV file (first 3 columns: chrom, start, end; skips comments/UCSC headers)
-      - Sequence of peak strings such as `"chr1:1000-1500"` or `"chr1-1000-1500"`
+    Args:
+        peaks: One of:
+            - A `DataFrame` with `chrom` (or `chr`/`chromosome`), `start`, and `end` columns.
+            - A path to a BED/TSV file (skips `#` comments and UCSC `track`/`browser` headers).
+            - A sequence of coordinate strings (`"chr1:1000-1500"` or `"chr1-1000-1500"`).
+
+    Returns:
+        Validated `DataFrame` with at least `peak_id`, `chrom`, `start`, `end` columns.
+
+    Raises:
+        ValueError: If columns are missing, strings cannot be parsed, or coordinates are invalid.
     """
     if isinstance(peaks, (str, Path)):
-        path = Path(peaks)
-        lines: list[str] = []
-        with open(path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                s = line.strip()
-                if not s or s.startswith("#") or s.startswith("track ") or s.startswith("browser "):
+        bed_path = Path(peaks)
+        data_lines: list[str] = []
+        with bed_path.open(encoding="utf-8") as handle:
+            for raw_line in handle:
+                stripped = raw_line.strip()
+                if (
+                    not stripped
+                    or stripped.startswith("#")
+                    or stripped.startswith("track ")
+                    or stripped.startswith("browser ")
+                ):
                     continue
-                lines.append(s)
-        if not lines:
-            return _empty_peaks_df()
+                data_lines.append(stripped)
 
-        first_fields = lines[0].split("\t")
+        if not data_lines:
+            return _empty_peaks_dataframe()
+
+        first_fields = data_lines[0].split("\t")
         if len(first_fields) < 3:
-            raise ValueError(f"BED file {path} must have at least 3 tab-separated columns.")
+            raise ValueError(f"BED file {bed_path} must have at least 3 tab-separated columns.")
+
+        # Detect whether row 0 is a header by testing if column 1 parses as an integer start coord.
         try:
             int(first_fields[1])
             has_header = False
@@ -125,76 +152,85 @@ def parse_peaks(peaks: pd.DataFrame | Sequence[str] | Path | str) -> pd.DataFram
             has_header = True
 
         if has_header:
-            header = first_fields
-            rows_raw = [ln.split("\t") for ln in lines[1:]]
-            if not rows_raw:
-                return _empty_peaks_df()
-            df = pd.DataFrame(rows_raw, columns=header)
+            body_rows = [line.split("\t") for line in data_lines[1:]]
+            if not body_rows:
+                return _empty_peaks_dataframe()
+            peaks = pd.DataFrame(body_rows, columns=first_fields)
         else:
-            rows_raw = [ln.split("\t") for ln in lines]
-            n_cols = len(rows_raw[0])
-            extra_cols = [f"col_{i}" for i in range(3, n_cols)]
-            df = pd.DataFrame(rows_raw, columns=["chrom", "start", "end", *extra_cols])
-        peaks = df
+            body_rows = [line.split("\t") for line in data_lines]
+            extra_col_names = [f"col_{idx}" for idx in range(3, len(body_rows[0]))]
+            peaks = pd.DataFrame(body_rows, columns=["chrom", "start", "end", *extra_col_names])
 
     if isinstance(peaks, pd.DataFrame):
         if len(peaks) == 0:
-            return _empty_peaks_df()
-        df = peaks.copy()
-        col_map = {c.lower(): c for c in df.columns}
-        chrom_col = col_map.get("chrom") or col_map.get("chr") or col_map.get("chromosome")
-        start_col = col_map.get("start")
-        end_col = col_map.get("end")
+            return _empty_peaks_dataframe()
+        peaks_frame = peaks.copy()
+        lowercase_cols = {col.lower(): col for col in peaks_frame.columns}
+        chrom_col = (
+            lowercase_cols.get("chrom")
+            or lowercase_cols.get("chr")
+            or lowercase_cols.get("chromosome")
+        )
+        start_col = lowercase_cols.get("start")
+        end_col = lowercase_cols.get("end")
         if not (chrom_col and start_col and end_col):
             raise ValueError(
                 "Peak DataFrame must contain `chrom` (or `chr`/`chromosome`), `start`, and `end`."
             )
-        out = df.rename(columns={chrom_col: "chrom", start_col: "start", end_col: "end"})
-        out["chrom"] = out["chrom"].astype(str)
-        out["start"] = out["start"].astype(np.int64)
-        out["end"] = out["end"].astype(np.int64)
-        if "peak_id" not in out.columns:
-            out["peak_id"] = [
-                f"{c}:{s}-{e}" for c, s, e in zip(out["chrom"], out["start"], out["end"])
-            ]
-        return _validate_peaks_df(out)
 
-    # Sequence of strings like "chr1:1000-1500" or "chr1-1000-1500"
-    peak_list = list(peaks)
-    if not peak_list:
-        return _empty_peaks_df()
-
-    rows = []
-    for raw in peak_list:
-        m = _PEAK_RE.match(str(raw).strip())
-        if not m:
-            raise ValueError(
-                f"Could not parse peak string {raw!r}; expected format 'chr1:start-end', 'chr1-start-end', or 'chr1_start_end'."
-            )
-        if m.group(1) is not None:
-            chrom, start_s, end_s = m.group(1), m.group(2), m.group(3)
-        elif m.group(4) is not None:
-            chrom, start_s, end_s = m.group(4), m.group(5), m.group(6)
-        else:
-            chrom, start_s, end_s = m.group(7), m.group(8), m.group(9)
-        start, end = int(start_s), int(end_s)
-        rows.append({"peak_id": f"{chrom}:{start}-{end}", "chrom": chrom, "start": start, "end": end})
-    return _validate_peaks_df(pd.DataFrame(rows))
-
-
-def _clamp_window(chrom: str, start: int, window_length: int) -> tuple[int, int]:
-    """Clamp a window of exact width `window_length` to valid chromosome bounds."""
-    chrom_len = GRCH38_CHROM_LENGTHS.get(chrom)
-    if chrom_len is not None and chrom_len < window_length:
-        raise ValueError(
-            f"Chromosome {chrom!r} length ({chrom_len}) is smaller than window_length={window_length}."
+        standardized = peaks_frame.rename(
+            columns={chrom_col: "chrom", start_col: "start", end_col: "end"}
         )
-    start = max(0, int(start))
-    end = start + window_length
-    if chrom_len is not None and end > chrom_len:
-        end = chrom_len
-        start = max(0, end - window_length)
-    return start, end
+        standardized["chrom"] = standardized["chrom"].astype(str)
+        standardized["start"] = standardized["start"].astype(np.int64)
+        standardized["end"] = standardized["end"].astype(np.int64)
+        if "peak_id" not in standardized.columns:
+            standardized["peak_id"] = [
+                f"{chrom}:{start}-{end}"
+                for chrom, start, end in zip(
+                    standardized["chrom"], standardized["start"], standardized["end"], strict=True
+                )
+            ]
+        return _validate_and_deduplicate_peaks(standardized)
+
+    peak_strings = list(peaks)
+    if not peak_strings:
+        return _empty_peaks_dataframe()
+
+    parsed_rows: list[dict[str, str | int]] = []
+    for raw_peak in peak_strings:
+        match = _PEAK_COORD_PATTERN.match(str(raw_peak).strip())
+        if not match:
+            raise ValueError(
+                f"Could not parse peak string {raw_peak!r}; expected format "
+                "'chr1:start-end', 'chr1-start-end', or 'chr1_start_end'."
+            )
+        if match.group(1) is not None:
+            chrom, start_str, end_str = match.group(1), match.group(2), match.group(3)
+        elif match.group(4) is not None:
+            chrom, start_str, end_str = match.group(4), match.group(5), match.group(6)
+        else:
+            chrom, start_str, end_str = match.group(7), match.group(8), match.group(9)
+        start, end = int(start_str), int(end_str)
+        parsed_rows.append(
+            {"peak_id": f"{chrom}:{start}-{end}", "chrom": chrom, "start": start, "end": end}
+        )
+    return _validate_and_deduplicate_peaks(pd.DataFrame(parsed_rows))
+
+
+def _clamp_window_to_chrom(chrom: str, desired_start: int, window_length: int) -> tuple[int, int]:
+    """Clamp a fixed-width genomic window to valid `[0, chrom_length]` GRCh38 bounds."""
+    chrom_length = GRCH38_CHROM_LENGTHS.get(chrom)
+    if chrom_length is not None and chrom_length < window_length:
+        raise ValueError(
+            f"Chromosome {chrom!r} length ({chrom_length}) is smaller than window_length={window_length}."
+        )
+    win_start = max(0, int(desired_start))
+    win_end = win_start + window_length
+    if chrom_length is not None and win_end > chrom_length:
+        win_end = chrom_length
+        win_start = max(0, win_end - window_length)
+    return win_start, win_end
 
 
 def pack_peaks_into_intervals(
@@ -203,117 +239,147 @@ def pack_peaks_into_intervals(
     window_length: int = dna_client.SEQUENCE_LENGTH_1MB,
     edge_margin: int = 32_768,
 ) -> list[PackedWindow]:
-    """Greedily cover all target peaks using the minimum number of AG2 windows.
+    """Greedily cover all target peaks using the minimum number of AG2 sequence windows.
 
     Stores **positional** indices (`0..len(peaks_df)-1`) in `PackedWindow.peak_indices`
     regardless of `peaks_df.index`.
+
+    Args:
+        peaks_df: Standardized peak DataFrame with `chrom`, `start`, and `end` columns.
+        window_length: Supported AlphaGenome 2 window length (`16384`, `131072`, `524288`,
+            or `1048576` bp).
+        edge_margin: Flanking sequence buffer (bp) reserved near window boundaries so
+            peaks retain balanced cis-regulatory context (capped at `window_length // 8`).
+
+    Returns:
+        List of `PackedWindow` instances covering every peak in `peaks_df` exactly once.
+
+    Raises:
+        ValueError: If `window_length` is unsupported or any peak has invalid/out-of-bounds coords.
     """
     if window_length not in SUPPORTED_WINDOW_LENGTHS:
         raise ValueError(
-            f"Unsupported window_length={window_length}. "
-            f"Must be one of {SUPPORTED_WINDOW_LENGTHS}."
+            f"Unsupported window_length={window_length}. Must be one of {SUPPORTED_WINDOW_LENGTHS}."
         )
     if len(peaks_df) == 0:
         return []
 
-    # Work on positional indices 0..N-1 so non-RangeIndex DataFrames never misalign.
-    work = peaks_df[["chrom", "start", "end"]].copy().reset_index(drop=True)
-    work["_pos"] = np.arange(len(work), dtype=np.int64)
+    # Preserve positional row indices 0..N-1 so filtered/custom-index DataFrames never misalign.
+    working_df = peaks_df[["chrom", "start", "end"]].copy().reset_index(drop=True)
+    working_df["_positional_idx"] = np.arange(len(working_df), dtype=np.int64)
 
-    starts_all = work["start"].to_numpy(dtype=np.int64)
-    ends_all = work["end"].to_numpy(dtype=np.int64)
-    if np.any(starts_all < 0) or np.any(ends_all <= starts_all):
+    all_starts = working_df["start"].to_numpy(dtype=np.int64)
+    all_ends = working_df["end"].to_numpy(dtype=np.int64)
+    if np.any(all_starts < 0) or np.any(all_ends <= all_starts):
         raise ValueError("All peaks must satisfy 0 <= start < end.")
 
-    for chrom, grp in work.groupby("chrom", sort=False):
-        chrom_len = GRCH38_CHROM_LENGTHS.get(str(chrom))
-        if chrom_len is not None and int(grp["end"].max()) > chrom_len:
+    for chrom_name, chrom_group in working_df.groupby("chrom", sort=False):
+        chrom_len = GRCH38_CHROM_LENGTHS.get(str(chrom_name))
+        if chrom_len is not None and int(chrom_group["end"].max()) > chrom_len:
             raise ValueError(
-                f"Peak on {chrom!r} has end={int(grp['end'].max())} exceeding GRCh38 length {chrom_len}."
+                f"Peak on {chrom_name!r} has end={int(chrom_group['end'].max())} "
+                f"exceeding GRCh38 length {chrom_len}."
             )
 
-    eff_margin = min(max(0, int(edge_margin)), window_length // 8)
-    usable_span = window_length - 2 * eff_margin
+    effective_margin = min(max(0, int(edge_margin)), window_length // 8)
+    usable_span = window_length - 2 * effective_margin
 
-    windows: list[PackedWindow] = []
-    win_counter = 0
+    packed_windows: list[PackedWindow] = []
+    window_counter = 0
 
-    for chrom, group in work.groupby("chrom", sort=True):
-        chrom_str = str(chrom)
-        ordered = group.sort_values(["start", "end"])
-        pos_indices = ordered["_pos"].to_numpy(dtype=np.int64)
-        starts = ordered["start"].to_numpy(dtype=np.int64)
-        ends = ordered["end"].to_numpy(dtype=np.int64)
+    for chrom_name, chrom_group in working_df.groupby("chrom", sort=True):
+        chrom_str = str(chrom_name)
+        sorted_group = chrom_group.sort_values(["start", "end"])
+        pos_indices = sorted_group["_positional_idx"].to_numpy(dtype=np.int64)
+        starts = sorted_group["start"].to_numpy(dtype=np.int64)
+        ends = sorted_group["end"].to_numpy(dtype=np.int64)
 
-        n = len(pos_indices)
-        i = 0
-        while i < n:
-            first_start = int(starts[i])
-            first_end = int(ends[i])
+        n_chrom_peaks = len(pos_indices)
+        start_cursor = 0
+        while start_cursor < n_chrom_peaks:
+            first_start = int(starts[start_cursor])
+            first_end = int(ends[start_cursor])
             if (first_end - first_start) > window_length:
                 raise ValueError(
                     f"Peak {chrom_str}:{first_start}-{first_end} exceeds window_length={window_length}."
                 )
 
-            # Collect maximal contiguous run of peaks fitting within `usable_span`.
-            j = i + 1
-            max_end = first_end
-            while j < n and (max(max_end, int(ends[j])) - first_start) <= usable_span:
-                max_end = max(max_end, int(ends[j]))
-                j += 1
+            # Greedily extend the cluster of peaks while total span fits inside `usable_span`.
+            end_cursor = start_cursor + 1
+            cluster_max_end = first_end
+            while (
+                end_cursor < n_chrom_peaks
+                and (max(cluster_max_end, int(ends[end_cursor])) - first_start) <= usable_span
+            ):
+                cluster_max_end = max(cluster_max_end, int(ends[end_cursor]))
+                end_cursor += 1
 
-            span_mid = (first_start + max_end) // 2
-            win_start, win_end = _clamp_window(
-                chrom_str, span_mid - window_length // 2, window_length
+            # Center the AG2 window around the peak cluster for balanced upstream/downstream context.
+            cluster_midpoint = (first_start + cluster_max_end) // 2
+            win_start, win_end = _clamp_window_to_chrom(
+                chrom_str, cluster_midpoint - window_length // 2, window_length
             )
 
-            covered: list[int] = []
-            k = i
-            while k < j:
-                if starts[k] >= win_start and ends[k] <= win_end:
-                    covered.append(int(pos_indices[k]))
-                    k += 1
+            covered_indices: list[int] = []
+            scan_cursor = start_cursor
+            while scan_cursor < end_cursor:
+                if starts[scan_cursor] >= win_start and ends[scan_cursor] <= win_end:
+                    covered_indices.append(int(pos_indices[scan_cursor]))
+                    scan_cursor += 1
                 else:
                     break
 
-            if not covered:
-                # Fallback 1: align window directly to first_start (with margin if peak width permits).
-                shift = eff_margin if (first_end - first_start) <= (window_length - eff_margin) else 0
-                win_start, win_end = _clamp_window(chrom_str, first_start - shift, window_length)
-                k = i
-                while k < n and starts[k] >= win_start and ends[k] <= win_end:
-                    covered.append(int(pos_indices[k]))
-                    k += 1
+            if not covered_indices:
+                # Fallback if chromosome clamping shifted the first peak out of bounds.
+                margin_shift = (
+                    effective_margin
+                    if (first_end - first_start) <= (window_length - effective_margin)
+                    else 0
+                )
+                win_start, win_end = _clamp_window_to_chrom(
+                    chrom_str, first_start - margin_shift, window_length
+                )
+                scan_cursor = start_cursor
+                while (
+                    scan_cursor < n_chrom_peaks
+                    and starts[scan_cursor] >= win_start
+                    and ends[scan_cursor] <= win_end
+                ):
+                    covered_indices.append(int(pos_indices[scan_cursor]))
+                    scan_cursor += 1
 
-            if not covered:
+            if not covered_indices:
                 raise ValueError(
-                    f"Failed to pack peak {chrom_str}:{first_start}-{first_end} into window_length={window_length}."
+                    f"Failed to pack peak {chrom_str}:{first_start}-{first_end} "
+                    f"into window_length={window_length}."
                 )
 
             interval = genome.Interval(chromosome=chrom_str, start=win_start, end=win_end)
-            windows.append(
+            packed_windows.append(
                 PackedWindow(
-                    window_id=f"win_{win_counter:04d}_{chrom_str}_{win_start}_{win_end}",
+                    window_id=f"win_{window_counter:04d}_{chrom_str}_{win_start}_{win_end}",
                     interval=interval,
-                    peak_indices=tuple(covered),
+                    peak_indices=tuple(covered_indices),
                 )
             )
-            win_counter += 1
-            i = k
+            window_counter += 1
+            start_cursor = scan_cursor
 
-    return windows
+    return packed_windows
 
 
-def estimate_api_budget(n_metacells: int, windows: Iterable[PackedWindow]) -> dict[str, int | float]:
-    """Return summary statistics on AlphaGenome 2 API call budget."""
-    win_list = list(windows)
-    n_windows = len(win_list)
-    n_peaks = sum(w.n_peaks for w in win_list)
-    total_calls = n_metacells * n_windows
+def estimate_api_budget(
+    n_metacells: int,
+    windows: Iterable[PackedWindow],
+) -> dict[str, int | float]:
+    """Summarize total AlphaGenome 2 API call budget for a set of metacells and packed windows."""
+    window_list = list(windows)
+    n_windows = len(window_list)
+    n_peaks = sum(window.n_peaks for window in window_list)
     return {
         "n_metacells": n_metacells,
         "n_windows": n_windows,
         "n_peaks": n_peaks,
         "avg_peaks_per_window": round(n_peaks / n_windows, 2) if n_windows else 0.0,
-        "total_api_calls": total_calls,
+        "total_api_calls": n_metacells * n_windows,
     }

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 import urllib.request
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Literal
 
 import anndata as ad
 import numpy as np
@@ -13,6 +14,7 @@ import pandas as pd
 import scipy.sparse as sp
 from alphagenome.models.v2 import dna_client
 
+from rna2atac._matrix import as_csr_matrix, as_dataframe
 from rna2atac.intervals import GRCH38_CHROM_LENGTHS, pack_peaks_into_intervals
 
 CCREVersion = Literal["v4", "v3"]
@@ -30,14 +32,15 @@ DEFAULT_ENHANCER_PROMOTER_CLASSES: tuple[str, ...] = (
 
 
 def _classify_ccre_peak_type(ccre_class: str) -> str:
-    tag = str(ccre_class).split(",")[0].strip()
-    if tag == "PLS":
+    """Map an ENCODE cCRE primary class tag (`PLS`, `pELS`, `dELS`, ...) to a readable category."""
+    primary_tag = str(ccre_class).split(",")[0].strip()
+    if primary_tag == "PLS":
         return "promoter"
-    if tag == "pELS":
+    if primary_tag == "pELS":
         return "proximal_enhancer"
-    if tag == "dELS":
+    if primary_tag == "dELS":
         return "distal_enhancer"
-    return tag.lower() if tag else "other"
+    return primary_tag.lower() if primary_tag else "other"
 
 
 def download_encode_ccres(
@@ -46,33 +49,46 @@ def download_encode_ccres(
     *,
     force: bool = False,
 ) -> Path:
-    """Download and cache the official ENCODE SCREEN GRCh38 cCREs BED file."""
+    """Download and cache the official ENCODE SCREEN GRCh38 cCREs BED file.
+
+    Args:
+        version: ENCODE Registry version (`"v4"` or `"v3"`).
+        data_dir: Directory where the BED file is stored.
+        force: If `True`, re-download even if the file already exists.
+
+    Returns:
+        Path to the cached `.bed` file.
+
+    Raises:
+        ValueError: If `version` is not supported.
+    """
     if version not in ENCODE_CCRE_URLS:
         raise ValueError(f"Unknown version={version!r}. Choose from {list(ENCODE_CCRE_URLS)}.")
-    out_dir = Path(data_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    url = ENCODE_CCRE_URLS[version]
-    dest = out_dir / f"GRCh38-cCREs.{version}.bed"
-    if dest.exists() and not force:
-        return dest
 
-    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.part")
-    req = urllib.request.Request(
+    output_dir = Path(data_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    url = ENCODE_CCRE_URLS[version]
+    dest_path = output_dir / f"GRCh38-cCREs.{version}.bed"
+    if dest_path.exists() and not force:
+        return dest_path
+
+    tmp_path = dest_path.with_name(f"{dest_path.name}.{os.getpid()}.part")
+    request = urllib.request.Request(
         url,
         headers={"User-Agent": "Mozilla/5.0 (compatible; rna2atac/0.1)"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as fout:
+        with urllib.request.urlopen(request, timeout=180) as response, tmp_path.open("wb") as fout:
             while True:
-                chunk = resp.read(2 * 1024 * 1024)
+                chunk = response.read(2 * 1024 * 1024)
                 if not chunk:
                     break
                 fout.write(chunk)
-        tmp.replace(dest)
+        tmp_path.replace(dest_path)
     except Exception:
-        tmp.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
         raise
-    return dest
+    return dest_path
 
 
 def load_encode_ccres(
@@ -82,15 +98,27 @@ def load_encode_ccres(
     ccre_classes: Sequence[str] | None = DEFAULT_ENHANCER_PROMOTER_CLASSES,
     use_parquet_cache: bool = True,
 ) -> pd.DataFrame:
-    """Load ENCODE GRCh38 cCREs into a standardized DataFrame with fast parquet caching."""
-    out_dir = Path(data_dir)
-    parquet_path = out_dir / f"GRCh38-cCREs.{version}.parquet"
+    """Load ENCODE GRCh38 cCREs into a standardized DataFrame with fast parquet caching.
+
+    Args:
+        version: ENCODE Registry version (`"v4"` or `"v3"`).
+        data_dir: Directory for cached BED and parquet files.
+        ccre_classes: Optional subset of primary cCRE classes to retain (defaults to
+            `("PLS", "pELS", "dELS")`; pass `None` to keep all classes).
+        use_parquet_cache: Whether to read/write a binary `.parquet` cache for fast reloads.
+
+    Returns:
+        Sorted `DataFrame` with `peak_id` (`EH38E...`), `chrom`, `start`, `end`, `rdhs_id`,
+        `ccre_class`, `ccre_primary`, and `peak_type`.
+    """
+    cache_dir = Path(data_dir)
+    parquet_path = cache_dir / f"GRCh38-cCREs.{version}.parquet"
 
     if use_parquet_cache and parquet_path.exists():
-        df = pd.read_parquet(parquet_path)
+        ccre_df = pd.read_parquet(parquet_path)
     else:
-        bed_path = download_encode_ccres(version=version, data_dir=out_dir)
-        df = pd.read_csv(
+        bed_path = download_encode_ccres(version=version, data_dir=cache_dir)
+        ccre_df = pd.read_csv(
             bed_path,
             sep="\t",
             header=None,
@@ -104,20 +132,22 @@ def load_encode_ccres(
                 "ccre_class": "string",
             },
         )
-        df = df[df["chrom"].isin(GRCH38_CHROM_LENGTHS)].copy()
-        df["ccre_primary"] = df["ccre_class"].str.split(",").str[0].str.strip()
-        df["peak_type"] = df["ccre_primary"].map(_classify_ccre_peak_type)
-        df = df.sort_values(["chrom", "start", "end"]).reset_index(drop=True)
+        ccre_df = ccre_df[ccre_df["chrom"].isin(GRCH38_CHROM_LENGTHS)].copy()
+        ccre_df["ccre_primary"] = ccre_df["ccre_class"].str.split(",").str[0].str.strip()
+        ccre_df["peak_type"] = ccre_df["ccre_primary"].map(_classify_ccre_peak_type)
+        ccre_df = ccre_df.sort_values(["chrom", "start", "end"]).reset_index(drop=True)
         if use_parquet_cache:
-            tmp_pq = parquet_path.with_name(f"{parquet_path.name}.{os.getpid()}.tmp")
-            df.to_parquet(tmp_pq, index=False)
-            tmp_pq.replace(parquet_path)
+            tmp_parquet = parquet_path.with_name(f"{parquet_path.name}.{os.getpid()}.tmp")
+            ccre_df.to_parquet(tmp_parquet, index=False)
+            tmp_parquet.replace(parquet_path)
 
     if ccre_classes is not None:
-        allowed = set(ccre_classes)
-        df = df[df["ccre_primary"].isin(allowed)].copy().reset_index(drop=True)
+        allowed_classes = set(ccre_classes)
+        ccre_df = (
+            ccre_df[ccre_df["ccre_primary"].isin(allowed_classes)].copy().reset_index(drop=True)
+        )
 
-    return df
+    return ccre_df
 
 
 def map_atac_to_ccres(
@@ -127,124 +157,156 @@ def map_atac_to_ccres(
     min_overlap_bp: int = 50,
     drop_empty_ccres: bool = True,
 ) -> ad.AnnData:
-    """Project a peak-level scATAC AnnData onto the universal ENCODE cCRE vocabulary.
+    """Project a peak-level scATAC `AnnData` onto the universal ENCODE cCRE vocabulary.
 
-    Requires at least `min_overlap_bp` (default 50 bp) of overlap so wide peaks barely
-    grazing a flanking cCRE do not leak spurious counts. Weights each peak-cCRE overlap
-    by `overlap / max(peak_len, sum(overlaps))` so a grazed cCRE only receives the fraction
-    of the peak overlapping it, while total assigned weight never exceeds 1.0 per peak.
+    Uses sorted per-chromosome interval search (`O(N log M)`, no external `bedtools`).
+    Requires at least `min_overlap_bp` base pairs of overlap so wide ATAC peaks barely
+    grazing a flanking cCRE do not leak spurious counts. Each overlapping peak-cCRE edge
+    is weighted by `min(1.0, overlap_bp / ccre_width)` and capped so total weight emitted
+    per peak never exceeds `1.0`.
+
+    Args:
+        atac: Measured peak-level scATAC `AnnData` with `chrom`, `start`, `end` in `.var`.
+        ccres_df: ENCODE cCRE DataFrame returned by `load_encode_ccres`.
+        min_overlap_bp: Minimum overlap width (bp) required to link a peak to a cCRE.
+        drop_empty_ccres: Whether to drop cCREs with zero mapped signal across all cells.
+
+    Returns:
+        New `AnnData` indexed by ENCODE `peak_id` (`EH38E...`) in `.var_names`.
+
+    Raises:
+        ValueError: If coordinate columns are missing or no peak-cCRE overlaps exist.
     """
-    for col in ("chrom", "start", "end"):
-        if col not in atac.var.columns:
-            raise ValueError(f"`atac.var` must contain column {col!r} to map onto ENCODE cCREs.")
+    atac_var = as_dataframe(atac.var)
+    for required_col in ("chrom", "start", "end"):
+        if required_col not in atac_var.columns:
+            raise ValueError(
+                f"`atac.var` must contain column {required_col!r} to map onto ENCODE cCREs."
+            )
 
-    peaks_var = atac.var.reset_index(drop=True)
-    ccres = ccres_df.reset_index(drop=True)
+    peaks_table = atac_var.reset_index(drop=True)
+    ccres_table = ccres_df.reset_index(drop=True)
 
-    rows_peak: list[np.ndarray] = []
-    cols_ccre: list[np.ndarray] = []
-    vals_weight: list[np.ndarray] = []
+    all_peak_rows: list[np.ndarray] = []
+    all_ccre_cols: list[np.ndarray] = []
+    all_edge_weights: list[np.ndarray] = []
 
-    ccre_groups = {str(ch): grp for ch, grp in ccres.groupby("chrom", sort=False)}
+    ccres_by_chrom = {str(chrom): grp for chrom, grp in ccres_table.groupby("chrom", sort=False)}
 
-    for chrom, p_grp in peaks_var.groupby("chrom", sort=False):
-        c_grp = ccre_groups.get(str(chrom))
-        if c_grp is None or len(c_grp) == 0:
+    for chrom_name, peak_group in peaks_table.groupby("chrom", sort=False):
+        ccre_group = ccres_by_chrom.get(str(chrom_name))
+        if ccre_group is None or len(ccre_group) == 0:
             continue
 
-        c_order = np.argsort(c_grp["start"].to_numpy(dtype=np.int64))
-        c_idx_sorted = c_grp.index.to_numpy(dtype=np.int64)[c_order]
-        c_starts = c_grp["start"].to_numpy(dtype=np.int64)[c_order]
-        c_ends = c_grp["end"].to_numpy(dtype=np.int64)[c_order]
-        max_ccre_len = int(np.max(c_ends - c_starts))
+        ccre_sort_order = np.argsort(ccre_group["start"].to_numpy(dtype=np.int64))
+        sorted_ccre_idx = ccre_group.index.to_numpy(dtype=np.int64)[ccre_sort_order]
+        ccre_starts = ccre_group["start"].to_numpy(dtype=np.int64)[ccre_sort_order]
+        ccre_ends = ccre_group["end"].to_numpy(dtype=np.int64)[ccre_sort_order]
+        max_ccre_width = int(np.max(ccre_ends - ccre_starts))
 
-        p_indices = p_grp.index.to_numpy(dtype=np.int64)
-        p_starts = p_grp["start"].to_numpy(dtype=np.int64)
-        p_ends = p_grp["end"].to_numpy(dtype=np.int64)
+        peak_indices = peak_group.index.to_numpy(dtype=np.int64)
+        peak_starts = peak_group["start"].to_numpy(dtype=np.int64)
+        peak_ends = peak_group["end"].to_numpy(dtype=np.int64)
 
-        left = np.searchsorted(c_starts, p_starts - max_ccre_len, side="left")
-        right = np.searchsorted(c_starts, p_ends, side="left")
+        # Narrow candidate cCRE slice per peak using sorted start coordinates.
+        candidate_left = np.searchsorted(ccre_starts, peak_starts - max_ccre_width, side="left")
+        candidate_right = np.searchsorted(ccre_starts, peak_ends, side="left")
 
-        local_p: list[int] = []
-        local_c: list[int] = []
-        local_w: list[float] = []
+        peak_row_indices: list[int] = []
+        ccre_col_indices: list[int] = []
+        overlap_weights: list[float] = []
 
-        for k in range(len(p_indices)):
-            lo, hi = int(left[k]), int(right[k])
-            if lo >= hi:
+        for local_idx in range(len(peak_indices)):
+            left_bound = int(candidate_left[local_idx])
+            right_bound = int(candidate_right[local_idx])
+            if left_bound >= right_bound:
                 continue
-            ps, pe = int(p_starts[k]), int(p_ends[k])
-            ov = np.minimum(pe, c_ends[lo:hi]) - np.maximum(ps, c_starts[lo:hi])
-            hits = np.flatnonzero(ov >= min_overlap_bp)
-            if hits.size == 0:
+
+            peak_start = int(peak_starts[local_idx])
+            peak_end = int(peak_ends[local_idx])
+            overlap_bp = np.minimum(peak_end, ccre_ends[left_bound:right_bound]) - np.maximum(
+                peak_start, ccre_starts[left_bound:right_bound]
+            )
+            hit_offsets = np.flatnonzero(overlap_bp >= min_overlap_bp)
+            if hit_offsets.size == 0:
                 continue
-            ov_hits = ov[hits].astype(np.float64)
-            # Fraction of overlapping cCREs or peak: prevents 1-bp grazing from taking 100% weight
-            # while conserving total weight <= 1.0 when multiple cCREs sit inside one peak.
-            ccre_lens = np.maximum((c_ends[lo:hi][hits] - c_starts[lo:hi][hits]).astype(np.float64), 1.0)
-            frac_of_ccre = np.minimum(1.0, ov_hits / ccre_lens)
-            total_w = float(frac_of_ccre.sum())
-            weights = frac_of_ccre / total_w if total_w > 1.0 else frac_of_ccre
 
-            p_i = int(p_indices[k])
-            for h_idx, w in zip(hits, weights):
-                local_p.append(p_i)
-                local_c.append(int(c_idx_sorted[lo + int(h_idx)]))
-                local_w.append(float(w))
+            hit_overlaps = overlap_bp[hit_offsets].astype(np.float64)
+            hit_ccre_widths = np.maximum(
+                (
+                    ccre_ends[left_bound:right_bound][hit_offsets]
+                    - ccre_starts[left_bound:right_bound][hit_offsets]
+                ).astype(np.float64),
+                1.0,
+            )
+            frac_covered = np.minimum(1.0, hit_overlaps / hit_ccre_widths)
+            total_weight = float(frac_covered.sum())
+            normalized_weights = frac_covered / total_weight if total_weight > 1.0 else frac_covered
 
-        if local_p:
-            rows_peak.append(np.asarray(local_p, dtype=np.int64))
-            cols_ccre.append(np.asarray(local_c, dtype=np.int64))
-            vals_weight.append(np.asarray(local_w, dtype=np.float32))
+            peak_row = int(peak_indices[local_idx])
+            for offset, weight in zip(hit_offsets, normalized_weights, strict=True):
+                peak_row_indices.append(peak_row)
+                ccre_col_indices.append(int(sorted_ccre_idx[left_bound + int(offset)]))
+                overlap_weights.append(float(weight))
 
-    if not rows_peak:
+        if peak_row_indices:
+            all_peak_rows.append(np.asarray(peak_row_indices, dtype=np.int64))
+            all_ccre_cols.append(np.asarray(ccre_col_indices, dtype=np.int64))
+            all_edge_weights.append(np.asarray(overlap_weights, dtype=np.float32))
+
+    if not all_peak_rows:
         raise ValueError("No overlaps found between `atac` peaks and `ccres_df`.")
 
-    mapping = sp.csr_matrix(
-        (np.concatenate(vals_weight), (np.concatenate(rows_peak), np.concatenate(cols_ccre))),
-        shape=(atac.n_vars, len(ccres)),
+    peak_to_ccre = sp.csr_matrix(
+        (
+            np.concatenate(all_edge_weights),
+            (np.concatenate(all_peak_rows), np.concatenate(all_ccre_cols)),
+        ),
+        shape=(atac.n_vars, len(ccres_table)),
         dtype=np.float32,
     )
 
-    atac_x = atac.X.tocsr().astype(np.float32) if sp.issparse(atac.X) else sp.csr_matrix(atac.X, dtype=np.float32)
-    ccre_x = (atac_x @ mapping).tocsr()
-    ccre_x.eliminate_zeros()
+    atac_csr = as_csr_matrix(atac.X, dtype=np.float32)
+    ccre_csr = (atac_csr @ peak_to_ccre).tocsr()
+    ccre_csr.eliminate_zeros()
 
     if drop_empty_ccres:
-        nnz_cols = np.asarray((ccre_x > 0).sum(axis=0)).ravel()
-        keep = np.flatnonzero(nnz_cols > 0)
-        ccre_x = ccre_x[:, keep].tocsr()
-        ccres_out = ccres.iloc[keep].copy().reset_index(drop=True)
+        nonzero_per_ccre = np.asarray((ccre_csr > 0).sum(axis=0)).ravel()
+        active_cols = np.flatnonzero(nonzero_per_ccre > 0)
+        ccre_csr = ccre_csr[:, active_cols].tocsr()
+        ccres_out = ccres_table.iloc[active_cols].copy().reset_index(drop=True)
     else:
-        ccres_out = ccres.copy()
+        ccres_out = ccres_table.copy()
 
-    var = ccres_out.set_index("peak_id", drop=False)
-    var.index.name = "ccre_id"
-    return ad.AnnData(X=ccre_x, obs=atac.obs.copy(), var=var)
+    var_df = ccres_out.set_index("peak_id", drop=False)
+    var_df.index.name = "ccre_id"
+    return ad.AnnData(X=ccre_csr, obs=as_dataframe(atac.obs).copy(), var=var_df)
 
 
 def _enforce_max_windows(
-    chosen: pd.DataFrame,
+    chosen_df: pd.DataFrame,
     *,
     score_col: str,
     max_windows: int,
     window_length: int,
     edge_margin: int,
 ) -> pd.DataFrame:
-    """Pack `chosen` peaks and trim lowest-scoring windows if packing exceeds `max_windows`."""
-    ordered = chosen.sort_values(["chrom", "start", "end"]).reset_index(drop=True)
-    windows = pack_peaks_into_intervals(ordered, window_length=window_length, edge_margin=edge_margin)
-    if len(windows) <= max_windows:
+    """Pack `chosen_df` and trim lowest-scoring windows if packing exceeds `max_windows`."""
+    ordered = chosen_df.sort_values(["chrom", "start", "end"]).reset_index(drop=True)
+    packed = pack_peaks_into_intervals(
+        ordered, window_length=window_length, edge_margin=edge_margin
+    )
+    if len(packed) <= max_windows:
         return ordered
-    win_scores = [
-        (float(ordered.iloc[list(w.peak_indices)][score_col].sum()), w) for w in windows
+
+    scored_windows = [
+        (float(ordered.iloc[list(win.peak_indices)][score_col].sum()), win) for win in packed
     ]
-    win_scores.sort(key=lambda pair: -pair[0])
-    kept_idx: list[int] = []
-    for _, w in win_scores[:max_windows]:
-        kept_idx.extend(w.peak_indices)
-    kept_idx = sorted(set(kept_idx))
-    return ordered.iloc[kept_idx].sort_values(["chrom", "start", "end"]).reset_index(drop=True)
+    scored_windows.sort(key=lambda pair: -pair[0])
+    kept_indices = sorted(
+        {idx for _, win in scored_windows[:max_windows] for idx in win.peak_indices}
+    )
+    return ordered.iloc[kept_indices].sort_values(["chrom", "start", "end"]).reset_index(drop=True)
 
 
 def select_genome_wide_ccres(
@@ -258,54 +320,54 @@ def select_genome_wide_ccres(
     min_ccres_per_window: int = 20,
     prefer_enhancers_and_promoters: bool = True,
 ) -> pd.DataFrame:
-    """Select an unbiased, genome-wide set of active ENCODE cCREs packed into `<= max_windows`."""
+    """Select an unbiased genome-wide set of active ENCODE cCREs packed into `<= max_windows`."""
+    ccre_csr = as_csr_matrix(atac_ccre.X, dtype=np.float32)
     n_cells = max(1, atac_ccre.n_obs)
-    open_frac = np.asarray((atac_ccre.X > 0).sum(axis=0)).ravel() / n_cells
-    active_mask = open_frac >= min_cell_frac
+    open_fraction = np.asarray((ccre_csr > 0).sum(axis=0)).ravel() / n_cells
+    active_mask = open_fraction >= min_cell_frac
 
-    var = atac_ccre.var.copy().reset_index(drop=True)
-    if prefer_enhancers_and_promoters and "ccre_primary" in var.columns:
-        active_mask &= var["ccre_primary"].isin(DEFAULT_ENHANCER_PROMOTER_CLASSES).to_numpy()
+    var_df = as_dataframe(atac_ccre.var).copy().reset_index(drop=True)
+    if prefer_enhancers_and_promoters and "ccre_primary" in var_df.columns:
+        active_mask &= var_df["ccre_primary"].isin(DEFAULT_ENHANCER_PROMOTER_CLASSES).to_numpy()
 
-    active = var.loc[active_mask].copy().reset_index(drop=True)
-    if len(active) == 0:
+    active_df = var_df.loc[active_mask].copy().reset_index(drop=True)
+    if len(active_df) == 0:
         raise ValueError(f"No active ENCODE cCREs pass min_cell_frac={min_cell_frac}.")
 
-    p = open_frac[active_mask]
-    active["open_frac"] = p
-    active["bern_var"] = p * (1.0 - p)
+    active_open_frac = open_fraction[active_mask]
+    active_df["open_frac"] = active_open_frac
+    active_df["bern_var"] = active_open_frac * (1.0 - active_open_frac)
 
-    eff_margin = min(max(0, int(edge_margin)), window_length // 8)
-    bin_span = window_length - 2 * eff_margin
-    bin_idx = active["start"].to_numpy(dtype=np.int64) // bin_span
-    # Exclude elements crossing past the usable span of their bin so each bin packs into <=1 window.
-    fits_bin = active["end"].to_numpy(dtype=np.int64) <= (bin_idx + 1) * bin_span
-    active = active.loc[fits_bin].copy().reset_index(drop=True)
-    bin_idx = bin_idx[fits_bin]
-    active["_bin_id"] = active["chrom"].astype(str) + ":" + bin_idx.astype(str)
+    effective_margin = min(max(0, int(edge_margin)), window_length // 8)
+    bin_span = window_length - 2 * effective_margin
+    bin_indices = active_df["start"].to_numpy(dtype=np.int64) // bin_span
+    # Require the entire cCRE to fit inside its bin so each chosen bin packs into <= 1 AG2 window.
+    fits_in_bin = active_df["end"].to_numpy(dtype=np.int64) <= (bin_indices + 1) * bin_span
+    active_df = active_df.loc[fits_in_bin].copy().reset_index(drop=True)
+    bin_indices = bin_indices[fits_in_bin]
+    active_df["_bin_id"] = active_df["chrom"].astype(str) + ":" + bin_indices.astype(str)
 
-    bin_stats = (
-        active.groupby("_bin_id", sort=False)
+    bin_summary = (
+        active_df.groupby("_bin_id", sort=False)
         .agg(n_ccres=("peak_id", "count"), total_var=("bern_var", "sum"))
         .reset_index()
     )
-    filtered = bin_stats[bin_stats["n_ccres"] >= min_ccres_per_window]
-    if len(filtered) >= max_windows:
-        bin_stats = filtered
+    dense_bins = bin_summary[bin_summary["n_ccres"] >= min_ccres_per_window]
+    if len(dense_bins) >= max_windows:
+        bin_summary = dense_bins
 
-    top_bins = bin_stats.nlargest(max_windows, "total_var")["_bin_id"].tolist()
-    chosen = active[active["_bin_id"].isin(top_bins)].copy()
+    top_bin_ids = bin_summary.nlargest(max_windows, "total_var")["_bin_id"].tolist()
+    chosen_df = active_df[active_df["_bin_id"].isin(top_bin_ids)].copy()
 
     if max_ccres_per_window is not None:
-        chosen = (
-            chosen.sort_values("bern_var", ascending=False)
+        chosen_df = (
+            chosen_df.sort_values("bern_var", ascending=False)
             .groupby("_bin_id", group_keys=False)
             .head(max_ccres_per_window)
         )
 
-    chosen = chosen.drop(columns=["_bin_id"])
     return _enforce_max_windows(
-        chosen,
+        chosen_df.drop(columns=["_bin_id"]),
         score_col="bern_var",
         max_windows=max_windows,
         window_length=window_length,
@@ -328,119 +390,133 @@ def select_da_ccre_windows(
     atac_cluster_resolution: float = 0.6,
     seed: int = 42,
 ) -> pd.DataFrame:
-    """Select genome-wide 1-Mb windows enriched for ATAC-differentially-accessible cCREs.
+    """Select `<= max_windows` 1-Mb windows enriched for ATAC-differentially-accessible cCREs.
 
-    Clusters measured ATAC alone (zero RNA leakage), filters cCREs using per-cluster open
-    fraction (`min_cluster_open_frac` so rare-cell-type enhancers survive), scores each cCRE
-    by binary between-cluster variance ratio (`da_eta_sq` = Var_between / Var_total), and
-    packs the top `<= max_windows` 1-Mb bins strictly within the window budget.
+    Clusters the measured ATAC manifold alone (zero RNA leakage), filters cCREs using
+    per-cluster open fraction (`min_cluster_open_frac`) so rare cell-type enhancers survive,
+    scores each cCRE by its binary between-cluster variance ratio (`da_eta_sq`), and packs
+    the highest-signal genome-wide windows strictly within `max_windows`.
     """
     import scanpy as sc
 
     from rna2atac.denoise import compute_atac_lsi_embedding
 
-    src = lsi_source_atac if lsi_source_atac is not None else atac_ccre
-    if src.n_obs != atac_ccre.n_obs or not np.array_equal(
-        src.obs_names.to_numpy(), atac_ccre.obs_names.to_numpy()
+    lsi_source = lsi_source_atac if lsi_source_atac is not None else atac_ccre
+    if lsi_source.n_obs != atac_ccre.n_obs or not np.array_equal(
+        lsi_source.obs_names.to_numpy(), atac_ccre.obs_names.to_numpy()
     ):
-        src = src[atac_ccre.obs_names].copy()
+        lsi_source = lsi_source[atac_ccre.obs_names].copy()
 
-    lsi = compute_atac_lsi_embedding(src, n_components=25, drop_first_component=True, seed=seed)
-    tmp_obs = ad.AnnData(X=np.zeros((src.n_obs, 1), dtype=np.float32), obs=src.obs.copy())
-    tmp_obs.obsm["X_lsi"] = lsi
-    sc.pp.neighbors(tmp_obs, n_neighbors=15, use_rep="X_lsi", random_state=seed)
+    # Step 1: Unsupervised ATAC-only LSI + Leiden clustering to discover chromatin states.
+    atac_lsi = compute_atac_lsi_embedding(
+        lsi_source, n_components=25, drop_first_component=True, seed=seed
+    )
+    clustering_holder = ad.AnnData(
+        X=np.zeros((lsi_source.n_obs, 1), dtype=np.float32),
+        obs=as_dataframe(lsi_source.obs).copy(),
+    )
+    clustering_holder.obsm["X_lsi"] = atac_lsi
+    sc.pp.neighbors(clustering_holder, n_neighbors=15, use_rep="X_lsi", random_state=seed)
     sc.tl.leiden(
-        tmp_obs,
+        clustering_holder,
         resolution=atac_cluster_resolution,
-        key_added="_atac_cl",
+        key_added="_atac_cluster",
         flavor="igraph",
         n_iterations=2,
         directed=False,
         random_state=seed,
     )
-    cl = tmp_obs.obs["_atac_cl"].astype(str).to_numpy()
-    uniq_cl = np.unique(cl)
+    atac_clusters = clustering_holder.obs["_atac_cluster"].astype(str).to_numpy()
+    unique_clusters = np.unique(atac_clusters)
 
+    # Step 2: Candidate filtering by global activity floor and ENCODE cCRE class.
+    ccre_csr = as_csr_matrix(atac_ccre.X, dtype=np.float32)
     n_cells = max(1, atac_ccre.n_obs)
-    open_frac = np.asarray((atac_ccre.X > 0).sum(axis=0)).ravel() / n_cells
-    active_mask = open_frac >= min_cell_frac
+    global_open_frac = np.asarray((ccre_csr > 0).sum(axis=0)).ravel() / n_cells
+    active_mask = global_open_frac >= min_cell_frac
 
-    var = atac_ccre.var.copy().reset_index(drop=True)
-    if ccre_classes and "ccre_primary" in var.columns:
-        active_mask &= var["ccre_primary"].isin(set(ccre_classes)).to_numpy()
+    var_df = as_dataframe(atac_ccre.var).copy().reset_index(drop=True)
+    if ccre_classes and "ccre_primary" in var_df.columns:
+        active_mask &= var_df["ccre_primary"].isin(set(ccre_classes)).to_numpy()
 
-    keep_idx = np.flatnonzero(active_mask)
-    if keep_idx.size == 0:
+    candidate_cols = np.flatnonzero(active_mask)
+    if candidate_cols.size == 0:
         raise ValueError(
             f"No active cCREs match classes={ccre_classes!r} and min_cell_frac={min_cell_frac}."
         )
 
-    x_sub = atac_ccre.X[:, keep_idx]
-    x_csr = x_sub.tocsr().astype(np.float32) if sp.issparse(x_sub) else sp.csr_matrix(x_sub, dtype=np.float32)
-    x_bin = (x_csr > 0).astype(np.float32)
-    grand_mean = np.asarray(x_bin.mean(axis=0)).ravel().astype(np.float64)
-    tot_var = np.maximum(grand_mean * (1.0 - grand_mean), 1e-6)
+    # Step 3: Binary between-cluster variance ratio (eta^2 = Var_between / Var_total).
+    binary_accessibility = (ccre_csr[:, candidate_cols] > 0).astype(np.float32)
+    grand_mean = np.asarray(binary_accessibility.mean(axis=0)).ravel().astype(np.float64)
+    total_variance = np.maximum(grand_mean * (1.0 - grand_mean), 1e-6)
 
-    between_var = np.zeros_like(grand_mean)
-    max_cl_open = np.zeros_like(grand_mean)
-    for u in uniq_cl:
-        m = np.flatnonzero(cl == u)
-        cl_mean = np.asarray(x_bin[m].mean(axis=0)).ravel().astype(np.float64)
-        between_var += (len(m) / n_cells) * (cl_mean - grand_mean) ** 2
-        max_cl_open = np.maximum(max_cl_open, cl_mean)
+    between_variance = np.zeros_like(grand_mean)
+    max_cluster_open = np.zeros_like(grand_mean)
+    for cluster_id in unique_clusters:
+        cluster_cell_indices = np.flatnonzero(atac_clusters == cluster_id)
+        cluster_mean = (
+            np.asarray(binary_accessibility[cluster_cell_indices].mean(axis=0))
+            .ravel()
+            .astype(np.float64)
+        )
+        cluster_weight = len(cluster_cell_indices) / n_cells
+        between_variance += cluster_weight * (cluster_mean - grand_mean) ** 2
+        max_cluster_open = np.maximum(max_cluster_open, cluster_mean)
 
-    da_eta_sq = between_var / tot_var
+    da_eta_sq = between_variance / total_variance
 
     # Retain cCREs open in >= min_cluster_open_frac of at least one ATAC cluster.
-    cl_pass = max_cl_open >= min_cluster_open_frac
-    if np.any(cl_pass):
-        keep_idx = keep_idx[cl_pass]
-        da_eta_sq = da_eta_sq[cl_pass]
-        max_cl_open = max_cl_open[cl_pass]
+    passes_cluster_floor = max_cluster_open >= min_cluster_open_frac
+    if np.any(passes_cluster_floor):
+        candidate_cols = candidate_cols[passes_cluster_floor]
+        da_eta_sq = da_eta_sq[passes_cluster_floor]
+        max_cluster_open = max_cluster_open[passes_cluster_floor]
 
-    active = var.iloc[keep_idx].copy().reset_index(drop=True)
-    active["open_frac"] = open_frac[keep_idx]
-    active["max_cluster_open_frac"] = max_cl_open
-    active["da_eta_sq"] = da_eta_sq
+    active_df = var_df.iloc[candidate_cols].copy().reset_index(drop=True)
+    active_df["open_frac"] = global_open_frac[candidate_cols]
+    active_df["max_cluster_open_frac"] = max_cluster_open
+    active_df["da_eta_sq"] = da_eta_sq
 
-    eff_margin = min(max(0, int(edge_margin)), window_length // 8)
-    bin_span = window_length - 2 * eff_margin
-    bin_idx = active["start"].to_numpy(dtype=np.int64) // bin_span
-    fits_bin = active["end"].to_numpy(dtype=np.int64) <= (bin_idx + 1) * bin_span
-    active = active.loc[fits_bin].copy().reset_index(drop=True)
-    bin_idx = bin_idx[fits_bin]
-    active["_bin_id"] = active["chrom"].astype(str) + ":" + bin_idx.astype(str)
+    # Step 4: Bin into non-overlapping usable-span bins and rank by top-cCRE DA signal.
+    effective_margin = min(max(0, int(edge_margin)), window_length // 8)
+    bin_span = window_length - 2 * effective_margin
+    bin_indices = active_df["start"].to_numpy(dtype=np.int64) // bin_span
+    fits_in_bin = active_df["end"].to_numpy(dtype=np.int64) <= (bin_indices + 1) * bin_span
+    active_df = active_df.loc[fits_in_bin].copy().reset_index(drop=True)
+    bin_indices = bin_indices[fits_in_bin]
+    active_df["_bin_id"] = active_df["chrom"].astype(str) + ":" + bin_indices.astype(str)
 
-    bin_stats = (
-        active.sort_values("da_eta_sq", ascending=False)
+    bin_summary = (
+        active_df.sort_values("da_eta_sq", ascending=False)
         .groupby("_bin_id", sort=False)
         .apply(
-            lambda g: pd.Series(
+            lambda group: pd.Series(
                 {
-                    "n_ccres": len(g),
-                    "da_sum": float(g["da_eta_sq"].head(max_ccres_per_window or len(g)).sum()),
+                    "n_ccres": len(group),
+                    "da_sum": float(
+                        group["da_eta_sq"].head(max_ccres_per_window or len(group)).sum()
+                    ),
                 }
             ),
             include_groups=False,
         )
         .reset_index()
     )
-    filtered_bins = bin_stats[bin_stats["n_ccres"] >= min_ccres_per_window]
-    if len(filtered_bins) >= max_windows:
-        bin_stats = filtered_bins
+    dense_bins = bin_summary[bin_summary["n_ccres"] >= min_ccres_per_window]
+    if len(dense_bins) >= max_windows:
+        bin_summary = dense_bins
 
-    top_bins = bin_stats.nlargest(max_windows, "da_sum")["_bin_id"].tolist()
-    chosen = active[active["_bin_id"].isin(top_bins)].copy()
+    top_bin_ids = bin_summary.nlargest(max_windows, "da_sum")["_bin_id"].tolist()
+    chosen_df = active_df[active_df["_bin_id"].isin(top_bin_ids)].copy()
     if max_ccres_per_window is not None:
-        chosen = (
-            chosen.sort_values("da_eta_sq", ascending=False)
+        chosen_df = (
+            chosen_df.sort_values("da_eta_sq", ascending=False)
             .groupby("_bin_id", group_keys=False)
             .head(max_ccres_per_window)
         )
 
-    chosen = chosen.drop(columns=["_bin_id"])
     return _enforce_max_windows(
-        chosen,
+        chosen_df.drop(columns=["_bin_id"]),
         score_col="da_eta_sq",
         max_windows=max_windows,
         window_length=window_length,

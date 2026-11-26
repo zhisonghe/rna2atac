@@ -140,8 +140,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_pred = sub.add_parser("predict", help="Run RNA->ATAC prediction via live AlphaGenome 2 API.")
     p_pred.add_argument("--rna-h5ad", required=True, help="Path to human scRNA-seq .h5ad file.")
     p_pred.add_argument("--peaks-bed", required=True, help="Path to target peaks BED/TSV file.")
-    p_pred.add_argument("--output", default=None, help="Output path for predicted ATAC .h5ad (optional with --dry-run).")
-    p_pred.add_argument("--counts-layer", default=None, help="Layer holding raw integer UMI counts.")
+    p_pred.add_argument(
+        "--output",
+        default=None,
+        help="Output path for predicted ATAC .h5ad (optional with --dry-run).",
+    )
+    p_pred.add_argument(
+        "--counts-layer", default=None, help="Layer holding raw integer UMI counts."
+    )
     p_pred.add_argument("--gene-id-col", default=None, help="Column in .var with Ensembl gene IDs.")
     p_pred.add_argument("--target-k", type=int, default=20, help="Target number of metacells.")
     p_pred.add_argument("--min-cells-per-metacell", type=int, default=15)
@@ -165,7 +171,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pred.add_argument("--edge-margin", type=int, default=32_768)
     p_pred.add_argument("--max-workers", type=int, default=1)
     p_pred.add_argument("--cache-dir", default="cache/ag2_sc_atac")
-    p_pred.add_argument("--dry-run", action="store_true", help="Estimate API budget without calling AG2.")
+    p_pred.add_argument(
+        "--dry-run", action="store_true", help="Estimate API budget without calling AG2."
+    )
     p_pred.add_argument("--seed", type=int, default=42)
     p_pred.set_defaults(func=_cmd_predict)
 

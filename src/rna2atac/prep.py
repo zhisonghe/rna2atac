@@ -11,61 +11,91 @@ import scanpy as sc
 import scipy.sparse as sp
 from alphagenome.models.v2 import gene_counts_condition
 
+from rna2atac._matrix import Int64Array, as_csr_matrix, as_dataframe
+
 
 @dataclass
 class PreparedRNA:
-    """Pair of AnnData views: analysis view (PCA/kNN) and AG2-ready raw counts."""
+    """Aligned AnnData pair: an analysis view (PCA/kNN) and an AG2-ready raw counts view.
+
+    Attributes:
+        analysis_adata: Log-normalized expression with HVG selection, PCA (`obsm["X_pca"]`),
+            and RNA kNN graph (`obsp["connectivities"]`) used for clustering and soft weights.
+        raw_counts_adata: Validated `int32` CSR raw UMI counts indexed by unique human
+            Ensembl gene IDs (`ENSG...`), ready for `gene_counts_condition.from_anndata`.
+    """
 
     analysis_adata: ad.AnnData
     raw_counts_adata: ad.AnnData
 
 
-def _extract_raw_csr(adata: ad.AnnData, counts_layer: str | None) -> sp.csr_matrix:
-    """Extract raw positive integer UMI counts as a clean CSR int32 matrix."""
-    x = adata.layers[counts_layer] if counts_layer is not None else adata.X
-    csr = x.tocsr().copy() if sp.issparse(x) else sp.csr_matrix(x)
+def _extract_raw_umi_csr(adata: ad.AnnData, counts_layer: str | None) -> sp.csr_matrix:
+    """Extract positive integer raw UMI counts from `.X` or a named layer as `int32` CSR.
 
-    if not np.issubdtype(csr.dtype, np.integer):
-        if csr.nnz > 0 and not np.allclose(csr.data, np.round(csr.data), atol=1e-4):
+    Raises:
+        ValueError: If non-integer values or negative counts are present.
+    """
+    raw_source = adata.layers[counts_layer] if counts_layer is not None else adata.X
+    count_csr = as_csr_matrix(raw_source, copy=True)
+
+    # Allow float matrices only if all stored values are whole numbers (common in .h5ad files).
+    if not np.issubdtype(count_csr.dtype, np.integer):
+        if count_csr.nnz > 0 and not np.allclose(
+            count_csr.data, np.round(count_csr.data), atol=1e-4
+        ):
             raise ValueError(
                 "AlphaGenome 2 cell_conditioning requires raw integer UMI counts, "
                 "but non-integer values were found. Pass `counts_layer` pointing to raw counts."
             )
-        csr.data = np.round(csr.data).astype(np.int32)
+        count_csr.data = np.round(count_csr.data).astype(np.int32)
     else:
-        csr.data = csr.data.astype(np.int32, copy=False)
+        count_csr.data = count_csr.data.astype(np.int32, copy=False)
 
-    if csr.nnz > 0 and np.any(csr.data < 0):
+    if count_csr.nnz > 0 and np.any(count_csr.data < 0):
         raise ValueError("Negative counts detected; raw UMI counts must be non-negative.")
 
-    csr.eliminate_zeros()
-    return csr
+    # AlphaGenome's proto serializer rejects explicit zeros stored in sparse `.data`.
+    count_csr.eliminate_zeros()
+    return count_csr
 
 
-def _resolve_ensembl_ids(
-    adata: ad.AnnData, gene_id_col: str | None = None
-) -> tuple[list[str], np.ndarray]:
-    """Return cleaned unique valid human Ensembl IDs and column indices to keep."""
-    raw_ids = (
-        adata.var[gene_id_col].astype(str).tolist()
+def _resolve_unique_ensembl_ids(
+    adata: ad.AnnData,
+    gene_id_col: str | None = None,
+) -> tuple[list[str], Int64Array]:
+    """Filter and deduplicate valid human Ensembl gene IDs (`ENSG...`).
+
+    Strips version suffixes (e.g., `ENSG00000167286.12` -> `ENSG00000167286`) via
+    AlphaGenome's `clean_gene_id` and emits a warning if duplicates are dropped.
+
+    Returns:
+        Tuple of `(cleaned_ensembl_ids, kept_column_indices)`.
+
+    Raises:
+        ValueError: If no valid Ensembl gene IDs are found.
+    """
+    var_df = as_dataframe(adata.var)
+    raw_gene_ids = (
+        var_df[gene_id_col].astype(str).tolist()
         if gene_id_col is not None
         else adata.var_names.astype(str).tolist()
     )
 
-    seen: set[str] = set()
+    seen_ids: set[str] = set()
     kept_ids: list[str] = []
     kept_indices: list[int] = []
     n_duplicates = 0
-    for idx, gid in enumerate(raw_ids):
-        cleaned = gene_counts_condition.clean_gene_id(gid)
-        if not gene_counts_condition.is_valid_ensembl_id(cleaned):
+
+    for col_idx, raw_id in enumerate(raw_gene_ids):
+        cleaned_id = gene_counts_condition.clean_gene_id(raw_id)
+        if not gene_counts_condition.is_valid_ensembl_id(cleaned_id):
             continue
-        if cleaned in seen:
+        if cleaned_id in seen_ids:
             n_duplicates += 1
             continue
-        seen.add(cleaned)
-        kept_ids.append(cleaned)
-        kept_indices.append(idx)
+        seen_ids.add(cleaned_id)
+        kept_ids.append(cleaned_id)
+        kept_indices.append(col_idx)
 
     if n_duplicates > 0:
         warnings.warn(
@@ -76,10 +106,10 @@ def _resolve_ensembl_ids(
         )
 
     if not kept_ids:
+        col_hint = f" or `adata.var[{gene_id_col!r}]`" if gene_id_col else ""
         raise ValueError(
-            "No valid human Ensembl gene IDs (ENSG...) found in `adata.var_names`"
-            + (f" or `adata.var[{gene_id_col!r}]`" if gene_id_col else "")
-            + ". AlphaGenome 2 requires Ensembl gene IDs for cell_conditioning."
+            f"No valid human Ensembl gene IDs (ENSG...) found in `adata.var_names`{col_hint}. "
+            "AlphaGenome 2 requires Ensembl gene IDs for cell_conditioning."
         )
 
     return kept_ids, np.asarray(kept_indices, dtype=np.int64)
@@ -98,31 +128,47 @@ def prepare_rna_anndata(
 ) -> PreparedRNA:
     """Validate raw counts + Ensembl IDs and compute PCA/kNN graph for clustering.
 
-    Returns two aligned AnnData objects with identical cell order:
-      - `analysis_adata`: log-normalized, HVG-selected PCA + kNN graph in `.obsm`/`.obsp`.
-      - `raw_counts_adata`: clean CSR int32 raw UMI counts with unique `ENSG...` `var_names`,
-        ready for `alphagenome.models.v2.gene_counts_condition.from_anndata`.
+    Args:
+        adata: Input human scRNA-seq AnnData object.
+        counts_layer: Optional `.layers` key storing raw integer UMI counts. If `None`,
+            `adata.X` is used.
+        gene_id_col: Optional `.var` column containing Ensembl gene IDs. If `None`,
+            `adata.var_names` is used.
+        min_genes_per_cell: Minimum number of non-zero Ensembl genes required per cell
+            (clamped to `>= 1` because AG2 rejects empty cells).
+        n_top_genes: Maximum number of highly variable genes selected for PCA.
+        n_pcs: Target number of principal components.
+        n_neighbors: Number of neighbors for the Scanpy RNA kNN graph.
+        random_state: Seed for PCA and neighbor graph construction.
+
+    Returns:
+        `PreparedRNA` holding `analysis_adata` and `raw_counts_adata` with identical cell order.
+
+    Raises:
+        ValueError: If counts are non-integer/negative, no Ensembl IDs exist, or fewer
+            than 3 cells / 3 genes remain after filtering.
     """
-    csr = _extract_raw_csr(adata, counts_layer=counts_layer)
-    ensembl_ids, gene_idx = _resolve_ensembl_ids(adata, gene_id_col=gene_id_col)
-    csr = csr[:, gene_idx].tocsr()
-    csr.eliminate_zeros()
+    raw_csr = _extract_raw_umi_csr(adata, counts_layer=counts_layer)
+    ensembl_ids, kept_gene_idx = _resolve_unique_ensembl_ids(adata, gene_id_col=gene_id_col)
+    filtered_csr = raw_csr[:, kept_gene_idx].tocsr()
+    filtered_csr.eliminate_zeros()
 
-    nnz_per_cell = np.diff(csr.indptr)
-    min_req = max(1, int(min_genes_per_cell))
-    cell_mask = nnz_per_cell >= min_req
-    if not np.any(cell_mask):
-        raise ValueError(f"No cells have at least {min_req} non-zero Ensembl genes.")
+    # AlphaGenome 2 requires every conditioning cell to have at least 1 non-zero gene count.
+    expressed_genes_per_cell = np.diff(filtered_csr.indptr)
+    min_required_genes = max(1, int(min_genes_per_cell))
+    valid_cell_mask = expressed_genes_per_cell >= min_required_genes
+    if not np.any(valid_cell_mask):
+        raise ValueError(f"No cells have at least {min_required_genes} non-zero Ensembl genes.")
 
-    csr = csr[cell_mask].tocsr()
-    csr.eliminate_zeros()
+    filtered_csr = filtered_csr[valid_cell_mask].tocsr()
+    filtered_csr.eliminate_zeros()
 
-    obs = adata.obs.iloc[np.flatnonzero(cell_mask)].copy()
-    var = adata.var.iloc[gene_idx].copy()
-    var.index = ensembl_ids
-    var.index.name = "ensembl_id"
+    obs_df = as_dataframe(adata.obs).iloc[np.flatnonzero(valid_cell_mask)].copy()
+    var_df = as_dataframe(adata.var).iloc[kept_gene_idx].copy()
+    var_df.index = ensembl_ids
+    var_df.index.name = "ensembl_id"
 
-    raw_counts_adata = ad.AnnData(X=csr, obs=obs.copy(), var=var.copy())
+    raw_counts_adata = ad.AnnData(X=filtered_csr, obs=obs_df.copy(), var=var_df.copy())
 
     if raw_counts_adata.n_obs < 3 or raw_counts_adata.n_vars < 3:
         raise ValueError(
@@ -130,44 +176,48 @@ def prepare_rna_anndata(
             f"got shape {raw_counts_adata.shape}."
         )
 
-    analysis = raw_counts_adata.copy()
-    analysis.X = analysis.X.astype(np.float32)
-    sc.pp.normalize_total(analysis, target_sum=1e4)
-    sc.pp.log1p(analysis)
+    # Build standard Scanpy log-normalized representation for clustering and soft weights.
+    analysis_adata = raw_counts_adata.copy()
+    analysis_adata.X = as_csr_matrix(analysis_adata.X, dtype=np.float32)
+    sc.pp.normalize_total(analysis_adata, target_sum=1e4)
+    sc.pp.log1p(analysis_adata)
 
-    n_genes_avail = analysis.n_vars
-    n_hvg = min(n_top_genes, n_genes_avail)
-    if n_hvg < n_genes_avail and analysis.n_obs >= 20:
+    n_genes_avail = analysis_adata.n_vars
+    target_hvg_count = min(n_top_genes, n_genes_avail)
+    use_hvg_subset = False
+    if target_hvg_count < n_genes_avail and analysis_adata.n_obs >= 20:
         try:
             sc.pp.highly_variable_genes(
-                analysis, n_top_genes=n_hvg, flavor="seurat", subset=False
+                analysis_adata,
+                n_top_genes=target_hvg_count,
+                flavor="seurat",
+                subset=False,
             )
-            use_hvg = int(analysis.var["highly_variable"].sum()) >= 5
+            use_hvg_subset = int(as_dataframe(analysis_adata.var)["highly_variable"].sum()) >= 5
         except Exception:
-            use_hvg = False
-    else:
-        use_hvg = False
+            use_hvg_subset = False
 
-    if not use_hvg:
-        analysis.var["highly_variable"] = True
+    if not use_hvg_subset:
+        analysis_adata.var["highly_variable"] = True
 
-    n_hvg_actual = int(analysis.var["highly_variable"].sum())
-    max_pcs = min(n_pcs, analysis.n_obs - 1, n_hvg_actual - 1)
-    max_pcs = max(2, max_pcs)
-    solver = "arpack" if min(analysis.n_obs, n_hvg_actual) > max_pcs + 2 else "full"
+    n_hvg_selected = int(as_dataframe(analysis_adata.var)["highly_variable"].sum())
+    n_pca_comps = max(2, min(n_pcs, analysis_adata.n_obs - 1, n_hvg_selected - 1))
+    # ARPACK requires strictly fewer components than min(n_obs, n_vars) - 2.
+    svd_solver = "arpack" if min(analysis_adata.n_obs, n_hvg_selected) > n_pca_comps + 2 else "full"
     sc.tl.pca(
-        analysis,
-        n_comps=max_pcs,
+        analysis_adata,
+        n_comps=n_pca_comps,
         mask_var="highly_variable",
-        svd_solver=solver,
+        svd_solver=svd_solver,
         random_state=random_state,
     )
-    eff_neighbors = min(n_neighbors, max(2, analysis.n_obs - 1))
+
+    effective_neighbors = min(n_neighbors, max(2, analysis_adata.n_obs - 1))
     sc.pp.neighbors(
-        analysis,
-        n_neighbors=eff_neighbors,
+        analysis_adata,
+        n_neighbors=effective_neighbors,
         use_rep="X_pca",
         random_state=random_state,
     )
 
-    return PreparedRNA(analysis_adata=analysis, raw_counts_adata=raw_counts_adata)
+    return PreparedRNA(analysis_adata=analysis_adata, raw_counts_adata=raw_counts_adata)

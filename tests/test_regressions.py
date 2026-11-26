@@ -81,8 +81,12 @@ def test_parallel_and_sequential_predictions_are_bit_identical(tmp_path) -> None
         cache_dir=tmp_path / "par",
         seed=5,
     )
-    m_seq = rna2atac.RNA2ATAC(mock.rna, mock.peaks_df, predictor=p_seq, cache_dir=tmp_path / "seq", seed=5)
-    m_par = rna2atac.RNA2ATAC(mock.rna, mock.peaks_df, predictor=p_par, cache_dir=tmp_path / "par", seed=5)
+    m_seq = rna2atac.RNA2ATAC(
+        mock.rna, mock.peaks_df, predictor=p_seq, cache_dir=tmp_path / "seq", seed=5
+    )
+    m_par = rna2atac.RNA2ATAC(
+        mock.rna, mock.peaks_df, predictor=p_par, cache_dir=tmp_path / "par", seed=5
+    )
     m_seq.build_metacells(target_k=6, min_cells_per_metacell=10).pack_windows()
     m_par.build_metacells(target_k=6, min_cells_per_metacell=10).pack_windows()
 
@@ -98,7 +102,9 @@ def test_parallel_and_sequential_predictions_are_bit_identical(tmp_path) -> None
         cache_dir=tmp_path / "par",
         seed=5,
     )
-    m_par2 = rna2atac.RNA2ATAC(mock.rna, mock.peaks_df, predictor=p_par2, cache_dir=tmp_path / "par", seed=5)
+    m_par2 = rna2atac.RNA2ATAC(
+        mock.rna, mock.peaks_df, predictor=p_par2, cache_dir=tmp_path / "par", seed=5
+    )
     m_par2.build_metacells(target_k=6, min_cells_per_metacell=10).pack_windows()
     out_par2 = m_par2.predict(show_progress=False, max_workers=4)
     assert p_par2.api_calls_made == 0
@@ -228,7 +234,9 @@ def test_symmetric_denoised_gene_activity_benchmark() -> None:
     model.build_metacells(target_k=8, min_cells_per_metacell=10).pack_windows()
     model.predict(show_progress=False)
 
-    atac_den = rna2atac.denoise_atac_wknn(mock.atac, k=20, n_steps=2, kernel="gaussian", n_lsi=12, seed=15)
+    atac_den = rna2atac.denoise_atac_wknn(
+        mock.atac, k=20, n_steps=2, kernel="gaussian", n_lsi=12, seed=15
+    )
     summ, _ = model.benchmark_integration(
         atac_den,
         measured_atac_full=mock.atac,

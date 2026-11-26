@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import numpy as np
-import pandas as pd
 
 import rna2atac
 from rna2atac.ag2_client import MockAlphaGenome2Predictor
@@ -20,7 +19,9 @@ def test_map_atac_to_ccres_and_genome_wide_selection() -> None:
     ccres["rdhs_id"] = [f"EH38D{i:07d}" for i in range(len(ccres))]
     ccres["ccre_primary"] = ["PLS" if t == "promoter" else "dELS" for t in ccres["peak_type"]]
     ccres["ccre_class"] = ccres["ccre_primary"]
-    ccres["peak_type"] = ["promoter" if c == "PLS" else "distal_enhancer" for c in ccres["ccre_primary"]]
+    ccres["peak_type"] = [
+        "promoter" if c == "PLS" else "distal_enhancer" for c in ccres["ccre_primary"]
+    ]
     # Shrink cCRE slightly inside each peak so overlap is partial but guaranteed.
     ccres["start"] = ccres["start"] + 50
     ccres["end"] = ccres["end"] - 50
@@ -62,7 +63,9 @@ def test_cross_modal_relative_distance_and_benchmark_on_mock() -> None:
     model.pack_windows()
     model.predict(show_progress=False)
 
-    summary, results = model.benchmark_integration(mock.atac, measured_atac_full=mock.atac, n_components=10)
+    summary, results = model.benchmark_integration(
+        mock.atac, measured_atac_full=mock.atac, n_components=10
+    )
     assert "AG2_direct_on_ATAC_emb" in summary.index
     assert "AG2_MNN_on_ATAC_emb" in summary.index
     assert "Hybrid_AG2_plus_GeneActivity" in summary.index
@@ -126,15 +129,18 @@ def test_wknn_denoise_gaussian_and_jaccard_improves_snr(tmp_path) -> None:
         cache_dir=cache_dir,
         seed=13,
     )
-    model = rna2atac.RNA2ATAC(mock.rna, mock.peaks_df, predictor=pred_par, cache_dir=cache_dir, seed=13)
+    model = rna2atac.RNA2ATAC(
+        mock.rna, mock.peaks_df, predictor=pred_par, cache_dir=cache_dir, seed=13
+    )
     model.build_metacells(target_k=6, min_cells_per_metacell=10)
     model.pack_windows()
     out_par = model.predict(show_progress=False, max_workers=4)
     assert out_par.shape == (mock.rna.n_obs, len(mock.peaks_df))
 
     # Denoised observed ATAC should yield higher single-cell peak correlation than raw sparse ATAC.
-    denoised_g = rna2atac.denoise_atac_wknn(mock.atac, k=20, n_steps=2, kernel="gaussian", n_lsi=12, seed=13)
+    denoised_g = rna2atac.denoise_atac_wknn(
+        mock.atac, k=20, n_steps=2, kernel="gaussian", n_lsi=12, seed=13
+    )
     m_raw = model.evaluate(mock.atac)
     m_den = model.evaluate(denoised_g)
     assert m_den["cell_peak_pearson_mean"] > m_raw["cell_peak_pearson_mean"]
-

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import anndata as ad
 import numpy as np
@@ -13,138 +14,146 @@ from sklearn.decomposition import TruncatedSVD
 from sklearn.metrics import accuracy_score, f1_score
 from sklearn.neighbors import KNeighborsClassifier, NearestNeighbors
 
+from rna2atac._matrix import (
+    Float64Array,
+    Int64Array,
+    as_csr_matrix,
+    as_dataframe,
+    as_dense_float64,
+    column_zscore,
+    l2_normalize_rows,
+)
 from rna2atac.denoise import diffuse_matrix
 from rna2atac.intervals import GRCH38_CHROM_LENGTHS
 
 
 @dataclass
 class IntegrationResult:
-    """Joint / reference-projected embeddings and pairing + label-transfer metrics."""
+    """Reference-projected embeddings and pairing + label-transfer benchmark metrics.
+
+    Attributes:
+        method_name: Identifier of the evaluated alignment setup.
+        ref_emb: L2-normalized reference modality embedding (`shape=(n_cells, n_dims)`).
+        qry_emb: L2-normalized projected/aligned query modality embedding.
+        cell_names: Ordered cell barcodes matching rows of `ref_emb` and `qry_emb`.
+        metrics: Dictionary of scalar evaluation metrics (`rel_pair_dist_median`,
+            `within_ct_rel_dist_median`, `foscttm`, `top5pct_recall`, label transfer, etc.).
+        per_cell_rel_dist: Linear Euclidean chord relative paired distance per cell.
+        per_cell_type_metrics: Optional per-cell-type breakdown DataFrame.
+    """
 
     method_name: str
-    ref_emb: np.ndarray  # shape (N, D), measured target modality embedding (fixed for ATAC space)
-    qry_emb: np.ndarray  # shape (N, D), projected/aligned query modality embedding
+    ref_emb: Float64Array
+    qry_emb: Float64Array
     cell_names: list[str]
     metrics: dict[str, float]
-    per_cell_rel_dist: np.ndarray  # shape (N,), Euclidean chord relative distance
+    per_cell_rel_dist: Float64Array
     per_cell_type_metrics: pd.DataFrame | None = None
 
 
-def _to_dense_float(x) -> np.ndarray:
-    return x.toarray().astype(np.float64) if sp.issparse(x) else np.asarray(x, dtype=np.float64)
-
-
-def _l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
-    norms = np.linalg.norm(mat, axis=1, keepdims=True)
-    return mat / np.maximum(norms, 1e-9)
-
-
-def _zscore_columns(arr: np.ndarray) -> np.ndarray:
-    mean = arr.mean(axis=0, keepdims=True)
-    std = arr.std(axis=0, keepdims=True)
-    std = np.where(std < 1e-6, 1.0, std)
-    return (arr - mean) / std
-
-
 def _preprocess_shared_matrix(
-    x: np.ndarray | sp.spmatrix,
+    matrix: Any,
     *,
     library_norm: bool = True,
-    total_counts: np.ndarray | None = None,
+    total_counts: Float64Array | None = None,
     target_sum: float = 1e4,
-) -> np.ndarray:
-    """Unsupervised per-modality normalization: optional library norm -> log1p -> per-feature z-score."""
-    arr = np.maximum(_to_dense_float(x), 0.0)
+) -> Float64Array:
+    """Unsupervised per-modality preprocessing: optional CPM norm -> `log1p` -> column z-score."""
+    values = np.maximum(as_dense_float64(matrix), 0.0)
     if library_norm:
-        row_sums = (
+        row_totals = (
             np.asarray(total_counts, dtype=np.float64).reshape(-1, 1)
             if total_counts is not None
-            else arr.sum(axis=1, keepdims=True)
+            else values.sum(axis=1, keepdims=True)
         )
-        row_sums = np.where(row_sums > 0, row_sums, 1.0)
-        arr = (arr / row_sums) * target_sum
-    arr = np.log1p(arr)
-    return _zscore_columns(arr)
+        safe_totals = np.where(row_totals > 0, row_totals, 1.0)
+        values = (values / safe_totals) * target_sum
+    return column_zscore(np.log1p(values))
 
 
-def _tfidf_log_matrix(x: np.ndarray | sp.spmatrix) -> np.ndarray:
-    """Standard Signac-style log(TF * IDF) + per-feature z-score for sparse scATAC matrices."""
-    arr = np.maximum(_to_dense_float(x), 0.0)
-    tf = arr / np.maximum(arr.sum(axis=1, keepdims=True), 1.0)
-    n_cells = arr.shape[0]
-    df = np.sum(arr > 0, axis=0, keepdims=True)
-    idf = np.log1p(n_cells / np.maximum(df, 1.0))
-    mat = np.log1p(tf * idf * 1e4)
-    return _zscore_columns(mat)
+def _tfidf_zscore_matrix(matrix: Any) -> Float64Array:
+    """Signac-style `log1p(TF * IDF * 1e4)` followed by per-feature z-scoring."""
+    values = np.maximum(as_dense_float64(matrix), 0.0)
+    term_freq = values / np.maximum(values.sum(axis=1, keepdims=True), 1.0)
+    n_cells = values.shape[0]
+    doc_freq = np.sum(values > 0, axis=0, keepdims=True)
+    inv_doc_freq = np.log1p(n_cells / np.maximum(doc_freq, 1.0))
+    return column_zscore(np.log1p(term_freq * inv_doc_freq * 1e4))
 
 
 def _mnn_anchor_align_to_ref(
-    ref_emb: np.ndarray,
-    qry_emb: np.ndarray,
+    ref_emb: Float64Array,
+    qry_emb: Float64Array,
     *,
     k_mnn: int = 20,
     k_anchor: int = 30,
     sigma_scale: float = 1.0,
-) -> np.ndarray:
+) -> Float64Array:
     """Unsupervised Seurat/Signac-style MNN anchor alignment keeping `ref_emb` fixed.
 
-    Aggregates MNN deltas per unique query anchor coordinate before computing local anchor
-    bandwidths so tied/identical metacell embeddings never collapse `sigma` to zero.
+    Aggregates MNN shift vectors per unique query anchor coordinate prior to computing
+    local anchor bandwidths so identical metacell embeddings never collapse `sigma` to zero.
     """
-    ref_norm = _l2_normalize_rows(ref_emb)
-    qry_norm = _l2_normalize_rows(qry_emb)
+    ref_unit = l2_normalize_rows(ref_emb)
+    qry_unit = l2_normalize_rows(qry_emb)
 
-    k_eff = min(k_mnn, ref_norm.shape[0] - 1, qry_norm.shape[0] - 1)
-    nn_ref = NearestNeighbors(n_neighbors=k_eff, metric="cosine").fit(ref_norm)
-    nn_qry = NearestNeighbors(n_neighbors=k_eff, metric="cosine").fit(qry_norm)
+    effective_k_mnn = min(k_mnn, ref_unit.shape[0] - 1, qry_unit.shape[0] - 1)
+    nn_ref = NearestNeighbors(n_neighbors=effective_k_mnn, metric="cosine").fit(ref_unit)
+    nn_qry = NearestNeighbors(n_neighbors=effective_k_mnn, metric="cosine").fit(qry_unit)
 
-    _, q_to_r = nn_ref.kneighbors(qry_norm)
-    _, r_to_q = nn_qry.kneighbors(ref_norm)
+    _, query_to_ref_neighbors = nn_ref.kneighbors(qry_unit)
+    _, ref_to_query_neighbors = nn_qry.kneighbors(ref_unit)
 
-    r_to_q_sets = [set(row.tolist()) for row in r_to_q]
-    # Group matched ref indices by unique query anchor cell q_idx.
-    q_to_matched_r: dict[int, list[int]] = {}
-    for q_idx in range(qry_norm.shape[0]):
-        matched = [int(r_idx) for r_idx in q_to_r[q_idx] if q_idx in r_to_q_sets[int(r_idx)]]
-        if matched:
-            q_to_matched_r[q_idx] = matched
+    ref_neighbor_sets = [set(row.tolist()) for row in ref_to_query_neighbors]
+    query_anchor_matches: dict[int, list[int]] = {}
+    for qry_idx in range(qry_unit.shape[0]):
+        mutual_refs = [
+            int(ref_idx)
+            for ref_idx in query_to_ref_neighbors[qry_idx]
+            if qry_idx in ref_neighbor_sets[int(ref_idx)]
+        ]
+        if mutual_refs:
+            query_anchor_matches[qry_idx] = mutual_refs
 
-    if len(q_to_matched_r) < 5:
-        dists, nbrs = nn_ref.kneighbors(qry_norm, n_neighbors=min(15, ref_norm.shape[0]))
-        sigma = np.maximum(np.median(dists, axis=1, keepdims=True), 1e-4)
-        w = np.exp(-0.5 * (dists / sigma) ** 2)
-        w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-9)
-        aligned = np.einsum("ij,ijd->id", w, ref_norm[nbrs])
-        return _l2_normalize_rows(aligned)
+    if len(query_anchor_matches) < 5:
+        # Fallback when MNN graph is too sparse: soft barycentric projection onto ref neighbors.
+        ref_dists, ref_nbrs = nn_ref.kneighbors(qry_unit, n_neighbors=min(15, ref_unit.shape[0]))
+        local_sigma = np.maximum(np.median(ref_dists, axis=1, keepdims=True), 1e-4)
+        weights = np.exp(-0.5 * (ref_dists / local_sigma) ** 2)
+        weights /= np.maximum(weights.sum(axis=1, keepdims=True), 1e-9)
+        projected = np.einsum("ij,ijd->id", weights, ref_unit[ref_nbrs])
+        return l2_normalize_rows(projected)
 
-    # Collapse identical query coordinates (e.g., interior cells sharing a metacell profile)
-    # by rounding to 6 decimals so anchor neighbor search operates on distinct locations.
-    coord_groups: dict[tuple[float, ...], list[np.ndarray]] = {}
-    coord_reps: dict[tuple[float, ...], np.ndarray] = {}
-    for q_idx, r_list in q_to_matched_r.items():
-        q_vec = qry_norm[q_idx]
-        key = tuple(np.round(q_vec, 6).tolist())
-        delta_q = ref_norm[r_list].mean(axis=0) - q_vec
-        coord_groups.setdefault(key, []).append(delta_q)
-        if key not in coord_reps:
-            coord_reps[key] = q_vec
+    # Deduplicate identical query anchor coordinates (common for interior metacell cells)
+    # so the k_anchor neighbor search spans distinct states on the manifold.
+    grouped_deltas: dict[tuple[float, ...], list[Float64Array]] = {}
+    unique_coords: dict[tuple[float, ...], Float64Array] = {}
+    for qry_idx, matched_refs in query_anchor_matches.items():
+        qry_vec = qry_unit[qry_idx]
+        coord_key = tuple(np.round(qry_vec, 6).tolist())
+        anchor_shift = ref_unit[matched_refs].mean(axis=0) - qry_vec
+        grouped_deltas.setdefault(coord_key, []).append(anchor_shift)
+        if coord_key not in unique_coords:
+            unique_coords[coord_key] = qry_vec
 
-    anchor_q_coords = np.vstack([coord_reps[k] for k in coord_groups])
-    deltas = np.vstack([np.mean(coord_groups[k], axis=0) for k in coord_groups])
+    anchor_coords = np.vstack([unique_coords[key] for key in grouped_deltas])
+    anchor_shifts = np.vstack([np.mean(grouped_deltas[key], axis=0) for key in grouped_deltas])
 
-    k_anc_eff = min(k_anchor, len(anchor_q_coords))
-    nn_anc = NearestNeighbors(n_neighbors=k_anc_eff, metric="cosine").fit(anchor_q_coords)
-    anc_dists, anc_idx = nn_anc.kneighbors(qry_norm)
+    effective_k_anchor = min(k_anchor, len(anchor_coords))
+    nn_anchors = NearestNeighbors(n_neighbors=effective_k_anchor, metric="cosine").fit(
+        anchor_coords
+    )
+    anchor_dists, anchor_indices = nn_anchors.kneighbors(qry_unit)
 
-    # Use positive non-degenerate scale (median of positive distances if farthest is tiny).
-    far_dist = anc_dists[:, -1:]
-    pos_med = float(np.median(anc_dists[anc_dists > 1e-6])) if np.any(anc_dists > 1e-6) else 0.1
-    sigma = np.where(far_dist > 1e-4, far_dist, pos_med) * sigma_scale
-    w = np.exp(-0.5 * (anc_dists / sigma) ** 2)
-    w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-9)
+    farthest_dist = anchor_dists[:, -1:]
+    positive_dists = anchor_dists[anchor_dists > 1e-6]
+    positive_median = float(np.median(positive_dists)) if positive_dists.size > 0 else 0.1
+    bandwidth = np.where(farthest_dist > 1e-4, farthest_dist, positive_median) * sigma_scale
 
-    correction = np.einsum("ij,ijd->id", w, deltas[anc_idx])
-    return _l2_normalize_rows(qry_norm + correction)
+    kernel_weights = np.exp(-0.5 * (anchor_dists / bandwidth) ** 2)
+    kernel_weights /= np.maximum(kernel_weights.sum(axis=1, keepdims=True), 1e-9)
+    smooth_correction = np.einsum("ij,ijd->id", kernel_weights, anchor_shifts[anchor_indices])
+    return l2_normalize_rows(qry_unit + smooth_correction)
 
 
 def compute_gene_activity(
@@ -154,268 +163,316 @@ def compute_gene_activity(
     upstream_bp: int = 2_000,
     length_normalize: bool = True,
 ) -> ad.AnnData:
-    """Compute Signac/ArchR-style ATAC-inferred gene activity (gene body + upstream promoter).
+    """Compute Signac/ArchR-style ATAC-inferred gene activity (gene body + flanking promoter).
 
     When `length_normalize=True` (default), divides each gene's summed ATAC counts by its
-    genomic span in kilobases (RPK-like scaling) so 1-Mb genes do not overwhelm short
-    marker genes like `CD3D`, `S100A8`, or `NKG7`.
+    genomic span in kilobases (RPK-like scaling) so megabase-scale genes do not drown out
+    short immune marker genes.
+
+    Args:
+        atac: Measured peak-level scATAC `AnnData` with `chrom`, `start`, `end` in `.var`.
+        rna: Reference scRNA `AnnData` with GRCh38 `interval` (`"chr:start-end"`) in `.var`.
+        upstream_bp: Flanking window extension (bp) added around each gene interval.
+        length_normalize: Whether to divide gene activity by extended gene span (kb).
+
+    Returns:
+        Gene-activity `AnnData` aligned with `atac.obs` and `rna.var`.
+
+    Raises:
+        ValueError: If `rna.var["interval"]` is missing or no ATAC peaks overlap any gene.
     """
-    if "interval" not in rna.var.columns:
+    rna_var = as_dataframe(rna.var)
+    if "interval" not in rna_var.columns:
         raise ValueError("`rna.var` must contain an `interval` column ('chr:start-end').")
 
-    gene_rows: list[tuple[int, str, int, int, float]] = []
-    for g_idx, raw in enumerate(rna.var["interval"].astype(str)):
-        if ":" not in raw or "-" not in raw:
+    gene_records: list[tuple[int, str, int, int, float]] = []
+    for gene_idx, raw_interval in enumerate(rna_var["interval"].astype(str)):
+        if ":" not in raw_interval or "-" not in raw_interval:
             continue
-        chrom, span = raw.split(":", 1)
+        chrom, span_str = raw_interval.split(":", 1)
         if chrom not in GRCH38_CHROM_LENGTHS:
             continue
         try:
-            s_str, e_str = span.split("-", 1)
-            s, e = int(s_str), int(e_str)
+            start_str, end_str = span_str.split("-", 1)
+            gene_start, gene_end = int(start_str), int(end_str)
         except ValueError:
             continue
-        ext_s = max(0, s - upstream_bp)
-        ext_e = e + upstream_bp
-        span_kb = max((ext_e - ext_s) / 1000.0, 1.0)
-        gene_rows.append((g_idx, chrom, ext_s, ext_e, span_kb))
+        ext_start = max(0, gene_start - upstream_bp)
+        ext_end = gene_end + upstream_bp
+        span_kb = max((ext_end - ext_start) / 1000.0, 1.0)
+        gene_records.append((gene_idx, chrom, ext_start, ext_end, span_kb))
 
-    if not gene_rows:
+    if not gene_records:
         raise ValueError("No valid GRCh38 gene intervals found in `rna.var['interval']`.")
 
-    genes_df = pd.DataFrame(gene_rows, columns=["gene_idx", "chrom", "start", "end", "span_kb"])
-    peaks_df = atac.var.reset_index(drop=True)
+    genes_df = pd.DataFrame(gene_records, columns=["gene_idx", "chrom", "start", "end", "span_kb"])
+    peaks_df = as_dataframe(atac.var).reset_index(drop=True)
 
-    rows_p: list[np.ndarray] = []
-    cols_g: list[np.ndarray] = []
-    vals_w: list[np.ndarray] = []
-    gene_groups = {str(ch): grp for ch, grp in genes_df.groupby("chrom", sort=False)}
+    all_peak_rows: list[np.ndarray] = []
+    all_gene_cols: list[np.ndarray] = []
+    all_weights: list[np.ndarray] = []
+    genes_by_chrom = {str(chrom): grp for chrom, grp in genes_df.groupby("chrom", sort=False)}
 
-    for chrom, p_grp in peaks_df.groupby("chrom", sort=False):
-        g_grp = gene_groups.get(str(chrom))
-        if g_grp is None or len(g_grp) == 0:
+    for chrom_name, peak_group in peaks_df.groupby("chrom", sort=False):
+        gene_group = genes_by_chrom.get(str(chrom_name))
+        if gene_group is None or len(gene_group) == 0:
             continue
-        g_order = np.argsort(g_grp["start"].to_numpy(dtype=np.int64))
-        g_idx_sorted = g_grp["gene_idx"].to_numpy(dtype=np.int64)[g_order]
-        g_starts = g_grp["start"].to_numpy(dtype=np.int64)[g_order]
-        g_ends = g_grp["end"].to_numpy(dtype=np.int64)[g_order]
-        g_spans_kb = g_grp["span_kb"].to_numpy(dtype=np.float64)[g_order]
-        max_gene_len = int(np.max(g_ends - g_starts))
 
-        p_indices = p_grp.index.to_numpy(dtype=np.int64)
-        p_starts = p_grp["start"].to_numpy(dtype=np.int64)
-        p_ends = p_grp["end"].to_numpy(dtype=np.int64)
+        gene_order = np.argsort(gene_group["start"].to_numpy(dtype=np.int64))
+        sorted_gene_idx = gene_group["gene_idx"].to_numpy(dtype=np.int64)[gene_order]
+        gene_starts = gene_group["start"].to_numpy(dtype=np.int64)[gene_order]
+        gene_ends = gene_group["end"].to_numpy(dtype=np.int64)[gene_order]
+        gene_spans_kb = gene_group["span_kb"].to_numpy(dtype=np.float64)[gene_order]
+        max_gene_width = int(np.max(gene_ends - gene_starts))
 
-        left = np.searchsorted(g_starts, p_starts - max_gene_len, side="left")
-        right = np.searchsorted(g_starts, p_ends, side="left")
+        peak_indices = peak_group.index.to_numpy(dtype=np.int64)
+        peak_starts = peak_group["start"].to_numpy(dtype=np.int64)
+        peak_ends = peak_group["end"].to_numpy(dtype=np.int64)
 
-        lp: list[int] = []
-        lg: list[int] = []
-        lw: list[float] = []
-        for k in range(len(p_indices)):
-            lo, hi = int(left[k]), int(right[k])
-            if lo >= hi:
+        candidate_left = np.searchsorted(gene_starts, peak_starts - max_gene_width, side="left")
+        candidate_right = np.searchsorted(gene_starts, peak_ends, side="left")
+
+        peak_row_indices: list[int] = []
+        gene_col_indices: list[int] = []
+        length_weights: list[float] = []
+
+        for local_idx in range(len(peak_indices)):
+            left_bound = int(candidate_left[local_idx])
+            right_bound = int(candidate_right[local_idx])
+            if left_bound >= right_bound:
                 continue
-            ps, pe = int(p_starts[k]), int(p_ends[k])
-            hits = np.flatnonzero((g_ends[lo:hi] > ps) & (g_starts[lo:hi] < pe))
-            p_i = int(p_indices[k])
-            for h in hits:
-                pos = lo + int(h)
-                lp.append(p_i)
-                lg.append(int(g_idx_sorted[pos]))
-                lw.append(1.0 / float(g_spans_kb[pos]) if length_normalize else 1.0)
+            peak_start = int(peak_starts[local_idx])
+            peak_end = int(peak_ends[local_idx])
+            hit_offsets = np.flatnonzero(
+                (gene_ends[left_bound:right_bound] > peak_start)
+                & (gene_starts[left_bound:right_bound] < peak_end)
+            )
+            peak_row = int(peak_indices[local_idx])
+            for offset in hit_offsets:
+                gene_pos = left_bound + int(offset)
+                peak_row_indices.append(peak_row)
+                gene_col_indices.append(int(sorted_gene_idx[gene_pos]))
+                length_weights.append(
+                    1.0 / float(gene_spans_kb[gene_pos]) if length_normalize else 1.0
+                )
 
-        if lp:
-            rows_p.append(np.asarray(lp, dtype=np.int64))
-            cols_g.append(np.asarray(lg, dtype=np.int64))
-            vals_w.append(np.asarray(lw, dtype=np.float32))
+        if peak_row_indices:
+            all_peak_rows.append(np.asarray(peak_row_indices, dtype=np.int64))
+            all_gene_cols.append(np.asarray(gene_col_indices, dtype=np.int64))
+            all_weights.append(np.asarray(length_weights, dtype=np.float32))
 
-    if not rows_p:
+    if not all_peak_rows:
         raise ValueError("No overlaps found between ATAC peaks and RNA gene intervals.")
 
-    mapping = sp.csr_matrix(
-        (np.concatenate(vals_w), (np.concatenate(rows_p), np.concatenate(cols_g))),
+    peak_to_gene = sp.csr_matrix(
+        (
+            np.concatenate(all_weights),
+            (np.concatenate(all_peak_rows), np.concatenate(all_gene_cols)),
+        ),
         shape=(atac.n_vars, rna.n_vars),
         dtype=np.float32,
     )
-    atac_x = atac.X.tocsr().astype(np.float32) if sp.issparse(atac.X) else sp.csr_matrix(atac.X, dtype=np.float32)
-    ga_x = (atac_x @ mapping).tocsr()
-    ga_x.eliminate_zeros()
-    return ad.AnnData(X=ga_x, obs=atac.obs.copy(), var=rna.var.copy())
+    atac_csr = as_csr_matrix(atac.X, dtype=np.float32)
+    ga_csr = (atac_csr @ peak_to_gene).tocsr()
+    ga_csr.eliminate_zeros()
+    return ad.AnnData(X=ga_csr, obs=as_dataframe(atac.obs).copy(), var=rna_var.copy())
 
 
-def _off_diag_row_medians(mat: np.ndarray) -> np.ndarray:
-    """Compute per-row median excluding the diagonal entry (j != i)."""
-    n = mat.shape[0]
-    if n <= 1:
-        return np.diag(mat).copy()
-    mask = ~np.eye(n, dtype=bool)
-    off = mat[mask].reshape(n, n - 1)
-    return np.median(off, axis=1)
+def _off_diagonal_row_medians(distance_matrix: Float64Array) -> Float64Array:
+    """Compute per-row median strictly excluding the diagonal entry (`j != i`)."""
+    n_rows = distance_matrix.shape[0]
+    if n_rows <= 1:
+        return np.diag(distance_matrix).copy()
+    off_diag_mask = ~np.eye(n_rows, dtype=bool)
+    off_diag_values = distance_matrix[off_diag_mask].reshape(n_rows, n_rows - 1)
+    return np.asarray(np.median(off_diag_values, axis=1), dtype=np.float64)
 
 
 def evaluate_cross_modal_embedding(
-    ref_emb: np.ndarray,
-    qry_emb: np.ndarray,
+    ref_emb: Float64Array,
+    qry_emb: Float64Array,
     *,
     cell_types: np.ndarray | None = None,
     k_transfer: int = 15,
     method_name: str = "integration",
     cell_names: list[str] | None = None,
 ) -> IntegrationResult:
-    """Evaluate unpaired cross-modal integration with tie-safe FOSCTTM, relative distance, and label transfer.
+    """Evaluate unpaired cross-modal integration with tie-safe FOSCTTM and chord relative distance.
 
-    Key metrics computed on L2-normalized embeddings:
-      - `rel_pair_dist_median` / `rel_pair_dist_mean`:
-            Euclidean chord distance ratio `||u_i - v_i||_2 / median_{j != i} ||u_i - v_j||_2`
-            (linear in geometric distance: 1.0 = random, 0.25 = 4x closer than random, 0.0 = exact).
-      - `cos_rel_pair_dist_median`:
-            Cosine distance ratio `(1 - u_i . v_i) / median_{j != i} (1 - u_i . v_j)` (squared chord ratio).
-      - `within_ct_rel_dist_median`:
-            Chord distance ratio computed strictly against peers of the SAME cell type (`j != i`).
-      - `foscttm`: Symmetric Fraction of Samples Closer Than the True Match with **mid-rank tie correction**
-            `(count(d < d_ii) + 0.5 * count(d == d_ii, j != i)) / (N - 1)` so collapsed/identical
-            predictions cannot artificially deflate FOSCTTM (0.5 = random, 0.0 = perfect).
-      - `top5pct_recall`: Symmetric fraction of cells whose tie-corrected rank percentile <= 0.05.
-      - `label_transfer_acc_*` / `label_transfer_macro_f1_*`: Bidirectional kNN label transfer.
-      - `modality_mixing`: Fraction of k nearest neighbors from the opposite modality (ideal = 0.50).
+    Args:
+        ref_emb: Reference modality coordinates (`shape=(n_cells, n_dims)`).
+        qry_emb: Query modality coordinates paired row-for-row with `ref_emb`.
+        cell_types: Optional cell-type labels for bidirectional kNN label transfer and
+            within-cell-type relative distance.
+        k_transfer: Number of neighbors for kNN label transfer.
+        method_name: Descriptive label recorded on the returned `IntegrationResult`.
+        cell_names: Optional list of cell barcodes.
+
+    Returns:
+        `IntegrationResult` with normalized embeddings, summary metrics, per-cell relative
+        chord distances, and optional per-cell-type breakdown.
     """
-    u = _l2_normalize_rows(np.asarray(ref_emb, dtype=np.float64))
-    v = _l2_normalize_rows(np.asarray(qry_emb, dtype=np.float64))
-    n = u.shape[0]
+    ref_unit = l2_normalize_rows(np.asarray(ref_emb, dtype=np.float64))
+    qry_unit = l2_normalize_rows(np.asarray(qry_emb, dtype=np.float64))
+    n_cells = ref_unit.shape[0]
 
-    # Cosine distance in [0, 2] and linear Euclidean chord distance = sqrt(2 * d_cos) in [0, 2].
-    cos_mat = np.clip(1.0 - (u @ v.T), 0.0, 2.0)
-    chord_mat = np.sqrt(2.0 * cos_mat)
+    # Cosine distance in [0, 2] and linear Euclidean chord distance = sqrt(2 * d_cos).
+    cos_dist_mat = np.clip(1.0 - (ref_unit @ qry_unit.T), 0.0, 2.0)
+    chord_dist_mat = np.sqrt(2.0 * cos_dist_mat)
 
-    true_cos = np.diag(cos_mat)
-    true_chord = np.diag(chord_mat)
+    true_pair_cos = np.diag(cos_dist_mat)
+    true_pair_chord = np.diag(chord_dist_mat)
 
-    # Off-diagonal medians (excluding j == i).
-    med_cos = _off_diag_row_medians(cos_mat)
-    med_chord = _off_diag_row_medians(chord_mat)
+    median_nonmatch_cos = _off_diagonal_row_medians(cos_dist_mat)
+    median_nonmatch_chord = _off_diagonal_row_medians(chord_dist_mat)
 
-    rel_cos = true_cos / np.maximum(med_cos, 1e-9)
-    rel_chord = true_chord / np.maximum(med_chord, 1e-9)
+    rel_cos_dists = true_pair_cos / np.maximum(median_nonmatch_cos, 1e-9)
+    rel_chord_dists = true_pair_chord / np.maximum(median_nonmatch_chord, 1e-9)
 
-    # Symmetric mid-rank tie-corrected FOSCTTM (excluding self j == i).
-    denom = max(1, n - 1)
-    # Use small tolerance 1e-12 for floating-point tie detection.
-    eps = 1e-12
-    lt_r2q = np.sum(cos_mat < (true_cos[:, None] - eps), axis=1)
-    eq_r2q = np.maximum(np.sum(np.abs(cos_mat - true_cos[:, None]) <= eps, axis=1) - 1, 0)
-    closer_r2q = (lt_r2q + 0.5 * eq_r2q) / denom
+    # Symmetric mid-rank tie-corrected FOSCTTM (excluding self j == i):
+    # guarantees collapsed/identical query vectors score 0.50 (random), never 0.00.
+    n_others = max(1, n_cells - 1)
+    tie_eps = 1e-12
+    true_cos_col = true_pair_cos[:, None]
 
-    lt_q2r = np.sum(cos_mat.T < (true_cos[:, None] - eps), axis=1)
-    eq_q2r = np.maximum(np.sum(np.abs(cos_mat.T - true_cos[:, None]) <= eps, axis=1) - 1, 0)
-    closer_q2r = (lt_q2r + 0.5 * eq_q2r) / denom
+    strictly_closer_r2q = np.sum(cos_dist_mat < (true_cos_col - tie_eps), axis=1)
+    tied_r2q = np.maximum(np.sum(np.abs(cos_dist_mat - true_cos_col) <= tie_eps, axis=1) - 1, 0)
+    rank_frac_r2q = (strictly_closer_r2q + 0.5 * tied_r2q) / n_others
 
-    foscttm_per_cell = 0.5 * (closer_r2q + closer_q2r)
-    top5_recall = 0.5 * (float(np.mean(closer_r2q <= 0.05)) + float(np.mean(closer_q2r <= 0.05)))
-    median_rank_pct = float(np.median(foscttm_per_cell))
+    cos_dist_T = cos_dist_mat.T
+    strictly_closer_q2r = np.sum(cos_dist_T < (true_cos_col - tie_eps), axis=1)
+    tied_q2r = np.maximum(np.sum(np.abs(cos_dist_T - true_cos_col) <= tie_eps, axis=1) - 1, 0)
+    rank_frac_q2r = (strictly_closer_q2r + 0.5 * tied_q2r) / n_others
 
-    # Modality mixing in the combined (2N x D) space (tiny deterministic tie-break jitter prevents
-    # duplicate metacell vectors from monopolizing all k neighbors purely by floating-point ties).
-    rng_mix = np.random.default_rng(0)
-    joint = np.vstack([u, v]) + rng_mix.normal(0.0, 1e-7, size=(2 * n, u.shape[1]))
-    mod_labels = np.concatenate([np.zeros(n, dtype=np.int8), np.ones(n, dtype=np.int8)])
-    k_mix = min(30, 2 * n - 1)
-    nn_joint = NearestNeighbors(n_neighbors=k_mix + 1, metric="cosine").fit(joint)
-    _, nbrs = nn_joint.kneighbors(joint)
-    cross_counts = np.empty(2 * n, dtype=np.float64)
-    for i in range(2 * n):
-        row_n = nbrs[i]
-        not_self = row_n[row_n != i][:k_mix]
-        cross_counts[i] = float(np.mean(mod_labels[not_self] != mod_labels[i]))
-    cross_mod_frac = float(np.mean(cross_counts))
+    foscttm_per_cell = 0.5 * (rank_frac_r2q + rank_frac_q2r)
+    top5_recall = 0.5 * (
+        float(np.mean(rank_frac_r2q <= 0.05)) + float(np.mean(rank_frac_q2r <= 0.05))
+    )
+
+    # Modality mixing: tiny deterministic jitter prevents identical metacell duplicates
+    # from monopolizing all k neighbors purely by floating-point ties.
+    tie_break_rng = np.random.default_rng(0)
+    joint_coords = np.vstack([ref_unit, qry_unit]) + tie_break_rng.normal(
+        0.0, 1e-7, size=(2 * n_cells, ref_unit.shape[1])
+    )
+    modality_ids = np.concatenate(
+        [np.zeros(n_cells, dtype=np.int8), np.ones(n_cells, dtype=np.int8)]
+    )
+    k_mix = min(30, 2 * n_cells - 1)
+    nn_joint = NearestNeighbors(n_neighbors=k_mix + 1, metric="cosine").fit(joint_coords)
+    _, joint_nbrs = nn_joint.kneighbors(joint_coords)
+
+    cross_modality_rates = np.empty(2 * n_cells, dtype=np.float64)
+    for row_idx in range(2 * n_cells):
+        other_nbrs = joint_nbrs[row_idx][joint_nbrs[row_idx] != row_idx][:k_mix]
+        cross_modality_rates[row_idx] = float(
+            np.mean(modality_ids[other_nbrs] != modality_ids[row_idx])
+        )
 
     metrics: dict[str, float] = {
-        "rel_pair_dist_median": float(np.median(rel_chord)),
-        "rel_pair_dist_mean": float(np.mean(rel_chord)),
-        "cos_rel_pair_dist_median": float(np.median(rel_cos)),
-        "true_pair_chord_dist_median": float(np.median(true_chord)),
-        "random_pair_chord_dist_median": float(np.median(med_chord)),
+        "rel_pair_dist_median": float(np.median(rel_chord_dists)),
+        "rel_pair_dist_mean": float(np.mean(rel_chord_dists)),
+        "cos_rel_pair_dist_median": float(np.median(rel_cos_dists)),
+        "true_pair_chord_dist_median": float(np.median(true_pair_chord)),
+        "random_pair_chord_dist_median": float(np.median(median_nonmatch_chord)),
         "foscttm": float(np.mean(foscttm_per_cell)),
-        "median_rank_pct": median_rank_pct,
+        "median_rank_pct": float(np.median(foscttm_per_cell)),
         "top5pct_recall": top5_recall,
-        "modality_mixing": cross_mod_frac,
+        "modality_mixing": float(np.mean(cross_modality_rates)),
     }
 
-    per_ct_df: pd.DataFrame | None = None
+    per_cell_type_df: pd.DataFrame | None = None
     if cell_types is not None:
-        ct = np.asarray(cell_types).astype(str)
-        k_eff = min(k_transfer, n - 1)
-        clf_q2r = KNeighborsClassifier(n_neighbors=k_eff, metric="cosine").fit(v, ct)
-        pred_on_ref = clf_q2r.predict(u)
-        clf_r2q = KNeighborsClassifier(n_neighbors=k_eff, metric="cosine").fit(u, ct)
-        pred_on_qry = clf_r2q.predict(v)
+        cell_type_labels = np.asarray(cell_types).astype(str)
+        effective_k = min(k_transfer, n_cells - 1)
 
-        metrics["label_transfer_acc_rna2atac"] = float(accuracy_score(ct, pred_on_ref))
+        clf_qry_to_ref = KNeighborsClassifier(n_neighbors=effective_k, metric="cosine").fit(
+            qry_unit, cell_type_labels
+        )
+        transferred_to_ref = clf_qry_to_ref.predict(ref_unit)
+
+        clf_ref_to_qry = KNeighborsClassifier(n_neighbors=effective_k, metric="cosine").fit(
+            ref_unit, cell_type_labels
+        )
+        transferred_to_qry = clf_ref_to_qry.predict(qry_unit)
+
+        metrics["label_transfer_acc_rna2atac"] = float(
+            accuracy_score(cell_type_labels, transferred_to_ref)
+        )
         metrics["label_transfer_macro_f1_rna2atac"] = float(
-            f1_score(ct, pred_on_ref, average="macro", zero_division=0)
+            f1_score(cell_type_labels, transferred_to_ref, average="macro", zero_division=0)
         )
-        metrics["label_transfer_acc_atac2rna"] = float(accuracy_score(ct, pred_on_qry))
+        metrics["label_transfer_acc_atac2rna"] = float(
+            accuracy_score(cell_type_labels, transferred_to_qry)
+        )
         metrics["label_transfer_macro_f1_atac2rna"] = float(
-            f1_score(ct, pred_on_qry, average="macro", zero_division=0)
+            f1_score(cell_type_labels, transferred_to_qry, average="macro", zero_division=0)
         )
 
-        within_rel = np.full(n, np.nan, dtype=np.float64)
-        ct_rows = []
-        for label in sorted(np.unique(ct)):
-            idx = np.flatnonzero(ct == label)
-            if idx.size >= 2:
-                sub_d = chord_mat[np.ix_(idx, idx)]
-                sub_med = _off_diag_row_medians(sub_d)
-                within_rel[idx] = true_chord[idx] / np.maximum(sub_med, 1e-9)
-            ct_rows.append(
+        within_ct_rel = np.full(n_cells, np.nan, dtype=np.float64)
+        cell_type_rows: list[dict[str, str | int | float]] = []
+        for label in sorted(np.unique(cell_type_labels)):
+            ct_indices = np.flatnonzero(cell_type_labels == label)
+            if ct_indices.size >= 2:
+                sub_chord = chord_dist_mat[np.ix_(ct_indices, ct_indices)]
+                sub_medians = _off_diagonal_row_medians(sub_chord)
+                within_ct_rel[ct_indices] = true_pair_chord[ct_indices] / np.maximum(
+                    sub_medians, 1e-9
+                )
+            cell_type_rows.append(
                 {
-                    "cell_type": label,
-                    "n_cells": int(idx.size),
-                    "rel_pair_dist_median": float(np.median(rel_chord[idx])),
-                    "within_ct_rel_dist_median": float(np.nanmedian(within_rel[idx])),
-                    "foscttm": float(np.mean(foscttm_per_cell[idx])),
-                    "label_transfer_acc_rna2atac": float(np.mean(pred_on_ref[idx] == label)),
+                    "cell_type": str(label),
+                    "n_cells": int(ct_indices.size),
+                    "rel_pair_dist_median": float(np.median(rel_chord_dists[ct_indices])),
+                    "within_ct_rel_dist_median": float(np.nanmedian(within_ct_rel[ct_indices])),
+                    "foscttm": float(np.mean(foscttm_per_cell[ct_indices])),
+                    "label_transfer_acc_rna2atac": float(
+                        np.mean(transferred_to_ref[ct_indices] == label)
+                    ),
                 }
             )
-        metrics["within_ct_rel_dist_median"] = float(np.nanmedian(within_rel))
-        per_ct_df = pd.DataFrame(ct_rows).set_index("cell_type")
+        metrics["within_ct_rel_dist_median"] = float(np.nanmedian(within_ct_rel))
+        per_cell_type_df = pd.DataFrame(cell_type_rows).set_index("cell_type")
 
     return IntegrationResult(
         method_name=method_name,
-        ref_emb=u,
-        qry_emb=v,
-        cell_names=cell_names if cell_names is not None else [str(i) for i in range(n)],
+        ref_emb=ref_unit,
+        qry_emb=qry_unit,
+        cell_names=cell_names if cell_names is not None else [str(i) for i in range(n_cells)],
         metrics=metrics,
-        per_cell_rel_dist=rel_chord,
-        per_cell_type_metrics=per_ct_df,
+        per_cell_rel_dist=rel_chord_dists,
+        per_cell_type_metrics=per_cell_type_df,
     )
 
 
 def _select_normalized_rna_hvgs(
     rna_sub: ad.AnnData,
-    shared_idx: np.ndarray,
+    shared_gene_indices: Int64Array,
     *,
     n_top_genes: int = 2000,
-) -> np.ndarray:
-    """Select top HVGs on full-library-normalized log1p RNA (unbiased, no raw-count variance bias)."""
-    if shared_idx.size <= n_top_genes:
-        return shared_idx
-    tmp = rna_sub.copy()
-    tmp.X = tmp.X.astype(np.float32)
-    sc.pp.normalize_total(tmp, target_sum=1e4)
-    sc.pp.log1p(tmp)
-    sub = tmp[:, shared_idx].copy()
+) -> Int64Array:
+    """Select top HVGs on full-library-normalized `log1p` RNA (avoids raw-count variance bias)."""
+    if shared_gene_indices.size <= n_top_genes:
+        return shared_gene_indices
+    norm_rna = rna_sub.copy()
+    norm_rna.X = as_csr_matrix(norm_rna.X, dtype=np.float32)
+    sc.pp.normalize_total(norm_rna, target_sum=1e4)
+    sc.pp.log1p(norm_rna)
+
+    shared_view = norm_rna[:, shared_gene_indices].copy()
     try:
-        sc.pp.highly_variable_genes(sub, n_top_genes=n_top_genes, flavor="seurat", subset=False)
-        hvg_mask = sub.var["highly_variable"].to_numpy()
+        sc.pp.highly_variable_genes(
+            shared_view, n_top_genes=n_top_genes, flavor="seurat", subset=False
+        )
+        hvg_mask = as_dataframe(shared_view.var)["highly_variable"].to_numpy(dtype=bool)
         if int(hvg_mask.sum()) >= 5:
-            return shared_idx[hvg_mask]
+            return shared_gene_indices[hvg_mask]
     except Exception:
         pass
-    # Fallback: variance on library-normalized log1p expression.
-    vals = _to_dense_float(sub.X)
-    top = np.argsort(-vals.var(axis=0))[:n_top_genes]
-    return shared_idx[top]
+
+    normalized_dense = as_dense_float64(shared_view.X)
+    top_positions = np.argsort(-normalized_dense.var(axis=0))[:n_top_genes]
+    return shared_gene_indices[top_positions]
 
 
 def run_cross_modal_integration_benchmark(
@@ -434,64 +491,92 @@ def run_cross_modal_integration_benchmark(
 ) -> tuple[pd.DataFrame, dict[str, IntegrationResult]]:
     """Run a head-to-head unpaired cross-modal integration benchmark on paired multiome cells.
 
-    Fixes applied from scientific audit:
-      - Drops depth-correlated LSI-1 on raw ATAC SVD (`|r| >= 0.7`) so raw ATAC isn't handicapped.
-      - Uses full-genome library-normalized HVG selection and gene-length-normalized Gene Activity.
-      - Supports `denoise_gene_activity=True` to apply the exact same ATAC wKNN diffusion operator
-        `M^t` stored on `measured_atac_ccre` to `GeneActivity` for a strictly symmetric denoised comparison.
-      - Uses mid-rank tie-corrected FOSCTTM and linear Euclidean chord relative distances.
+    Pairings are completely hidden during embedding and MNN alignment, and revealed solely
+    during evaluation. Evaluates 5 setups:
+      1. `AG2_direct_on_ATAC_emb`
+      2. `AG2_MNN_on_ATAC_emb`
+      3. `GeneActivity_direct_on_RNA_emb`
+      4. `GeneActivity_MNN_on_RNA_emb`
+      5. `Hybrid_AG2_plus_GeneActivity`
+
+    Args:
+        rna: Raw human scRNA-seq `AnnData`.
+        measured_atac_ccre: Measured scATAC in ENCODE cCRE (or peak) space (raw or denoised).
+        pred_atac_ccre: AG2-predicted scATAC in the same cCRE/peak space.
+        measured_atac_full: Optional full genome-wide measured scATAC used to compute the
+            `GeneActivity` baseline.
+        cell_type_key: Column in `rna.obs` holding cell-type annotations.
+        n_components: SVD dimensionality for reference embeddings.
+        k_mnn: Number of neighbors for mutual-nearest-neighbor anchor discovery.
+        k_anchor: Number of distinct anchors smoothed per query cell during MNN correction.
+        hybrid_ag2_weight: Variance weight in `[0, 1]` assigned to AG2 in the Hybrid embedding.
+        denoise_gene_activity: If `True` and `measured_atac_ccre` carries a `wknn_transition`
+            matrix, applies the exact same ATAC diffusion operator `M^t` to `GeneActivity`.
+        seed: Random seed for SVD.
+
+    Returns:
+        Tuple `(summary_df, results_by_method)`.
     """
-    common_cells = (
-        rna.obs_names.intersection(measured_atac_ccre.obs_names).intersection(pred_atac_ccre.obs_names)
+    common_cells = rna.obs_names.intersection(measured_atac_ccre.obs_names).intersection(
+        pred_atac_ccre.obs_names
     )
-    common_ccres = measured_atac_ccre.var_names.intersection(pred_atac_ccre.var_names)
-    if len(common_cells) == 0 or len(common_ccres) == 0:
-        raise ValueError("No overlapping cells or cCREs across RNA, measured ATAC, and predicted ATAC.")
+    common_features = measured_atac_ccre.var_names.intersection(pred_atac_ccre.var_names)
+    if len(common_cells) == 0 or len(common_features) == 0:
+        raise ValueError(
+            "No overlapping cells or cCREs across RNA, measured ATAC, and predicted ATAC."
+        )
 
     rna_sub = rna[common_cells].copy()
-    atac_meas = measured_atac_ccre[common_cells, common_ccres].copy()
-    atac_pred = pred_atac_ccre[common_cells, common_ccres].copy()
+    atac_measured = measured_atac_ccre[common_cells, common_features].copy()
+    atac_predicted = pred_atac_ccre[common_cells, common_features].copy()
+    rna_obs = as_dataframe(rna_sub.obs)
     cell_types = (
-        rna_sub.obs[cell_type_key].astype(str).to_numpy()
-        if cell_type_key in rna_sub.obs.columns
-        else None
+        rna_obs[cell_type_key].astype(str).to_numpy() if cell_type_key in rna_obs.columns else None
     )
     cell_names = list(common_cells)
 
-    # --- 1 & 2. AG2 RNA -> ATAC on the FIXED measured ATAC embedding ---
-    is_denoised = "wknn_denoise" in atac_meas.uns and atac_meas.uns["wknn_denoise"].get("n_steps", 0) > 0
-    if is_denoised:
-        x_atac_ref = _preprocess_shared_matrix(atac_meas.X, library_norm=False)
-    else:
-        x_atac_ref = _tfidf_log_matrix(atac_meas.X)
-    x_atac_qry = _preprocess_shared_matrix(atac_pred.X, library_norm=False)
-
-    d_atac_req = max(1, min(n_components, x_atac_ref.shape[0] - 2, x_atac_ref.shape[1] - 1))
-    # Compute 1 extra component for raw ATAC so we can drop depth-correlated LSI-1 cleanly.
-    drop_pc1 = False
-    d_svd = (
-        min(d_atac_req + 1, x_atac_ref.shape[0] - 2, x_atac_ref.shape[1] - 1)
-        if not is_denoised
-        else d_atac_req
+    # --- Branches 1 & 2: AG2 RNA -> ATAC projected onto the fixed measured ATAC embedding ---
+    is_denoised = bool(
+        "wknn_denoise" in atac_measured.uns
+        and atac_measured.uns["wknn_denoise"].get("n_steps", 0) > 0
     )
-    svd_atac = TruncatedSVD(n_components=max(1, d_svd), random_state=seed)
-    ref_atac_raw = svd_atac.fit_transform(x_atac_ref)
-    comps_atac = svd_atac.components_
-    if not is_denoised and ref_atac_raw.shape[1] > 2:
-        atac_depths = np.asarray(atac_meas.X.sum(axis=1)).ravel().astype(np.float64)
-        if np.std(atac_depths) > 1e-8:
-            r_depth = abs(float(np.corrcoef(ref_atac_raw[:, 0], np.log1p(atac_depths))[0, 1]))
-            if r_depth >= 0.7:
-                drop_pc1 = True
+    ref_atac_features = (
+        _preprocess_shared_matrix(atac_measured.X, library_norm=False)
+        if is_denoised
+        else _tfidf_zscore_matrix(atac_measured.X)
+    )
+    qry_atac_features = _preprocess_shared_matrix(atac_predicted.X, library_norm=False)
 
-    if drop_pc1:
-        ref_atac_emb = ref_atac_raw[:, 1 : d_atac_req + 1]
-        comps_atac = comps_atac[1 : d_atac_req + 1]
+    n_atac_dims = max(
+        1, min(n_components, ref_atac_features.shape[0] - 2, ref_atac_features.shape[1] - 1)
+    )
+    # Compute 1 extra SVD component on raw ATAC so depth-correlated LSI-1 can be dropped cleanly.
+    n_atac_svd = (
+        min(n_atac_dims + 1, ref_atac_features.shape[0] - 2, ref_atac_features.shape[1] - 1)
+        if not is_denoised
+        else n_atac_dims
+    )
+    svd_atac = TruncatedSVD(n_components=max(1, n_atac_svd), random_state=seed)
+    ref_atac_scores = np.asarray(svd_atac.fit_transform(ref_atac_features), dtype=np.float64)
+    atac_loadings = np.asarray(svd_atac.components_, dtype=np.float64)
+
+    drop_lsi_first = False
+    if not is_denoised and ref_atac_scores.shape[1] > 2:
+        raw_atac_depths = np.asarray(as_csr_matrix(atac_measured.X).sum(axis=1)).ravel()
+        if np.std(raw_atac_depths) > 1e-8:
+            depth_corr = abs(
+                float(np.corrcoef(ref_atac_scores[:, 0], np.log1p(raw_atac_depths))[0, 1])
+            )
+            drop_lsi_first = depth_corr >= 0.7
+
+    if drop_lsi_first:
+        ref_atac_emb = ref_atac_scores[:, 1 : n_atac_dims + 1]
+        atac_loadings = atac_loadings[1 : n_atac_dims + 1]
     else:
-        ref_atac_emb = ref_atac_raw[:, :d_atac_req]
-        comps_atac = comps_atac[:d_atac_req]
+        ref_atac_emb = ref_atac_scores[:, :n_atac_dims]
+        atac_loadings = atac_loadings[:n_atac_dims]
 
-    qry_atac_direct = x_atac_qry @ comps_atac.T
+    qry_atac_direct = qry_atac_features @ atac_loadings.T
     qry_atac_mnn = _mnn_anchor_align_to_ref(
         ref_atac_emb, qry_atac_direct, k_mnn=k_mnn, k_anchor=k_anchor
     )
@@ -511,57 +596,66 @@ def run_cross_modal_integration_benchmark(
         cell_names=cell_names,
     )
 
-    # --- 3 & 4. Classic ATAC -> RNA Gene Activity baseline on measured RNA embedding ---
+    # --- Branches 3 & 4: Classic ATAC -> RNA Gene Activity baseline ---
     atac_for_ga = (
         measured_atac_full[common_cells].copy()
         if measured_atac_full is not None
         else measured_atac_ccre[common_cells].copy()
     )
-    ga = compute_gene_activity(atac_for_ga, rna_sub, length_normalize=True)
+    ga_adata = compute_gene_activity(atac_for_ga, rna_sub, length_normalize=True)
 
-    # Full-genome library totals BEFORE subsetting to HVGs (fixes subset-normalization bias).
-    rna_totals = np.asarray(rna_sub.X.sum(axis=1)).ravel().astype(np.float64)
-    ga_totals = np.asarray(ga.X.sum(axis=1)).ravel().astype(np.float64)
+    rna_csr = as_csr_matrix(rna_sub.X, dtype=np.float64)
+    ga_csr = as_csr_matrix(ga_adata.X, dtype=np.float64)
+    rna_cell_totals = np.asarray(rna_csr.sum(axis=1)).ravel()
+    ga_cell_totals = np.asarray(ga_csr.sum(axis=1)).ravel()
 
-    rna_nnz = np.asarray((rna_sub.X > 0).sum(axis=0)).ravel()
-    ga_nnz = np.asarray((ga.X > 0).sum(axis=0)).ravel()
-    min_cells_gene = max(5, int(0.01 * len(common_cells)))
-    shared_gene_mask = (rna_nnz >= min_cells_gene) & (ga_nnz >= min_cells_gene)
-    shared_idx = np.flatnonzero(shared_gene_mask)
-    if shared_idx.size < 2:
-        shared_idx = np.flatnonzero((rna_nnz > 0) & (ga_nnz > 0))
-    if shared_idx.size < 2:
+    rna_cells_expressed = np.asarray((rna_csr > 0).sum(axis=0)).ravel()
+    ga_cells_open = np.asarray((ga_csr > 0).sum(axis=0)).ravel()
+    min_cells_per_gene = max(5, int(0.01 * len(common_cells)))
+    shared_gene_indices = np.flatnonzero(
+        (rna_cells_expressed >= min_cells_per_gene) & (ga_cells_open >= min_cells_per_gene)
+    )
+    if shared_gene_indices.size < 2:
+        shared_gene_indices = np.flatnonzero((rna_cells_expressed > 0) & (ga_cells_open > 0))
+    if shared_gene_indices.size < 2:
         raise ValueError("Fewer than 2 shared non-zero genes between RNA and GeneActivity.")
 
-    shared_idx = _select_normalized_rna_hvgs(rna_sub, shared_idx, n_top_genes=2000)
+    selected_genes = _select_normalized_rna_hvgs(rna_sub, shared_gene_indices, n_top_genes=2000)
 
-    x_rna_ref = _preprocess_shared_matrix(
-        rna_sub.X[:, shared_idx], library_norm=True, total_counts=rna_totals
+    ref_rna_features = _preprocess_shared_matrix(
+        rna_csr[:, selected_genes], library_norm=True, total_counts=rna_cell_totals
     )
 
-    if denoise_gene_activity and is_denoised and "wknn_transition" in atac_meas.obsp:
-        # Apply the exact same ATAC wKNN diffusion operator M^t to library-normalized GeneActivity.
-        trans = atac_meas.obsp["wknn_transition"].tocsr().astype(np.float64)
-        n_steps = int(atac_meas.uns["wknn_denoise"].get("n_steps", 0))
-        ga_sub_x = _to_dense_float(ga.X[:, shared_idx])
-        scale = np.where(ga_totals > 0, 1e4 / ga_totals, 0.0)
-        ga_norm = ga_sub_x * scale[:, None]
-        ga_diff = diffuse_matrix(trans, ga_norm, n_steps=n_steps)
-        x_ga_qry = _preprocess_shared_matrix(ga_diff, library_norm=False)
+    if denoise_gene_activity and is_denoised and "wknn_transition" in atac_measured.obsp:
+        # Symmetric denoising: apply the exact same ATAC M^t transition matrix to GeneActivity.
+        atac_transition = as_csr_matrix(atac_measured.obsp["wknn_transition"], dtype=np.float64)
+        n_diff_steps = int(atac_measured.uns["wknn_denoise"].get("n_steps", 0))
+        ga_subset_dense = as_dense_float64(ga_csr[:, selected_genes])
+        ga_scales = np.divide(
+            1e4, ga_cell_totals, out=np.zeros_like(ga_cell_totals), where=ga_cell_totals > 0
+        )
+        ga_diffused = diffuse_matrix(
+            atac_transition, ga_subset_dense * ga_scales[:, None], n_steps=n_diff_steps
+        )
+        qry_ga_features = _preprocess_shared_matrix(ga_diffused, library_norm=False)
     else:
-        x_ga_qry = _preprocess_shared_matrix(
-            ga.X[:, shared_idx], library_norm=True, total_counts=ga_totals
+        qry_ga_features = _preprocess_shared_matrix(
+            ga_csr[:, selected_genes], library_norm=True, total_counts=ga_cell_totals
         )
 
-    d_rna = max(1, min(n_components, x_rna_ref.shape[0] - 2, x_rna_ref.shape[1] - 1))
-    svd_rna = TruncatedSVD(n_components=d_rna, random_state=seed)
-    ref_rna_emb = svd_rna.fit_transform(x_rna_ref)
-    qry_ga_direct = x_ga_qry @ svd_rna.components_.T
+    n_rna_dims = max(
+        1, min(n_components, ref_rna_features.shape[0] - 2, ref_rna_features.shape[1] - 1)
+    )
+    svd_rna = TruncatedSVD(n_components=n_rna_dims, random_state=seed)
+    ref_rna_emb = np.asarray(svd_rna.fit_transform(ref_rna_features), dtype=np.float64)
+    rna_loadings = np.asarray(svd_rna.components_, dtype=np.float64)
+    qry_ga_direct = qry_ga_features @ rna_loadings.T
 
     qry_ga_mnn = _mnn_anchor_align_to_ref(
         ref_rna_emb, qry_ga_direct, k_mnn=k_mnn, k_anchor=k_anchor
     )
 
+    # Consistent role convention across all methods: ref = ATAC side, qry = RNA side.
     res_ga_direct = evaluate_cross_modal_embedding(
         qry_ga_direct,
         ref_rna_emb,
@@ -577,11 +671,12 @@ def run_cross_modal_integration_benchmark(
         cell_names=cell_names,
     )
 
-    # --- 5. Hybrid Bidirectional Fusion (AG2 cCRE space + Gene Activity gene space) ---
-    w_a = float(np.sqrt(np.clip(hybrid_ag2_weight, 0.0, 1.0)))
-    w_g = float(np.sqrt(1.0 - np.clip(hybrid_ag2_weight, 0.0, 1.0)))
-    atac_side_hybrid = np.hstack([w_a * res_ag2_mnn.ref_emb, w_g * res_ga_mnn.ref_emb])
-    rna_side_hybrid = np.hstack([w_a * res_ag2_mnn.qry_emb, w_g * res_ga_mnn.qry_emb])
+    # --- Branch 5: Hybrid Bidirectional Fusion (AG2 cCRE space + GeneActivity gene space) ---
+    clipped_weight = float(np.clip(hybrid_ag2_weight, 0.0, 1.0))
+    ag2_scale = float(np.sqrt(clipped_weight))
+    ga_scale = float(np.sqrt(1.0 - clipped_weight))
+    atac_side_hybrid = np.hstack([ag2_scale * res_ag2_mnn.ref_emb, ga_scale * res_ga_mnn.ref_emb])
+    rna_side_hybrid = np.hstack([ag2_scale * res_ag2_mnn.qry_emb, ga_scale * res_ga_mnn.qry_emb])
 
     res_hybrid = evaluate_cross_modal_embedding(
         atac_side_hybrid,
@@ -595,7 +690,7 @@ def run_cross_modal_integration_benchmark(
         res.method_name: res
         for res in (res_ag2_direct, res_ag2_mnn, res_ga_direct, res_ga_mnn, res_hybrid)
     }
-    summary = pd.DataFrame(
+    summary_df = pd.DataFrame(
         [{"method": name, **res.metrics} for name, res in results.items()]
     ).set_index("method")
-    return summary, results
+    return summary_df, results

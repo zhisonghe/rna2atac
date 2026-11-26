@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 import anndata as ad
 import numpy as np
@@ -244,7 +244,9 @@ class RNA2ATAC:
             show_progress=show_progress,
             max_workers=max_workers,
         )
-        return self.select_protocol(self.protocol, propagation_scale=propagation_scale, inplace=True)
+        return self.select_protocol(
+            self.protocol, propagation_scale=propagation_scale, inplace=True
+        )
 
     def track_metadata(self) -> pd.DataFrame:
         """Return the AG2 SC_ATAC track metadata DataFrame (all 5 protocol channels)."""

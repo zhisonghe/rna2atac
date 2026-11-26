@@ -9,6 +9,8 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
+from rna2atac._matrix import as_csr_matrix, column_zscore
+
 PropagationScale = Literal["linear", "log1p"]
 
 
@@ -24,60 +26,69 @@ def propagate_to_single_cells(
     protocol: str = "10x_scatac",
     weight_method: str = "knn_diffusion",
 ) -> ad.AnnData:
-    """Propagate (K x P) metacell ATAC predictions to (N x P) single-cell profiles via W.
+    """Propagate `(K x P)` metacell ATAC predictions to `(N x P)` single-cell profiles via `W`.
 
-    Under `scale="linear"`, each cell's predicted accessibility is the posterior expectation:
-        A_cell = W @ A_metacell
-    Under `scale="log1p"`, interpolation is done in log1p space:
-        A_cell = expm1(W @ log1p(A_metacell))
+    Under `scale="linear"`, each cell's predicted accessibility is the posterior expectation
+    `A_cell = W @ A_metacell`. Under `scale="log1p"`, blending occurs in `log1p` space:
+    `A_cell = expm1(W @ log1p(A_metacell))`.
 
-    Also populates two integration-ready layers:
-      - `layers["log1p"]`: log1p-transformed predicted accessibility
-      - `layers["zscore"]`: per-peak z-scored across cells (strips constitutive baseline)
+    Populates two integration-ready layers on the returned `AnnData`:
+      - `layers["log1p"]`: `log1p`-transformed predicted accessibility.
+      - `layers["zscore"]`: per-peak z-scored across cells (strips constitutive accessibility).
+
+    Args:
+        metacell_atac: Predicted metacell-by-peak matrix (`shape=(n_metacells, n_peaks)`).
+        weights: Row-stochastic cell-by-metacell soft-membership matrix `W`.
+        peaks_df: Target peak metadata (`peak_id`, `chrom`, `start`, `end`, ...).
+        cell_obs: Per-cell metadata DataFrame aligned with rows of `weights`.
+        metacell_names: Ordered metacell identifiers matching rows of `metacell_atac`.
+        metacell_labels: Optional hard cluster assignment per cell stored in `.obs["metacell_id"]`.
+        scale: Propagation space (`"linear"` or `"log1p"`).
+        protocol: Protocol name recorded in `.uns["rna2atac"]`.
+        weight_method: Weighting method name recorded in `.uns["rna2atac"]`.
+
+    Returns:
+        Single-cell predicted ATAC `anndata.AnnData`.
+
+    Raises:
+        ValueError: If metacell dimensions mismatch or `scale` is unsupported.
     """
-    mc_mat = np.asarray(metacell_atac, dtype=np.float32)
-    w_mat = weights.tocsr() if sp.issparse(weights) else sp.csr_matrix(weights)
+    metacell_matrix = np.asarray(metacell_atac, dtype=np.float32)
+    weight_matrix = as_csr_matrix(weights)
 
-    if w_mat.shape[1] != mc_mat.shape[0]:
+    if weight_matrix.shape[1] != metacell_matrix.shape[0]:
         raise ValueError(
-            f"Shape mismatch: weights has K={w_mat.shape[1]} metacells, "
-            f"but metacell_atac has K={mc_mat.shape[0]}."
+            f"Shape mismatch: weights has K={weight_matrix.shape[1]} metacells, "
+            f"but metacell_atac has K={metacell_matrix.shape[0]}."
         )
 
     if scale == "linear":
-        cell_atac = np.asarray(w_mat @ mc_mat, dtype=np.float32)
+        cell_atac = np.asarray(weight_matrix @ metacell_matrix, dtype=np.float32)
     elif scale == "log1p":
-        log_mc = np.log1p(np.maximum(mc_mat, 0.0))
-        cell_atac = np.expm1(np.asarray(w_mat @ log_mc, dtype=np.float32))
+        log_metacell = np.log1p(np.maximum(metacell_matrix, 0.0))
+        cell_atac = np.expm1(np.asarray(weight_matrix @ log_metacell, dtype=np.float32))
     else:
         raise ValueError(f"Unsupported propagation scale={scale!r}. Use 'linear' or 'log1p'.")
 
-    obs = cell_obs.copy()
+    obs_df = cell_obs.copy()
     if metacell_labels is not None:
-        obs["metacell_id"] = pd.Categorical(metacell_labels, categories=metacell_names)
+        obs_df["metacell_id"] = pd.Categorical(metacell_labels, categories=metacell_names)
 
-    var = peaks_df.copy()
-    if "peak_id" in var.columns:
-        var.index = var["peak_id"].astype(str)
-    var.index.name = "peak_id"
+    var_df = peaks_df.copy()
+    if "peak_id" in var_df.columns:
+        var_df.index = var_df["peak_id"].astype(str)
+    var_df.index.name = "peak_id"
 
-    pred_adata = ad.AnnData(X=cell_atac, obs=obs, var=var)
-    log1p_mat = np.log1p(np.maximum(cell_atac, 0.0)).astype(np.float32)
-    pred_adata.layers["log1p"] = log1p_mat
-
-    # Per-peak z-score across cells: removes constitutive sequence-driven accessibility
-    # so cross-modal integration emphasizes cell-state-specific regulatory variation.
-    mean_p = log1p_mat.mean(axis=0, keepdims=True)
-    std_p = log1p_mat.std(axis=0, keepdims=True)
-    std_p = np.where(std_p < 1e-6, 1.0, std_p)
-    pred_adata.layers["zscore"] = ((log1p_mat - mean_p) / std_p).astype(np.float32)
-
-    pred_adata.obsm["metacell_weights"] = w_mat.astype(np.float32)
+    pred_adata = ad.AnnData(X=cell_atac, obs=obs_df, var=var_df)
+    log1p_matrix = np.log1p(np.maximum(cell_atac, 0.0)).astype(np.float64)
+    pred_adata.layers["log1p"] = log1p_matrix.astype(np.float32)
+    pred_adata.layers["zscore"] = column_zscore(log1p_matrix).astype(np.float32)
+    pred_adata.obsm["metacell_weights"] = weight_matrix.astype(np.float32)
     pred_adata.uns["rna2atac"] = {
         "protocol": protocol,
         "weight_method": weight_method,
         "propagation_scale": scale,
         "metacell_names": list(metacell_names),
-        "metacell_atac": mc_mat,
+        "metacell_atac": metacell_matrix,
     }
     return pred_adata

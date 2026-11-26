@@ -1,4 +1,4 @@
-"""AlphaGenome 2 SC_ATAC predictor (live API + realistic offline mock) with safe multi-channel caching."""
+"""AlphaGenome 2 SC_ATAC predictor (live API + offline mock) with content-addressed caching."""
 
 from __future__ import annotations
 
@@ -10,21 +10,22 @@ import re
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Literal
 
 import anndata as ad
 import dotenv
 import grpc
 import numpy as np
 import pandas as pd
-import scipy.sparse as sp
 from alphagenome.data import genome, track_data
 from alphagenome.models.v2 import dna_client, gene_counts_condition
 from tqdm.auto import tqdm
 
+from rna2atac._matrix import Float32Array, Int64Array, as_csr_matrix
 from rna2atac.intervals import PackedWindow
 
 ProtocolChoice = Literal[
@@ -50,44 +51,47 @@ _TRANSIENT_GRPC_CODES = {
 
 @dataclass
 class MetacellPredictionResult:
-    """Raw multi-channel metacell x peak SC_ATAC predictions from AlphaGenome 2.
+    """Raw multi-channel metacell-by-peak `SC_ATAC` predictions from AlphaGenome 2.
 
-    Stores all 5 AG2 SC_ATAC channels (`all_channel_scores`: shape K x P x C) alongside
-    `track_metadata`, allowing instant protocol switching in notebooks with zero extra API calls.
+    Stores all 5 AG2 `SC_ATAC` protocol channels (`all_channel_scores`: shape `K x P x C`)
+    alongside `track_metadata`, enabling instant protocol switching with zero extra API calls.
     """
 
-    all_channel_scores: np.ndarray  # shape (K, P, C), float32
-    track_metadata: pd.DataFrame  # length C
+    all_channel_scores: Float32Array
+    track_metadata: pd.DataFrame
     metacell_names: list[str]
     api_calls_made: int
     cache_hits: int
 
-    def select_protocol(self, protocol: ProtocolChoice | str = "10x_scatac") -> np.ndarray:
-        """Collapse multi-channel (K, P, C) scores to a (K, P) matrix for `protocol`."""
-        idx = select_sc_atac_track_indices(self.track_metadata, protocol=protocol)
-        return self.all_channel_scores[:, :, idx].mean(axis=2).astype(np.float32)
+    def select_protocol(self, protocol: ProtocolChoice | str = "10x_scatac") -> Float32Array:
+        """Collapse multi-channel `(K, P, C)` scores to a `(K, P)` matrix for `protocol`."""
+        selected_indices = select_sc_atac_track_indices(self.track_metadata, protocol=protocol)
+        return np.asarray(
+            self.all_channel_scores[:, :, selected_indices].mean(axis=2),
+            dtype=np.float32,
+        )
 
 
 def _conditioning_content_digest(adata: ad.AnnData) -> str:
-    """Deterministic SHA-256 digest of conditioning cells (barcodes, gene IDs, and UMI counts)."""
-    h = hashlib.sha256()
-    h.update(f"{adata.shape[0]}x{adata.shape[1]}|".encode())
-    h.update("\n".join(adata.obs_names.astype(str)).encode())
-    h.update(b"|")
-    h.update("\n".join(adata.var_names.astype(str)).encode())
-    h.update(b"|")
-    csr = adata.X.tocsr() if sp.issparse(adata.X) else sp.csr_matrix(adata.X)
-    csr = csr.copy()
-    csr.sort_indices()
-    csr.eliminate_zeros()
-    h.update(np.asarray(csr.indptr, dtype=np.int64).tobytes())
-    h.update(np.asarray(csr.indices, dtype=np.int32).tobytes())
-    h.update(np.asarray(csr.data, dtype=np.int32).tobytes())
-    return h.hexdigest()[:20]
+    """Compute a deterministic SHA-256 digest of a metacell's conditioning cells and UMI counts."""
+    hasher = hashlib.sha256()
+    hasher.update(f"{adata.shape[0]}x{adata.shape[1]}|".encode())
+    hasher.update("\n".join(adata.obs_names.astype(str)).encode())
+    hasher.update(b"|")
+    hasher.update("\n".join(adata.var_names.astype(str)).encode())
+    hasher.update(b"|")
+
+    count_csr = as_csr_matrix(adata.X, copy=True)
+    count_csr.sort_indices()
+    count_csr.eliminate_zeros()
+    hasher.update(np.asarray(count_csr.indptr, dtype=np.int64).tobytes())
+    hasher.update(np.asarray(count_csr.indices, dtype=np.int32).tobytes())
+    hasher.update(np.asarray(count_csr.data, dtype=np.int32).tobytes())
+    return hasher.hexdigest()[:20]
 
 
 def _is_transient_error(exc: Exception) -> bool:
-    """Return True only for transient gRPC/network errors that should be retried."""
+    """Return `True` only for transient gRPC or network failures suitable for retry."""
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     if isinstance(exc, grpc.RpcError):
@@ -98,27 +102,36 @@ def _is_transient_error(exc: Exception) -> bool:
     return False
 
 
-def _row_search_text(metadata: pd.DataFrame) -> list[str]:
-    """Build a lowercase searchable string per track row from metadata columns."""
-    texts: list[str] = []
-    for _, row in metadata.iterrows():
-        parts = [str(v) for v in row.values if pd.notna(v)]
-        texts.append(" | ".join(parts).lower())
-    return texts
+def _format_track_descriptions(metadata: pd.DataFrame) -> list[str]:
+    """Flatten each metadata row into a lowercase searchable description string."""
+    return [
+        " | ".join(str(val) for val in row.values if pd.notna(val)).lower()
+        for _, row in metadata.iterrows()
+    ]
 
 
 def select_sc_atac_track_indices(
     metadata: pd.DataFrame,
     protocol: ProtocolChoice | str = "10x_scatac",
-) -> np.ndarray:
-    """Select SC_ATAC channel indices matching the requested AlphaGenome 2 protocol.
+) -> Int64Array:
+    """Select `SC_ATAC` channel indices matching the requested AlphaGenome 2 protocol.
 
-    Observed live AlphaGenome 2 human `SC_ATAC` channels (5 tracks):
-      - `EasySci-ATAC` (`data_source=easy_sci`)
-      - `SHARE-seq` (`data_source=cellranger`)
-      - `scATAC-seq 10X` (`data_source=bowtie2`)
-      - `scATAC-seq 10X` (`data_source=cellranger`)  <-- default for `10x_scatac`
-      - `sciATAC-seq` (`data_source=bowtie2`)
+    Live AlphaGenome 2 human `SC_ATAC` returns 5 channels:
+      - `EasySci-ATAC` (`easy_sci`)
+      - `SHARE-seq` (`cellranger`)
+      - `scATAC-seq 10X` (`bowtie2`)
+      - `scATAC-seq 10X` (`cellranger`)  <- default (`"10x_scatac"`)
+      - `sciATAC-seq` (`bowtie2`)
+
+    Args:
+        metadata: `TrackData.metadata` DataFrame returned by AlphaGenome 2.
+        protocol: Named protocol preset or `"regex:<pattern>"`.
+
+    Returns:
+        1D `int64` array of matching track indices.
+
+    Raises:
+        ValueError: If `metadata` is empty or no tracks match `protocol`.
     """
     n_tracks = len(metadata)
     if n_tracks == 0:
@@ -127,41 +140,47 @@ def select_sc_atac_track_indices(
     if protocol == "mean_all":
         return np.arange(n_tracks, dtype=np.int64)
 
-    row_texts = _row_search_text(metadata)
+    descriptions = _format_track_descriptions(metadata)
 
     if protocol in ("10x_scatac", "10x_scatac_cellranger"):
-        matches = [
-            i
-            for i, txt in enumerate(row_texts)
-            if ("scatac-seq 10x" in txt or "10x" in txt) and ("cellranger" in txt)
+        matched = [
+            idx
+            for idx, desc in enumerate(descriptions)
+            if ("scatac-seq 10x" in desc or "10x" in desc) and ("cellranger" in desc)
         ]
-        if not matches:
-            matches = [i for i, txt in enumerate(row_texts) if "10x" in txt]
+        if not matched:
+            matched = [idx for idx, desc in enumerate(descriptions) if "10x" in desc]
     elif protocol == "10x_scatac_bowtie2":
-        matches = [
-            i
-            for i, txt in enumerate(row_texts)
-            if ("scatac-seq 10x" in txt or "10x" in txt) and ("bowtie2" in txt)
+        matched = [
+            idx
+            for idx, desc in enumerate(descriptions)
+            if ("scatac-seq 10x" in desc or "10x" in desc) and ("bowtie2" in desc)
         ]
     elif protocol == "10x_scatac_all":
-        matches = [i for i, txt in enumerate(row_texts) if "10x" in txt]
+        matched = [idx for idx, desc in enumerate(descriptions) if "10x" in desc]
     elif protocol == "share_seq":
-        matches = [i for i, txt in enumerate(row_texts) if "share-seq" in txt or "share_seq" in txt]
+        matched = [
+            idx
+            for idx, desc in enumerate(descriptions)
+            if "share-seq" in desc or "share_seq" in desc
+        ]
     elif protocol == "easy_sci_atac":
-        matches = [i for i, txt in enumerate(row_texts) if "easysci" in txt or "easy_sci" in txt]
+        matched = [
+            idx for idx, desc in enumerate(descriptions) if "easysci" in desc or "easy_sci" in desc
+        ]
     elif protocol == "sci_atac":
-        matches = [
-            i
-            for i, txt in enumerate(row_texts)
-            if ("sciatac" in txt) and ("easysci" not in txt)
+        matched = [
+            idx
+            for idx, desc in enumerate(descriptions)
+            if ("sciatac" in desc) and ("easysci" not in desc)
         ]
     elif isinstance(protocol, str) and protocol.startswith("regex:"):
         pattern = re.compile(protocol[len("regex:") :], flags=re.IGNORECASE)
-        matches = [i for i, txt in enumerate(row_texts) if pattern.search(txt)]
+        matched = [idx for idx, desc in enumerate(descriptions) if pattern.search(desc)]
     else:
-        available = "\n".join(f"  [{i}] {txt}" for i, txt in enumerate(row_texts))
+        available = "\n".join(f"  [{idx}] {desc}" for idx, desc in enumerate(descriptions))
         raise ValueError(
-            f"Unsupported protocol={protocol!r}. Note: live AlphaGenome 2 SC_ATAC provides "
+            f"Unsupported protocol={protocol!r}. Live AlphaGenome 2 SC_ATAC provides "
             f"5 tracks (`scATAC-seq 10X` cellranger/bowtie2, `SHARE-seq`, `EasySci-ATAC`, "
             f"`sciATAC-seq`) and does not have a separate 10x Multiome channel.\n"
             f"Use '10x_scatac' (default), '10x_scatac_all', '10x_scatac_bowtie2', "
@@ -169,12 +188,12 @@ def select_sc_atac_track_indices(
             f"Available tracks:\n{available}"
         )
 
-    if not matches:
-        available = "\n".join(f"  [{i}] {txt}" for i, txt in enumerate(row_texts))
+    if not matched:
+        available = "\n".join(f"  [{idx}] {desc}" for idx, desc in enumerate(descriptions))
         raise ValueError(
             f"No SC_ATAC tracks matched protocol={protocol!r}. Available tracks:\n{available}"
         )
-    return np.asarray(matches, dtype=np.int64)
+    return np.asarray(matched, dtype=np.int64)
 
 
 def pool_all_channels_over_peaks(
@@ -183,56 +202,76 @@ def pool_all_channels_over_peaks(
     peak_indices: Sequence[int],
     *,
     agg: PeakAggMethod = "mean",
-) -> np.ndarray:
-    """Aggregate predicted SC_ATAC signal over each peak for ALL protocol channels.
+) -> Float32Array:
+    """Aggregate predicted `SC_ATAC` signal over each peak across all protocol channels.
 
-    Returns array of shape `(len(peak_indices), n_channels)` (float32).
-    Validates chromosome and interval containment so out-of-window peaks never silently clamp.
+    Indexes directly in track bin coordinates so arbitrary peak widths work cleanly at
+    both 1-bp and binned track resolutions, while strictly validating window containment.
+
+    Args:
+        sc_atac_track: AlphaGenome 2 `TrackData` for one genomic window.
+        peaks_df: Full peak DataFrame containing `chrom`, `start`, and `end`.
+        peak_indices: Positional peak indices inside `sc_atac_track.interval`.
+        agg: Within-peak bin aggregation (`"mean"`, `"sum"`, or `"max"`).
+
+    Returns:
+        `float32` array of shape `(len(peak_indices), n_channels)`.
+
+    Raises:
+        ValueError: If track metadata is missing, empty, or any peak lies outside the window.
     """
     if sc_atac_track.interval is None:
         raise ValueError("SC_ATAC TrackData is missing its genomic interval.")
 
-    values = np.asarray(sc_atac_track.values, dtype=np.float64)
-    if values.ndim == 1:
-        values = values[:, None]
-    n_bins, n_channels = values.shape
+    track_values = np.asarray(sc_atac_track.values, dtype=np.float64)
+    if track_values.ndim == 1:
+        track_values = track_values[:, None]
+    n_bins, n_channels = track_values.shape
     if n_bins == 0:
         raise ValueError("SC_ATAC TrackData has 0 positional bins.")
 
-    res = int(sc_atac_track.resolution)
+    resolution_bp = int(sc_atac_track.resolution)
     win_chrom = str(sc_atac_track.interval.chromosome)
     win_start = int(sc_atac_track.interval.start)
     win_end = int(sc_atac_track.interval.end)
 
-    scores = np.zeros((len(peak_indices), n_channels), dtype=np.float32)
-    for out_pos, p_idx in enumerate(peak_indices):
-        row = peaks_df.iloc[int(p_idx)]
-        p_chrom = str(row["chrom"])
-        p_start = int(row["start"])
-        p_end = int(row["end"])
-        if p_chrom != win_chrom or p_start < win_start or p_end > win_end or p_end <= p_start:
+    pooled_scores = np.zeros((len(peak_indices), n_channels), dtype=np.float32)
+    for out_row, peak_idx in enumerate(peak_indices):
+        peak_row = peaks_df.iloc[int(peak_idx)]
+        peak_chrom = str(peak_row["chrom"])
+        peak_start = int(peak_row["start"])
+        peak_end = int(peak_row["end"])
+        if (
+            peak_chrom != win_chrom
+            or peak_start < win_start
+            or peak_end > win_end
+            or peak_end <= peak_start
+        ):
             raise ValueError(
-                f"Peak {p_chrom}:{p_start}-{p_end} is not contained in window "
+                f"Peak {peak_chrom}:{peak_start}-{peak_end} is not contained in window "
                 f"{win_chrom}:{win_start}-{win_end}."
             )
-        rel_start = p_start - win_start
-        rel_end = p_end - win_start
-        b_start = min(n_bins - 1, rel_start // res)
-        b_end = min(n_bins, max(b_start + 1, (rel_end + res - 1) // res))
-        chunk = values[b_start:b_end, :]
+
+        rel_start = peak_start - win_start
+        rel_end = peak_end - win_start
+        bin_start = min(n_bins - 1, rel_start // resolution_bp)
+        bin_end = min(n_bins, max(bin_start + 1, (rel_end + resolution_bp - 1) // resolution_bp))
+        peak_slice = track_values[bin_start:bin_end, :]
+
         if agg == "mean":
-            scores[out_pos, :] = chunk.mean(axis=0)
+            pooled_scores[out_row, :] = peak_slice.mean(axis=0)
         elif agg == "sum":
-            scores[out_pos, :] = chunk.sum(axis=0)
+            pooled_scores[out_row, :] = peak_slice.sum(axis=0)
         elif agg == "max":
-            scores[out_pos, :] = chunk.max(axis=0)
+            pooled_scores[out_row, :] = peak_slice.max(axis=0)
         else:
             raise ValueError(f"Unknown peak aggregation method: {agg!r}")
-    return scores
+
+    return pooled_scores
 
 
 class BaseATACPredictor(ABC):
-    """Interface for predicting metacell x peak SC_ATAC matrices over packed genomic windows."""
+    """Abstract base class for predicting metacell-by-peak `SC_ATAC` matrices over windows."""
 
     def __init__(
         self,
@@ -241,9 +280,9 @@ class BaseATACPredictor(ABC):
         peak_agg: PeakAggMethod = "mean",
         cache_dir: str | Path | None = None,
     ) -> None:
-        self.protocol = protocol
-        self.peak_agg = peak_agg
-        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.protocol: ProtocolChoice | str = protocol
+        self.peak_agg: PeakAggMethod = peak_agg
+        self.cache_dir: Path | None = Path(cache_dir) if cache_dir is not None else None
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.api_calls_made: int = 0
@@ -252,7 +291,7 @@ class BaseATACPredictor(ABC):
 
     @property
     def predictor_id(self) -> str:
-        """Identifier included in cache keys so mock & live predictors never collide."""
+        """Predictor class tag included in cache keys so live and mock runs never collide."""
         return type(self).__name__
 
     @abstractmethod
@@ -262,41 +301,43 @@ class BaseATACPredictor(ABC):
         conditioning_adata: ad.AnnData,
         condition_name: str,
     ) -> track_data.TrackData:
-        """Predict `SC_ATAC` TrackData for a single (condition, genomic interval) pair."""
+        """Predict `SC_ATAC` `TrackData` for one `(condition, genomic interval)` pair."""
 
     def _metadata_cache_path(self) -> Path | None:
         return (self.cache_dir / "sc_atac_track_metadata.csv") if self.cache_dir else None
 
     def _cache_path(
         self,
-        mc_name: str,
-        cond_digest: str,
+        metacell_name: str,
+        conditioning_digest: str,
         window: PackedWindow,
         peaks_df: pd.DataFrame,
     ) -> Path | None:
+        """Build a content-addressed, protocol-agnostic cache path for one `(metacell, window)`."""
         if self.cache_dir is None:
             return None
-        # Protocol-agnostic, content-addressed cache key:
-        # hashes predictor identity + conditioning cells content + genomic coordinates + peaks.
-        iv = window.interval
-        sig_payload = {
+        interval = window.interval
+        key_payload = {
             "v": 3,
             "predictor": self.predictor_id,
-            "cond_digest": cond_digest,
-            "interval": [str(iv.chromosome), int(iv.start), int(iv.end)],
+            "cond_digest": conditioning_digest,
+            "interval": [str(interval.chromosome), int(interval.start), int(interval.end)],
             "agg": self.peak_agg,
             "peaks": [
                 (
-                    str(peaks_df.iloc[i]["chrom"]),
-                    int(peaks_df.iloc[i]["start"]),
-                    int(peaks_df.iloc[i]["end"]),
+                    str(peaks_df.iloc[idx]["chrom"]),
+                    int(peaks_df.iloc[idx]["start"]),
+                    int(peaks_df.iloc[idx]["end"]),
                 )
-                for i in window.peak_indices
+                for idx in window.peak_indices
             ],
         }
-        digest = hashlib.sha256(json.dumps(sig_payload, sort_keys=True).encode()).hexdigest()[:20]
-        safe_mc = re.sub(r"[^A-Za-z0-9_.-]+", "_", mc_name)
-        return self.cache_dir / f"{safe_mc}__{iv.chromosome}_{iv.start}_{iv.end}__{digest}.npz"
+        digest = hashlib.sha256(json.dumps(key_payload, sort_keys=True).encode()).hexdigest()[:20]
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", metacell_name)
+        return (
+            self.cache_dir
+            / f"{safe_name}__{interval.chromosome}_{interval.start}_{interval.end}__{digest}.npz"
+        )
 
     def predict_metacell_peaks_all_channels(
         self,
@@ -308,60 +349,60 @@ class BaseATACPredictor(ABC):
         show_progress: bool = True,
         max_workers: int = 1,
     ) -> MetacellPredictionResult:
-        """Predict (K, P, C) SC_ATAC scores across all protocol channels with safe disk caching."""
-        k = len(metacell_names)
+        """Predict `(K, P, C)` `SC_ATAC` scores across all protocol channels with disk caching."""
+        n_metacells = len(metacell_names)
         n_peaks = len(peaks_df)
-        all_scores: np.ndarray | None = None
+        all_scores: Float32Array | None = None
 
-        # Validate each metacell's conditioning AnnData and compute content digest ONCE per metacell.
-        cond_digests: dict[str, str] = {}
+        # Validate each metacell's conditioning AnnData and hash its content ONCE before the loop.
+        conditioning_digests: dict[str, str] = {}
         for mc_name in metacell_names:
-            cond = conditioning_adatas[mc_name]
-            if cond.n_obs > dna_client.MAX_CONDITIONING_CELLS:
+            cond_adata = conditioning_adatas[mc_name]
+            if cond_adata.n_obs > dna_client.MAX_CONDITIONING_CELLS:
                 raise ValueError(
-                    f"Metacell {mc_name!r} has {cond.n_obs} cells, "
+                    f"Metacell {mc_name!r} has {cond_adata.n_obs} cells, "
                     f"exceeding MAX_CONDITIONING_CELLS={dna_client.MAX_CONDITIONING_CELLS}."
                 )
-            gene_counts_condition.from_anndata(cond)
-            cond_digests[mc_name] = _conditioning_content_digest(cond)
+            gene_counts_condition.from_anndata(cond_adata)
+            conditioning_digests[mc_name] = _conditioning_content_digest(cond_adata)
 
         meta_path = self._metadata_cache_path()
         if self.last_track_metadata is None and meta_path is not None and meta_path.exists():
             self.last_track_metadata = pd.read_csv(meta_path)
 
-        tasks = [
+        task_list = [
             (mc_idx, mc_name, window)
             for mc_idx, mc_name in enumerate(metacell_names)
             for window in windows
         ]
-        total_steps = len(tasks)
-        pbar = tqdm(
-            total=total_steps,
+        progress_bar = tqdm(
+            total=len(task_list),
             desc="AG2 SC_ATAC prediction",
             disable=not show_progress,
         )
-        calls_start = self.api_calls_made
-        hits_start = self.cache_hits
-        lock = threading.Lock()
+        calls_before = self.api_calls_made
+        hits_before = self.cache_hits
+        state_lock = threading.Lock()
 
-        def _run_one(
-            mc_idx: int, mc_name: str, window: PackedWindow
-        ) -> tuple[int, PackedWindow, np.ndarray]:
-            cpath = self._cache_path(mc_name, cond_digests[mc_name], window, peaks_df)
-            if cpath is not None and cpath.exists():
-                with np.load(cpath) as cached:
-                    peak_scores = cached["scores"].copy()
-                with lock:
+        def _evaluate_task(
+            mc_idx: int,
+            mc_name: str,
+            window: PackedWindow,
+        ) -> tuple[int, PackedWindow, Float32Array]:
+            cache_path = self._cache_path(mc_name, conditioning_digests[mc_name], window, peaks_df)
+            if cache_path is not None and cache_path.exists():
+                with np.load(cache_path) as cached_npz:
+                    peak_scores = np.asarray(cached_npz["scores"], dtype=np.float32).copy()
+                with state_lock:
                     self.cache_hits += 1
                 return mc_idx, window, peak_scores
 
-            cond_adata = conditioning_adatas[mc_name]
             track = self._predict_window_track(
                 interval=window.interval,
-                conditioning_adata=cond_adata,
+                conditioning_adata=conditioning_adatas[mc_name],
                 condition_name=mc_name,
             )
-            with lock:
+            with state_lock:
                 if self.last_track_metadata is None:
                     self.last_track_metadata = track.metadata.copy()
                     if meta_path is not None:
@@ -371,54 +412,56 @@ class BaseATACPredictor(ABC):
                         self.last_track_metadata.to_csv(tmp_meta, index=False)
                         tmp_meta.replace(meta_path)
                 self.api_calls_made += 1
+
             peak_scores = pool_all_channels_over_peaks(
                 track,
                 peaks_df=peaks_df,
                 peak_indices=window.peak_indices,
                 agg=self.peak_agg,
             )
-            if cpath is not None:
-                tmp_path = cpath.with_name(
-                    f"{cpath.stem}.{os.getpid()}.{threading.get_ident()}.tmp.npz"
+            if cache_path is not None:
+                # Atomic replace guarantees concurrent readers never see partial `.npz` files.
+                tmp_npz = cache_path.with_name(
+                    f"{cache_path.stem}.{os.getpid()}.{threading.get_ident()}.tmp.npz"
                 )
-                np.savez_compressed(tmp_path, scores=peak_scores)
-                tmp_path.replace(cpath)
+                np.savez_compressed(tmp_npz, scores=peak_scores)
+                tmp_npz.replace(cache_path)
             return mc_idx, window, peak_scores
 
-        def _store(mc_idx: int, window: PackedWindow, peak_scores: np.ndarray) -> None:
+        def _record_result(mc_idx: int, window: PackedWindow, peak_scores: Float32Array) -> None:
             nonlocal all_scores
             if all_scores is None:
                 n_channels = int(peak_scores.shape[1])
-                all_scores = np.zeros((k, n_peaks, n_channels), dtype=np.float32)
+                all_scores = np.zeros((n_metacells, n_peaks, n_channels), dtype=np.float32)
             all_scores[mc_idx, list(window.peak_indices), :] = peak_scores
-            pbar.update(1)
-            pbar.set_postfix(
-                api_calls=self.api_calls_made - calls_start,
-                cache_hits=self.cache_hits - hits_start,
+            progress_bar.update(1)
+            progress_bar.set_postfix(
+                api_calls=self.api_calls_made - calls_before,
+                cache_hits=self.cache_hits - hits_before,
             )
 
         try:
-            eff_workers = max(1, int(max_workers))
-            if eff_workers == 1:
-                for mc_idx, mc_name, window in tasks:
-                    res_mc, res_win, scores = _run_one(mc_idx, mc_name, window)
-                    _store(res_mc, res_win, scores)
+            effective_workers = max(1, int(max_workers))
+            if effective_workers == 1:
+                for mc_idx, mc_name, window in task_list:
+                    res_mc, res_win, scores = _evaluate_task(mc_idx, mc_name, window)
+                    _record_result(res_mc, res_win, scores)
             else:
-                with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                with ThreadPoolExecutor(max_workers=effective_workers) as executor:
                     futures = [
-                        pool.submit(_run_one, mc_idx, mc_name, window)
-                        for mc_idx, mc_name, window in tasks
+                        executor.submit(_evaluate_task, mc_idx, mc_name, window)
+                        for mc_idx, mc_name, window in task_list
                     ]
-                    for fut in as_completed(futures):
-                        res_mc, res_win, scores = fut.result()
-                        _store(res_mc, res_win, scores)
+                    for future in as_completed(futures):
+                        res_mc, res_win, scores = future.result()
+                        _record_result(res_mc, res_win, scores)
         finally:
-            pbar.close()
+            progress_bar.close()
 
         if all_scores is None:
-            all_scores = np.zeros((k, n_peaks, 0), dtype=np.float32)
+            all_scores = np.zeros((n_metacells, n_peaks, 0), dtype=np.float32)
         if self.last_track_metadata is None:
-            if (self.cache_hits - hits_start) > 0 and meta_path is not None:
+            if (self.cache_hits - hits_before) > 0 and meta_path is not None:
                 raise RuntimeError(
                     f"Cache hits occurred in {self.cache_dir}, but track metadata file "
                     f"{meta_path.name} is missing. Remove stale .npz files or restore metadata."
@@ -429,8 +472,8 @@ class BaseATACPredictor(ABC):
             all_channel_scores=all_scores,
             track_metadata=self.last_track_metadata.copy(),
             metacell_names=list(metacell_names),
-            api_calls_made=self.api_calls_made - calls_start,
-            cache_hits=self.cache_hits - hits_start,
+            api_calls_made=self.api_calls_made - calls_before,
+            cache_hits=self.cache_hits - hits_before,
         )
 
     def predict_metacell_peaks(
@@ -442,9 +485,9 @@ class BaseATACPredictor(ABC):
         *,
         show_progress: bool = True,
         max_workers: int = 1,
-    ) -> np.ndarray:
-        """Predict a (K_metacells, N_peaks) SC_ATAC matrix for `self.protocol`."""
-        res = self.predict_metacell_peaks_all_channels(
+    ) -> Float32Array:
+        """Predict a `(K_metacells, N_peaks)` `SC_ATAC` matrix for `self.protocol`."""
+        result = self.predict_metacell_peaks_all_channels(
             conditioning_adatas=conditioning_adatas,
             metacell_names=metacell_names,
             windows=windows,
@@ -452,29 +495,30 @@ class BaseATACPredictor(ABC):
             show_progress=show_progress,
             max_workers=max_workers,
         )
-        return res.select_protocol(self.protocol)
+        return result.select_protocol(self.protocol)
 
 
 def _resolve_api_key(explicit_key: str | None) -> str | None:
-    """Resolve ALPHAGENOME_API_KEY without mutating global os.environ.
+    """Resolve `ALPHAGENOME_API_KEY` without mutating global `os.environ`.
 
-    Precedence: explicit arg -> os.environ -> workspace `.env` -> `~/.env`.
+    Precedence: explicit arg -> `os.environ` -> workspace `.env` -> `~/.env`.
     """
     if explicit_key:
         return explicit_key
-    env_val = os.environ.get("ALPHAGENOME_API_KEY")
-    if env_val:
-        return env_val
-    for candidate in (Path(".env"), Path(os.path.expanduser("~/.env"))):
-        if candidate.exists():
-            vals = dotenv.dotenv_values(candidate)
-            if vals.get("ALPHAGENOME_API_KEY"):
-                return str(vals["ALPHAGENOME_API_KEY"])
+    env_key = os.environ.get("ALPHAGENOME_API_KEY")
+    if env_key:
+        return env_key
+    for env_file in (Path(".env"), Path.home() / ".env"):
+        if env_file.exists():
+            dotenv_map = dotenv.dotenv_values(env_file)
+            key_val = dotenv_map.get("ALPHAGENOME_API_KEY")
+            if key_val:
+                return str(key_val)
     return None
 
 
 class AlphaGenome2Predictor(BaseATACPredictor):
-    """Live AlphaGenome 2 API client for human scRNA-conditioned SC_ATAC prediction."""
+    """Live AlphaGenome 2 API client for human scRNA-conditioned `SC_ATAC` prediction."""
 
     def __init__(
         self,
@@ -488,12 +532,12 @@ class AlphaGenome2Predictor(BaseATACPredictor):
         timeout: float | None = 120.0,
     ) -> None:
         super().__init__(protocol=protocol, peak_agg=peak_agg, cache_dir=cache_dir)
-        self._api_key_arg = api_key
-        self._timeout = timeout
+        self._explicit_api_key: str | None = api_key
+        self._timeout: float | None = timeout
         self._client: dna_client.DnaClient | None = None
         self._client_lock = threading.Lock()
-        self.max_retries = max_retries
-        self.base_backoff_s = base_backoff_s
+        self.max_retries: int = max_retries
+        self.base_backoff_s: float = base_backoff_s
 
     def _ensure_client(self) -> dna_client.DnaClient:
         """Thread-safely and lazily initialize the gRPC AlphaGenome 2 client on cache miss."""
@@ -501,11 +545,12 @@ class AlphaGenome2Predictor(BaseATACPredictor):
             return self._client
         with self._client_lock:
             if self._client is None:
-                resolved_key = _resolve_api_key(self._api_key_arg)
+                resolved_key = _resolve_api_key(self._explicit_api_key)
                 if not resolved_key:
                     raise RuntimeError(
                         "ALPHAGENOME_API_KEY not found in environment, .env, or ~/.env. "
-                        "Register at https://deepmind.google.com/science/alphagenome/ and save it to ~/.env."
+                        "Register at https://deepmind.google.com/science/alphagenome/ "
+                        "and save it to ~/.env."
                     )
                 self._client = dna_client.create(api_key=resolved_key, timeout=self._timeout)
         return self._client
@@ -517,9 +562,11 @@ class AlphaGenome2Predictor(BaseATACPredictor):
         progress_bar: bool = True,
         max_workers: int = 4,
     ) -> np.ndarray:
-        """Fast pre-flight check using AG2's scRNA autoencoder (`encode_cells`)."""
-        return self._ensure_client().encode_cells(
-            raw_counts_adata, progress_bar=progress_bar, max_workers=max_workers
+        """Run AG2's scRNA autoencoder (`encode_cells`) as a fast pre-flight diagnostic."""
+        return np.asarray(
+            self._ensure_client().encode_cells(
+                raw_counts_adata, progress_bar=progress_bar, max_workers=max_workers
+            )
         )
 
     def _predict_window_track(
@@ -529,32 +576,32 @@ class AlphaGenome2Predictor(BaseATACPredictor):
         condition_name: str,
     ) -> track_data.TrackData:
         client = self._ensure_client()
-        last_err: Exception | None = None
+        last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
-                out = client.predict_interval(
+                response = client.predict_interval(
                     interval=interval,
                     organism=dna_client.Organism.HOMO_SAPIENS,
                     requested_outputs=[dna_client.OutputType.SC_ATAC],
                     cell_conditioning=conditioning_adata,
                     cell_condition_name=condition_name,
                 )
-                if out.sc_atac is None:
+                if response.sc_atac is None:
                     raise RuntimeError("AlphaGenome 2 returned `sc_atac=None`.")
-                return out.sc_atac
-            except Exception as exc:  # pragma: no cover - network retries
-                last_err = exc
+                return response.sc_atac
+            except Exception as exc:  # pragma: no cover - live network retries
+                last_error = exc
                 if attempt >= self.max_retries or not _is_transient_error(exc):
                     break
-                jitter = random.uniform(0.5, 1.5)
-                time.sleep(self.base_backoff_s * (2**attempt) * jitter)
+                jitter_factor = random.uniform(0.5, 1.5)
+                time.sleep(self.base_backoff_s * (2**attempt) * jitter_factor)
 
-        assert last_err is not None
-        raise last_err
+        assert last_error is not None
+        raise last_error
 
 
 class MockAlphaGenome2Predictor(BaseATACPredictor):
-    """Thread-safe offline mock AG2 predictor mirroring the exact 5 live AG2 SC_ATAC channels."""
+    """Thread-safe offline mock AG2 predictor mirroring the exact 5 live `SC_ATAC` channels."""
 
     MOCK_PROTOCOLS: tuple[dict[str, str], ...] = (
         {
@@ -631,22 +678,31 @@ class MockAlphaGenome2Predictor(BaseATACPredictor):
         self._seed = int(seed)
 
     def _infer_latent_program_from_rna(self, conditioning_adata: ad.AnnData) -> np.ndarray:
-        x = conditioning_adata.X
-        mean_counts = np.asarray(x.mean(axis=0)).ravel().astype(np.float64)
+        """Estimate mock TF program weights from the conditioning cells' mean gene counts."""
+        count_csr = as_csr_matrix(conditioning_adata.X, dtype=np.float64)
+        mean_counts = np.asarray(count_csr.mean(axis=0)).ravel()
         n_programs = self._tf_to_peak.shape[0]
-        genes_per_prog = max(1, min(15, len(mean_counts) // n_programs))
-        prog = np.zeros(n_programs, dtype=np.float64)
-        for p in range(n_programs):
-            s = p * genes_per_prog
-            e = min(s + genes_per_prog, len(mean_counts))
-            prog[p] = mean_counts[s:e].mean() if e > s else 0.0
-        total = prog.sum()
-        return prog / total if total > 0 else np.full(n_programs, 1.0 / n_programs)
+        genes_per_program = max(1, min(15, len(mean_counts) // n_programs))
 
-    def _call_rng(self, condition_name: str, interval: genome.Interval) -> np.random.Generator:
-        """Deterministic per-call RNG so sequential and multi-threaded runs are bit-identical."""
-        key = f"{self._seed}|{condition_name}|{interval.chromosome}:{interval.start}-{interval.end}"
-        seed_int = int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "little")
+        program_scores = np.zeros(n_programs, dtype=np.float64)
+        for prog_idx in range(n_programs):
+            module_start = prog_idx * genes_per_program
+            module_end = min(module_start + genes_per_program, len(mean_counts))
+            if module_end > module_start:
+                program_scores[prog_idx] = float(mean_counts[module_start:module_end].mean())
+        total_score = float(program_scores.sum())
+        if total_score > 0:
+            return program_scores / total_score
+        return np.full(n_programs, 1.0 / n_programs, dtype=np.float64)
+
+    def _deterministic_call_rng(
+        self, condition_name: str, interval: genome.Interval
+    ) -> np.random.Generator:
+        """Derive a per-call RNG so sequential and parallel mock runs are bit-identical."""
+        seed_key = (
+            f"{self._seed}|{condition_name}|{interval.chromosome}:{interval.start}-{interval.end}"
+        )
+        seed_int = int.from_bytes(hashlib.sha256(seed_key.encode()).digest()[:8], "little")
         return np.random.default_rng(seed_int)
 
     def _predict_window_track(
@@ -660,36 +716,38 @@ class MockAlphaGenome2Predictor(BaseATACPredictor):
                 f"Interval width {interval.width} is not divisible by resolution={self._resolution}."
             )
 
-        rng = self._call_rng(condition_name, interval)
-        prog = self._infer_latent_program_from_rna(conditioning_adata)
-        peak_signal = self._constitutive + prog @ self._tf_to_peak
+        rng = self._deterministic_call_rng(condition_name, interval)
+        latent_program = self._infer_latent_program_from_rna(conditioning_adata)
+        peak_accessibility = self._constitutive + latent_program @ self._tf_to_peak
 
         n_bins = interval.width // self._resolution
         n_tracks = len(self.MOCK_PROTOCOLS)
-        values = np.full((n_bins, n_tracks), 0.02, dtype=np.float32)
+        track_values = np.full((n_bins, n_tracks), 0.02, dtype=np.float32)
 
-        proto_scales = np.array([0.65, 0.80, 0.92, 1.00, 0.72], dtype=np.float32)
+        # Protocol-specific relative amplitude scaling across the 5 channels.
+        protocol_scales = np.array([0.65, 0.80, 0.92, 1.00, 0.72], dtype=np.float32)
 
-        chrom_mask = (
+        in_window_mask = (
             (self._peaks_df["chrom"] == interval.chromosome)
             & (self._peaks_df["start"] >= interval.start)
             & (self._peaks_df["end"] <= interval.end)
         )
-        for p_idx in np.flatnonzero(chrom_mask.to_numpy()):
-            row = self._peaks_df.iloc[p_idx]
-            b_start = max(0, (int(row["start"]) - interval.start) // self._resolution)
-            b_end = min(
+        for peak_idx in np.flatnonzero(in_window_mask.to_numpy()):
+            peak_row = self._peaks_df.iloc[peak_idx]
+            bin_start = max(0, (int(peak_row["start"]) - interval.start) // self._resolution)
+            bin_end = min(
                 n_bins,
                 max(
-                    b_start + 1,
-                    (int(row["end"]) - interval.start + self._resolution - 1) // self._resolution,
+                    bin_start + 1,
+                    (int(peak_row["end"]) - interval.start + self._resolution - 1)
+                    // self._resolution,
                 ),
             )
-            base_val = max(
+            noisy_signal = max(
                 0.0,
-                float(peak_signal[p_idx] + rng.normal(0.0, self._noise_std)),
+                float(peak_accessibility[peak_idx] + rng.normal(0.0, self._noise_std)),
             )
-            values[b_start:b_end, :] = base_val * proto_scales[None, :]
+            track_values[bin_start:bin_end, :] = noisy_signal * protocol_scales[None, :]
 
         metadata = pd.DataFrame(
             [
@@ -702,7 +760,7 @@ class MockAlphaGenome2Predictor(BaseATACPredictor):
             ]
         )
         return track_data.TrackData(
-            values=values,
+            values=track_values,
             metadata=metadata,
             resolution=self._resolution,
             interval=interval,
