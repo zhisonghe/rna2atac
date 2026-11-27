@@ -31,14 +31,17 @@ sequoia = [
     "pyyaml>=6.0",
     "torch>=2.6.0",
 ]
-# Optional dependencies for the disjoint 50/50 vertical/diagonal integration benchmark.
+# Optional dependencies for the disjoint 50/50 vertical/diagonal integration benchmark
+# and automatic self-contained HTML web report (with Pareto charts and UMAP grids).
 integration = [
     "harmonypy>=2.0.0",
+    "matplotlib>=3.8.0",
     "mudata>=0.3.0",
     "pot>=0.9.0",
     "scglue>=0.5.0",
     "snapatac2>=2.8.0",
     "torch>=2.6.0",
+    "umap-learn>=0.5.6",
 ]
 
 [project.scripts]

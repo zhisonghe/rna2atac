@@ -58,11 +58,169 @@ uv sync --python 3.12 --extra sequoia
 uv pip install "git+https://github.com/quadbio/sequoia.git"
 ```
 
-### Optional: Disjoint Vertical Integration Suite (`harmonypy`, `snapatac2`, `pot`, `scglue`)
-To run all four integration strategy families in `run_disjoint_vertical_benchmark` (Gene-space CCA + Harmony, ATAC-space SVD / native SnapATAC2 spectral embedding + Harmony, Hybrid Concat + Harmony, Sinkhorn Optimal Transport, and GLUE):
+### Optional: Full Benchmark & HTML Web Report Environment (`integration` Extra)
+To run the complete 4-strategy vertical/diagonal integration benchmark (`CCA`, `Harmony`, `SnapATAC2` spectral embedding, `POT` Sinkhorn Optimal Transport, `scglue` GLUE), load Muon/MuData `.h5mu` files, and automatically generate the self-contained HTML web report (with embedded Pareto charts and joint UMAP grids):
 
 ```bash
 uv sync --python 3.12 --extra integration
+```
+
+*(Combine with `--extra notebooks` if you also want Jupyter kernel support, or `--extra sequoia` if benchmarking a pretrained Sequoia checkpoint.)*
+
+---
+
+## Benchmarking Any Human scMultiome Dataset & Generating the HTML Web Report
+
+This guide walks through setting up the environment from scratch, preparing your own single- or multi-sample human scMultiome dataset, running the disjoint 50/50 integration benchmark (Setup 1 per-sample + Setup 2 all-independent batches), and generating a self-contained offline HTML web report (`benchmark_report.html`).
+
+### Step 1 — Set Up the Environment & API Key
+
+1. **Install [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (if not already installed)** and clone the repository:
+   ```bash
+   git clone https://github.com/zhisonghe/rna2atac.git
+   cd rna2atac
+   uv sync --python 3.12 --extra integration
+   ```
+   This installs Python 3.12 into `.venv/` along with `alphagenome`, `anndata`, `mudata`, `scanpy`, `harmonypy`, `snapatac2`, `pot`, `scglue`, `torch`, `matplotlib`, and `umap-learn`.
+   *(Verify the environment with `.venv/bin/rna2atac --help`.)*
+2. **Configure your AlphaGenome 2 API key** (stored locally with `chmod 600`; never committed to git):
+   ```bash
+   printf "Enter ALPHAGENOME_API_KEY (typing hidden): " && read -s val && echo && echo "ALPHAGENOME_API_KEY=$val" >> "$HOME/.env" && chmod 600 "$HOME/.env" && echo "Saved."
+   ```
+   *(On the first run with ENCODE cCREs enabled, `rna2atac` will also download and parquet-cache the GRCh38 ENCODE Registry V4 cCRE catalog into `data/encode_ccres/` automatically.)*
+
+### Step 2 — Check Your Input scMultiome Data Requirements
+
+The benchmark accepts **two native input formats**:
+1. **A single Muon / `MuData` object** (`.h5mu` file or in-memory `mudata.MuData`), or
+2. **Two `AnnData` objects** (`.h5ad` files or in-memory `anndata.AnnData`) linked by shared cell barcodes in **`.obs_names`**.
+
+| Requirement | Expected Format | Override Flag / Config Option |
+| :--- | :--- | :--- |
+| **Modality keys (`.h5mu` only)** | Auto-detects `rna`/`RNA`/`GEX` and `atac`/`ATAC`/`peaks` inside `mdata.mod`. | `--rna-mod-key`, `--atac-mod-key` |
+| **Raw integer counts** | Non-negative integer UMI / fragment counts in `.X`. | If `.X` is log-normalized, pass `--rna-counts-layer counts` and/or `--atac-counts-layer counts`. |
+| **RNA gene IDs (AG2)** | Human Ensembl gene IDs (`ENSG...`, version suffixes stripped automatically) in `rna.var_names`. | If `rna.var_names` are gene symbols, pass `--gene-id-col <ensembl_col>` (e.g. `gene_ids`). |
+| **ATAC peak coordinates** | GRCh38 `chrom`, `start`, `end` columns in `atac.var` **or** coordinate strings (`chr1:1000-1500` / `chr1-1000-1500`) in `atac.var_names` (auto-parsed). | Automatic; non-primary contigs are dropped with a warning. |
+| **RNA gene intervals *(for Strategy 1 GeneActivity & Strategy 4 GLUE)*** | `rna.var["interval"]` (`"chr1:start-end"`) **or** `chrom`/`start`/`end` columns in `rna.var`. | If absent, pass `--gene-annotation genes.gtf` (GTF/GFF/BED/TSV) to map by Ensembl ID or symbol; otherwise Strategy 1 & GLUE are skipped gracefully. |
+| **Sample / donor column *(optional)*** | `.obs` column identifying samples (on `mdata.obs` or either modality's `.obs`). | `--sample-key sample`. Omit for single-sample datasets. |
+| **Cell-type labels *(optional)*** | `.obs` column used **only for post-hoc evaluation** (never exposed during integration). | `--cell-type-key cell_type`, or `--cell-type-key none` for fully label-free evaluation (withheld-modality imputation + `iLISI`). |
+
+### Step 3 — Preview Metacell & AG2 API Budget (`--dry-run`, 0 API Calls)
+
+Always run `--dry-run` first to verify input parsing, per-sample metacell counts, and exact AlphaGenome 2 API call budget before sending any remote requests:
+
+```bash
+# Format (1): Muon / MuData .h5mu file (multi-sample)
+.venv/bin/rna2atac benchmark \
+  --h5mu data/my_multiome.h5mu \
+  --sample-key sample \
+  --cell-type-key cell_type \
+  --setups both \
+  --max-windows 6 \
+  --cells-per-metacell 80 \
+  --dry-run
+
+# Format (2): Two .h5ad files linked via .obs_names (example with counts layer & gene_id column)
+.venv/bin/rna2atac benchmark \
+  --rna-h5ad data/my_rna.h5ad \
+  --atac-h5ad data/my_atac.h5ad \
+  --rna-counts-layer counts \
+  --atac-counts-layer counts \
+  --gene-id-col gene_ids \
+  --gene-annotation data/gencode.v46.annotation.gtf \
+  --sample-key donor \
+  --cell-type-key cell_type \
+  --setups both \
+  --dry-run
+```
+
+> **Multi-sample behavior:** When `--sample-key` has $\ge 2$ samples, metacells and AG2 requests are generated **strictly per sample** (zero cross-sample cells in any AG2 conditioning set). Under the default `--window-selection shared_atac`, per-sample AG2 predictions are computed **once** and reused identically by **Setup 1 (`per_sample`)** and **Setup 2 (`all_independent`, $2S$ batches)** — cutting API calls in half. Pass `--window-selection per_sample_for_setup1` if you want separate per-sample window selection in Setup 1 (~2× API calls).
+
+### Step 4 — Run the Benchmark & Generate the HTML Web Report
+
+Remove `--dry-run` and specify `--cache-dir` and `--output-dir`. By default, the self-contained HTML web report is **automatically generated** at `<output-dir>/benchmark_report.html` (or customize the destination with `--html-report`):
+
+```bash
+# Multi-sample Muon .h5mu -> runs Setup 1 + Setup 2 + GLUE + generates HTML web report
+.venv/bin/rna2atac benchmark \
+  --h5mu data/my_multiome.h5mu \
+  --sample-key sample \
+  --cell-type-key cell_type \
+  --setups both \
+  --max-windows 6 \
+  --cells-per-metacell 80 \
+  --include-glue \
+  --cache-dir cache/my_multiome_v3 \
+  --output-dir results/my_multiome \
+  --report-title "My Multiome Cohort — RNA→ATAC Integration Benchmark" \
+  --max-workers 4
+
+# Equivalent standalone script invocation (two .h5ad files; single-sample example)
+.venv/bin/python scripts/run_multiome_benchmark.py \
+  --rna-h5ad data/my_rna.h5ad \
+  --atac-h5ad data/my_atac.h5ad \
+  --cell-type-key cell_type \
+  --include-glue \
+  --cache-dir cache/my_single_sample_v3 \
+  --output-dir results/my_single_sample \
+  --html-report results/my_single_sample/custom_report.html \
+  --max-workers 4
+```
+
+**Useful optional flags:**
+* `--run-open-ccre --open-ccre-chroms chr22` — also runs the unbiased open-vs-closed ENCODE4 cCRE peak-overlap benchmark (adds ROC/PR curves and class-stratified overlap table to the HTML report).
+* `--include-raw-atac` — additionally evaluates all strategies on raw un-denoised ATAC alongside symmetric ATAC-only $M^2$ denoised ATAC.
+* `--target-k-per-sample 20` — fix the metacell count $K$ per sample instead of adaptive `--cells-per-metacell 80`.
+* `--no-umap` — skip UMAP computation if you want faster HTML rendering on very large cohorts (otherwise UMAPs automatically subsample to at most 8,000 cells).
+* `--no-html-report` — skip HTML report generation and write only CSV/NPZ/JSON outputs.
+* Re-running with the same `--cache-dir` reuses 100% of cached AG2 predictions (**0 extra API calls**).
+
+**Or run directly in Python / Jupyter (in-memory `MuData` or two `AnnData` objects):**
+```python
+import rna2atac
+
+cfg = rna2atac.BenchmarkConfig(
+    sample_key="sample",                 # None for single-sample datasets
+    cell_type_key="cell_type",           # None for label-free evaluation
+    setups=("per_sample", "all_independent"),
+    window_selection_mode="shared_atac",
+    max_windows=6,
+    cells_per_metacell=80,
+    include_glue=True,
+    generate_html_report=True,           # Automatically writes <output_dir>/benchmark_report.html
+    report_title="My Multiome Benchmark",
+    cache_dir="cache/my_multiome_v3",
+    output_dir="results/my_multiome",
+    max_workers=4,
+)
+
+# Format (1): in-memory muon/MuData object or .h5mu path
+report = rna2atac.run_multiome_benchmark(mdata, config=cfg)
+# Format (2): two AnnData objects or .h5ad paths linked via .obs_names
+# report = rna2atac.run_multiome_benchmark(rna_adata, atac_adata, config=cfg)
+
+# Optionally regenerate the HTML report at another path or with custom options (0 extra API calls):
+report.generate_html_report("results/my_multiome/report_no_umap.html", include_umaps=False)
+```
+
+### Step 5 — Inspect Outputs & Open the Web Report
+
+Everything is saved under `--output-dir` (e.g. `results/my_multiome/`):
+
+| Output File | Contents |
+| :--- | :--- |
+| **`benchmark_report.html`** | **Self-contained offline HTML web report** (KPI strip, per-sample metacell/API budget table, Setup 1 & Setup 2 summary tables, Bio-vs-Mixing Pareto plots, Setup 1 vs. Setup 2 comparison bars, 2- or 3-row joint UMAP grid colored by Modality / Sample / Cell Type, and optional open-cCRE ROC/PR curves). |
+| `budget_summary.csv` | Per-sample Half-A cell counts, actual metacell $K$, windows, planned calls, API calls made, and cache hits. |
+| `setup1_summary.csv` / `setup1_per_sample.csv` | Setup 1 per-sample metrics + cross-sample mean ± SD summary across all 4 strategy families. |
+| `setup2_all_independent.csv` | Setup 2 multi-sample metrics treating all $S$ RNA and $S$ ATAC halves as $2S$ independent batches (`scIB_Mod` and `scIB_2S`). |
+| `setup2_embeddings.npz` | Integrated RNA & ATAC embeddings (plus cell names, sample labels, and cell types) for downstream plotting. |
+| `open_ccre_overall.csv` / `open_ccre_per_cell_type.csv` | Written when `--run-open-ccre` is enabled. |
+| `metadata.json` | Exact run configuration, sample list, timing, and cache/call statistics. |
+
+Open the generated report directly in any browser:
+```bash
+open results/my_multiome/benchmark_report.html       # macOS
+# xdg-open results/my_multiome/benchmark_report.html # Linux
 ```
 
 ---
@@ -192,40 +350,9 @@ pred_sc = model.predict(direct_single_cell=True, smooth_tf_knn=True)
 # pred_atac = model.predict(direct_single_cell=True, smooth_tf_knn=True)
 ```
 
-### Example 4: Generic & Multi-Sample Multiome Benchmark (MuData / Two AnnData Objects)
+### Bonus: Other CLI Subcommands (`mock-demo` & `predict`)
 
-Supports both a single **`MuData` / `muon`** object (in-memory or `.h5mu`) and **two `AnnData` objects** (in-memory or `.h5ad`) linked by `.obs_names`. For multi-sample datasets (`sample_key`), metacells and AG2 requests run strictly **per sample**, benchmarking both:
-* **Setup 1 (`"per_sample"`):** Each sample benchmarked independently (50/50 RNA vs. ATAC split per sample), reporting per-sample metrics + cross-sample mean ± std.
-* **Setup 2 (`"all_independent"`):** All `S` RNA halves and all `S` ATAC halves treated as `2S` independent batches (per-sample ATAC denoising, `2S`-batch Harmony, batch-aware `GLUE`, and both modality-level + `2S`-batch scIB metrics).
-
-```python
-import rna2atac
-
-cfg = rna2atac.BenchmarkConfig(
-    sample_key="sample",                 # None for single-sample datasets
-    cell_type_key="cell_type",           # None for label-free evaluation
-    setups=("per_sample", "all_independent"),
-    window_selection_mode="shared_atac", # Reuses per-sample AG2 calls across Setup 1 & 2
-    max_windows=6,
-    cells_per_metacell=80,               # Adaptive K per sample (or set target_k_per_sample)
-    include_glue=True,
-    cache_dir="cache/my_multiome_v3",
-    output_dir="results/my_multiome",
-    max_workers=4,
-    dry_run=False,                       # Set True first to preview exact AG2 API budget
-)
-
-# Pass EITHER a MuData/muon object (.h5mu or in-memory) OR two AnnData objects (.h5ad or in-memory):
-report = rna2atac.run_multiome_benchmark("data/my_multiome.h5mu", config=cfg)
-# report = rna2atac.run_multiome_benchmark(rna_adata, atac_adata, config=cfg)
-print(report.setup1_summary)
-print(report.setup2_summary)
-# A self-contained HTML web report (tables, Pareto/Setup1-vs-2 charts, and 3-row UMAP grid)
-# is automatically saved to `results/my_multiome/benchmark_report.html` (or call explicitly):
-# report.generate_html_report("results/my_multiome/custom_report.html")
-```
-
-### Bonus: CLI & Standalone Script Usage
+*(For the full multiome benchmark & HTML report CLI guide, see [Benchmarking Any Human scMultiome Dataset & Generating the HTML Web Report](#benchmarking-any-human-scmultiome-dataset--generating-the-html-web-report) above.)*
 
 ```bash
 # Offline mock benchmark (AlphaGenome 2 or Sequoia backend)
@@ -234,15 +361,6 @@ print(report.setup2_summary)
 
 # Estimate live AG2 budget without making API calls (--output is optional with --dry-run)
 .venv/bin/rna2atac predict --rna-h5ad my_rna.h5ad --peaks-bed peaks.bed --dry-run
-
-# Generic single- or multi-sample benchmark (CLI or scripts/run_multiome_benchmark.py)
-# 1) Preview exact per-sample metacells & AG2 API calls (0 live API calls):
-.venv/bin/rna2atac benchmark --h5mu data/my_multiome.h5mu --sample-key donor --setups both --dry-run
-# 2) Run Setup 1 + Setup 2 on two .h5ad files linked via .obs_names:
-.venv/bin/python scripts/run_multiome_benchmark.py \
-  --rna-h5ad data/my_rna.h5ad --atac-h5ad data/my_atac.h5ad \
-  --sample-key donor --cell-type-key cell_type --setups both --include-glue \
-  --cache-dir cache/my_multiome_v3 --output-dir results/my_multiome --max-workers 4
 ```
 
 ---
