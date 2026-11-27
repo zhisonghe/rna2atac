@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -363,10 +364,9 @@ def evaluate_open_ccre_recovery(
         atac_open_frac = np.zeros(len(pred_var), dtype=np.float64)
 
     # Step 3: Aggregate per-cell predicted accessibility to a tissue-level openness score per cCRE.
-    pred_raw = np.maximum(as_dense_float64(pred_atac.X), 0.0)
-    pred_log1p = np.log1p(pred_raw)
+    pred_log1p = np.maximum(as_dense_float64(pred_atac.X), 0.0)
+    np.log1p(pred_log1p, out=pred_log1p)
     pred_mean = pred_log1p.mean(axis=0)
-    pred_p95 = np.percentile(pred_log1p, 95, axis=0)
 
     pred_obs = as_dataframe(pred_atac.obs)
     active_group_key = (
@@ -374,6 +374,11 @@ def evaluate_open_ccre_recovery(
         if group_key in pred_obs.columns
         else (cell_type_key if cell_type_key in pred_obs.columns else None)
     )
+
+    pred_p95: Float64Array | None = None
+    if score_agg == "p95" or active_group_key is None:
+        pred_p95 = np.percentile(pred_log1p, 95, axis=0)
+
     if active_group_key is not None:
         group_vals = pred_obs[active_group_key].astype(str).to_numpy()
         unique_groups = sorted(np.unique(group_vals).tolist())
@@ -382,6 +387,7 @@ def evaluate_open_ccre_recovery(
         )
         pred_max_group = group_means.max(axis=0)
     else:
+        assert pred_p95 is not None
         pred_max_group = pred_p95
 
     if score_agg == "max_group":
@@ -389,6 +395,7 @@ def evaluate_open_ccre_recovery(
     elif score_agg == "mean":
         primary_score = pred_mean
     elif score_agg == "p95":
+        assert pred_p95 is not None
         primary_score = pred_p95
     else:
         raise ValueError(f"Unknown score_agg={score_agg!r}; use 'max_group', 'mean', or 'p95'.")
@@ -396,7 +403,8 @@ def evaluate_open_ccre_recovery(
     annotated["pred_score"] = primary_score
     annotated["pred_max_group"] = pred_max_group
     annotated["pred_mean"] = pred_mean
-    annotated["pred_p95"] = pred_p95
+    if pred_p95 is not None:
+        annotated["pred_p95"] = pred_p95
     annotated["atac_open_frac"] = atac_open_frac
 
     # Step 4: Stratified tissue-level recovery metrics across all cCREs and per cCRE class.
@@ -430,6 +438,19 @@ def evaluate_open_ccre_recovery(
                 }
             )
     overall_table = pd.DataFrame(overall_rows).set_index("ccre_class")
+    # Benjamini-Hochberg FDR across cCRE classes from exact hypergeometric log10(p).
+    log10_ps = overall_table["log10_p_at_n"].to_numpy(dtype=np.float64)
+    fdr_vals = np.full_like(log10_ps, np.nan)
+    finite_idx = np.flatnonzero(np.isfinite(log10_ps))
+    if finite_idx.size > 0:
+        pvals = np.power(10.0, np.clip(log10_ps[finite_idx], -300.0, 0.0))
+        order = np.argsort(pvals)
+        ranks = np.arange(1, len(pvals) + 1, dtype=np.float64)
+        adj = np.minimum.accumulate((pvals[order] * len(pvals) / ranks)[::-1])[::-1]
+        fdr_sub = np.empty_like(pvals)
+        fdr_sub[order] = np.clip(adj, 0.0, 1.0)
+        fdr_vals[finite_idx] = fdr_sub
+    overall_table["fdr_at_n"] = fdr_vals
 
     # Step 5: Per-cell-type differential peak recovery (matched vs. mismatched cell-type control).
     per_ct_table: pd.DataFrame | None = None
@@ -445,6 +466,14 @@ def evaluate_open_ccre_recovery(
         ordered_cts = sorted(np.unique(ct_labels).tolist())
 
         if len(ordered_cts) >= 2:
+            if len(ordered_cts) == 2:
+                warnings.warn(
+                    "Only 2 cell types are present; per-cell-type differential scores are exact "
+                    "negations (`delta[0] = -delta[1]`), so `auroc_mismatched_ct_mean` equals "
+                    "`1 - auroc_matched_ct`.",
+                    UserWarning,
+                    stacklevel=2,
+                )
             if (
                 cell_type_ccre_classes is not None
                 and class_col is not None

@@ -9,12 +9,15 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import anndata as ad
-import mudata as md
 import numpy as np
 import pandas as pd
+import pytest
 import scipy.sparse as sp
 
 import rna2atac
+
+md = pytest.importorskip("mudata")
+pytest.importorskip("harmonypy")
 
 
 def _make_three_sample_mock_multiome(
@@ -261,6 +264,11 @@ def test_multi_sample_setup1_and_setup2_end_to_end_with_mudata(tmp_path: Path) -
     ):
         assert (out_dir / fname).exists(), f"Missing output file {fname}"
 
+    # Verify setup2_embeddings.npz loads safely with allow_pickle=False.
+    with np.load(out_dir / "setup2_embeddings.npz", allow_pickle=False) as emb_npz:
+        assert "rna_cell_names" in emb_npz
+        assert "atac_cell_names" in emb_npz
+
     assert report.html_report_path == out_dir / "benchmark_report.html"
     html_text = (out_dir / "benchmark_report.html").read_text(encoding="utf-8")
 
@@ -360,8 +368,13 @@ def test_per_sample_windows_label_free_and_cli_dry_run(tmp_path: Path) -> None:
             "3",
             "--min-cells-per-metacell",
             "8",
+            "--cache-dir",
+            str(tmp_path / "cli_cache"),
+            "--output-dir",
+            str(tmp_path / "cli_out"),
             "--dry-run",
         ],
+        cwd=tmp_path,
         capture_output=True,
         text=True,
         check=False,
@@ -466,3 +479,129 @@ def test_missing_cell_types_warns_skips_and_supports_single_sample_auto_clusteri
     assert "scib_overall_mean" in rep_s1.setup1_summary.columns
     s1_html = (tmp_path / "out_s1_autoclust" / "benchmark_report.html").read_text(encoding="utf-8")
     assert "Auto-Clustered Multiome Proxy Labels" in s1_html
+
+
+def test_open_ccre_dry_run_budget_and_html_report_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify open_ccre dry-run budget accounting, HTML resilience, and rcParams non-mutation."""
+    import json
+
+    import matplotlib
+
+    rna, atac, mock = _make_three_sample_mock_multiome(seed=55)
+    # Build synthetic cCRE table matching mock peaks so run_open_ccre_recovery works offline.
+    ccres_df = mock.peaks_df.copy()
+    ccres_df["ccre_primary"] = "dELS"
+    ccres_df["ccre_class"] = "dELS"
+    open_chroms = tuple(sorted(ccres_df["chrom"].astype(str).unique().tolist()))
+
+    predictor = rna2atac.MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        cache_dir=tmp_path / "cache_open",
+        seed=55,
+    )
+
+    # 1. Dry-run with run_open_ccre_recovery=True MUST include scope='open_ccre' in budget_table.
+    dry_cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        setups=("per_sample",),
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=3,
+        min_cells_per_metacell=8,
+        run_open_ccre_recovery=True,
+        open_ccre_chroms=open_chroms,
+        open_ccre_max_windows=2,
+        cache_dir=tmp_path / "cache_open",
+        dry_run=True,
+        seed=55,
+    )
+    dry_res = rna2atac.run_multiome_benchmark(
+        rna, atac, config=dry_cfg, predictor=predictor, ccres_df=ccres_df
+    )
+    assert "open_ccre" in set(dry_res.budget_table["scope"].tolist())
+    assert dry_res.metadata["planned_api_calls_total"] == int(
+        dry_res.budget_table["planned_api_calls"].sum()
+    )
+
+    # 2. HTML report survives all-NaN ranking column, pd.NA, permuted method order, & keeps rcParams.
+    rc_before = dict(matplotlib.rcParams)
+    from rna2atac.disjoint_benchmark import DisjointIntegrationResult
+    from rna2atac.report_html import generate_benchmark_html_report
+
+    rng = np.random.default_rng(55)
+    r_names = [f"r{i}" for i in range(20)]
+    a_names = [f"a{i}" for i in range(20)]
+    emb_r = rng.normal(size=(20, 6))
+    emb_a = rng.normal(size=(20, 6))
+    perm_r = rng.permutation(20)
+    perm_a = rng.permutation(20)
+
+    s1_sum = pd.DataFrame(
+        {
+            "strategy": ["1_GeneSpace", "2_ATACSpace"],
+            "n_samples": [1, 1],
+            "bio_score_mean": [np.nan, pd.NA],
+            "mixing_score_mean": [0.5, 0.6],
+            "scib_overall_mean": [np.nan, np.nan],
+            "scib_overall_std": [np.nan, np.nan],
+        },
+        index=pd.Index(["S1_GA_CCA_Harmony", "S2_AG2_SVD_Harmony"], name="method"),
+    )
+    s1_ps = pd.DataFrame(
+        {
+            "sample": ["S1", "S1"],
+            "method": ["S1_GA_CCA_Harmony", "S2_AG2_SVD_Harmony"],
+            "strategy": ["1_GeneSpace", "2_ATACSpace"],
+            "scib_overall": [np.nan, np.nan],
+        }
+    )
+    res_map = {
+        "S1_GA_CCA_Harmony": DisjointIntegrationResult(
+            "S1_GA_CCA_Harmony", "1_GeneSpace", emb_r, emb_a, r_names, a_names, {}
+        ),
+        "S2_AG2_SVD_Harmony": DisjointIntegrationResult(
+            "S2_AG2_SVD_Harmony",
+            "2_ATACSpace",
+            emb_r[perm_r],
+            emb_a[perm_a],
+            [r_names[i] for i in perm_r],
+            [a_names[i] for i in perm_a],
+            {},
+        ),
+    }
+    fake_result = rna2atac.MultiomeBenchmarkResult(
+        config=dry_cfg,
+        samples=["S1"],
+        budget_table=dry_res.budget_table,
+        setup1_per_sample=s1_ps,
+        setup1_summary=s1_sum,
+        setup1_results={"S1": res_map},
+        rna_obs_eval=pd.DataFrame({"cell_type": ["A"] * 10 + ["B"] * 10}, index=r_names),
+        atac_obs_eval=pd.DataFrame({"cell_type": ["A"] * 10 + ["B"] * 10}, index=a_names),
+        metadata={"dry_run": False, "n_cells_total": 40, "n_rna_half": 20, "n_atac_half": 20},
+    )
+    out_html = generate_benchmark_html_report(fake_result, tmp_path / "edge.html")
+    assert out_html.exists()
+    html_body = out_html.read_text(encoding="utf-8")
+    assert "&lt;NA&gt;" not in html_body
+    assert matplotlib.rcParams["axes.spines.top"] == rc_before["axes.spines.top"]
+
+    # 3. save() preserves metadata.json & CSVs even if HTML report rendering raises.
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated plot failure")
+
+    monkeypatch.setattr(fake_result, "generate_html_report", _boom)
+    save_dir = tmp_path / "resilient_save"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fake_result.save(save_dir, generate_html=True)
+    assert any("HTML report generation failed" in str(w.message) for w in caught)
+    assert (save_dir / "metadata.json").exists()
+    assert (save_dir / "setup1_summary.csv").exists()
+    meta_loaded = json.loads((save_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta_loaded["html_report"] is None

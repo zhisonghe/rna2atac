@@ -359,7 +359,7 @@ def test_sequoia_and_ag2_share_cache_dir_without_collision(tmp_path) -> None:
     )
     assert sq_pred1.api_calls_made == 1
     assert sq_pred1.cache_hits == 0
-    assert (shared_cache / "sc_atac_track_metadata.csv").exists()
+    assert list(shared_cache.glob("sc_atac_track_metadata*.csv"))
     assert (shared_cache / "sequoia_track_metadata.csv").exists()
 
     # Replay hits 100% cache with bit-identical output.
@@ -454,3 +454,77 @@ def test_sequoia_pipeline_cli_and_missing_torch_error(tmp_path) -> None:
     ckpt_pred = SequoiaATACPredictor(checkpoint_path=tmp_path / "nonexistent_model.pt")
     with pytest.raises((ImportError, FileNotFoundError)):
         ckpt_pred._ensure_bundle()
+
+
+def test_sequoia_cache_invalidates_on_weights_embeddings_and_rejects_pickle(tmp_path) -> None:
+    """Sequoia cache keys must hash weights, peak embeddings, and motifs, and reject pickled npz."""
+    mock = generate_mock_multiome(n_cells=160, n_genes=120, n_peaks=35, seed=27)
+    tf_names = [f"MOCKG{i:03d}" for i in range(75)]
+    n_programs = mock.tf_to_peak_weights.shape[0]
+    n_peaks = len(mock.peaks_df)
+    cache_dir = tmp_path / "sq_cache"
+
+    coord_ids = np.array(
+        [f"{r['chrom']}:{int(r['start'])}-{int(r['end'])}" for _, r in mock.peaks_df.iterrows()],
+        dtype=str,
+    )
+    raw_emb = np.hstack(
+        [
+            mock.tf_to_peak_weights.T,
+            mock.atac.var["constitutive_baseline"].to_numpy()[:, None],
+        ]
+    ).astype(np.float32)
+
+    # Pickled object array in .npz must be rejected (allow_pickle=False).
+    pickled_emb = tmp_path / "pickled_emb.npz"
+    np.savez(pickled_emb, ids=coord_ids.astype(object), embeddings=raw_emb)
+    with pytest.raises(ValueError, match="Object arrays cannot be loaded"):
+        load_sequoia_peak_embeddings(pickled_emb, mock.peaks_df)
+
+    # Safe Unicode .npz loads cleanly.
+    emb1 = tmp_path / "emb1.npz"
+    emb2 = tmp_path / "emb2.npz"
+    np.savez(emb1, ids=coord_ids, embeddings=raw_emb)
+    np.savez(emb2, ids=coord_ids, embeddings=raw_emb * 1.5 + 0.1)
+
+    tf_to_program = np.zeros((len(tf_names), n_programs), dtype=np.float32)
+    for p in range(n_programs):
+        tf_to_program[p * 15 : (p + 1) * 15, p] = 1.0 / 15.0
+    tf_train, _ = extract_sequoia_tf_expression(mock.rna, tf_names)
+
+    def _make_joint(seed_w: int) -> SimpleNamespace:
+        acc_mod = MockSequoiaAccessibilityModel(
+            tf_to_program,
+            n_peaks=n_peaks,
+            has_backbone=False,
+            needs_motifs=False,
+            seed=seed_w,
+        )
+        return SimpleNamespace(
+            accessibility=acc_mod,
+            tf_mean=tf_train.mean(axis=0).astype(np.float32),
+            tf_std=np.clip(tf_train.std(axis=0), 1e-2, None).astype(np.float32),
+            d=SimpleNamespace(tf_names=tf_names),
+            expression=SimpleNamespace(acc_log_lib_reference=np.float32(acc_mod.log_n_peaks)),
+            data=SimpleNamespace(sequence=None),
+            covariate_names=[],
+            options={},
+        )
+
+    jm1 = _make_joint(seed_w=1)
+    p1 = SequoiaATACPredictor(model=jm1, peak_embeddings=emb1, cache_dir=cache_dir)
+    out1 = p1.predict_cells(mock.rna, mock.peaks_df, show_progress=False)
+    assert p1.api_calls_made == 1 and p1.cache_hits == 0
+
+    # Same model + different peak embeddings -> MUST miss cache!
+    p2 = SequoiaATACPredictor(model=jm1, peak_embeddings=emb2, cache_dir=cache_dir)
+    out2 = p2.predict_cells(mock.rna, mock.peaks_df, show_progress=False)
+    assert p2.api_calls_made == 1 and p2.cache_hits == 0
+    assert not np.allclose(out1.X, out2.X)
+
+    # Different model weights + same embeddings -> MUST miss cache!
+    jm2 = _make_joint(seed_w=99)
+    jm2.accessibility.tf_to_program = tf_to_program * 2.0
+    p3 = SequoiaATACPredictor(model=jm2, peak_embeddings=emb1, cache_dir=cache_dir)
+    p3.predict_cells(mock.rna, mock.peaks_df, show_progress=False)
+    assert p3.api_calls_made == 1 and p3.cache_hits == 0

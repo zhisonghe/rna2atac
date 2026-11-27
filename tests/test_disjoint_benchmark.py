@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
+import pytest
 
 import rna2atac
 from rna2atac.ag2_client import MockAlphaGenome2Predictor
@@ -12,6 +15,8 @@ from rna2atac.disjoint_benchmark import (
     split_multiome_disjoint,
 )
 from rna2atac.mock_data import generate_mock_multiome
+
+pytest.importorskip("harmonypy")
 
 
 def test_disjoint_split_and_four_strategy_benchmark_on_mock() -> None:
@@ -118,3 +123,53 @@ def test_evaluate_disjoint_integration_mixing_and_bio_sanity() -> None:
     assert res_good.metrics["ilisi_norm"] > 0.75
     assert res_good.metrics["asw_modality"] > 0.85
     assert res_good.metrics["scib_overall"] > res_shifted.metrics["scib_overall"] + 0.15
+
+
+def test_partial_nan_cell_types_and_singleton_stratification() -> None:
+    """Partial NaN labels are masked (never treated as 'nan' class); singletons don't break strat."""
+    mock = generate_mock_multiome(n_cells=120, n_genes=60, n_peaks=30, seed=41)
+    cts = mock.rna.obs["cell_type"].astype(object).to_numpy().copy()
+    cts[0] = "RareSingleton"
+    cts[1:6] = np.nan
+    mock.rna.obs["cell_type"] = cts
+    mock.atac.obs["cell_type"] = cts
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        split = split_multiome_disjoint(
+            mock.rna, mock.atac, atac_fraction=0.5, stratify_key="cell_type", seed=41
+        )
+    assert any("singleton or missing stratification labels" in str(w.message) for w in caught)
+
+    # All non-singleton classes remain cleanly stratified across halves.
+    rna_vc = split.rna_half.obs["cell_type"].dropna().value_counts()
+    atac_vc = split.atac_half.obs["cell_type"].dropna().value_counts()
+    for ct_name in set(mock.rna.obs["cell_type"].dropna()) - {"RareSingleton"}:
+        assert abs(int(rna_vc.get(ct_name, 0)) - int(atac_vc.get(ct_name, 0))) <= 1
+
+    # Evaluating embeddings with partial NaN labels + ground-truth spaces computes gain over random.
+    rng = np.random.default_rng(41)
+    centers = np.eye(4, 8) * 4.0
+    n_r, n_a = 80, 80
+    gt_r = np.vstack([centers[i // 20] + rng.normal(0, 0.2, size=8) for i in range(n_r)])
+    gt_a = np.vstack([centers[i // 20] + rng.normal(0, 0.2, size=8) for i in range(n_a)])
+    lbl_r = np.array(np.repeat(["A", "B", "C", "D"], 20), dtype=object)
+    lbl_a = np.array(np.repeat(["A", "B", "C", "D"], 20), dtype=object)
+    lbl_r[:5] = np.nan
+    lbl_a[:5] = None
+
+    res = evaluate_disjoint_integration(
+        gt_r,
+        gt_a,
+        rna_cell_types=lbl_r,
+        atac_cell_types=lbl_a,
+        gt_atac_a=gt_r,
+        gt_atac_b=gt_a,
+        gt_rna_a=gt_r,
+        gt_rna_b=gt_a,
+        seed=41,
+    )
+    assert res.metrics["lt_acc_rna2atac"] > 0.95
+    assert "withheld_atac_lsi_cos_random" in res.metrics
+    assert res.metrics["withheld_atac_lsi_cos_gain"] > 0.40
+    assert res.metrics["withheld_rna_pca_cos_gain"] > 0.40

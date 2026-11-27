@@ -228,10 +228,10 @@ class RNA2ATAC:
                 },
                 name="sequoia_budget",
             )
-        if self.windows is None:
-            self.pack_windows()
-        assert self.windows is not None
-        budget = estimate_api_budget(len(self.metacells.metacell_names), self.windows)
+        active_windows = (
+            self.windows if self.windows is not None else pack_peaks_into_intervals(self.peaks_df)
+        )
+        budget = estimate_api_budget(len(self.metacells.metacell_names), active_windows)
         return pd.Series(budget, name="ag2_budget")
 
     def encode_cells_diagnostic(

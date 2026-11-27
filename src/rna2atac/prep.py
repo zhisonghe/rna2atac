@@ -64,15 +64,17 @@ def _resolve_unique_gene_ids(
     gene_id_col: str | None = None,
     *,
     require_ensembl_ids: bool = True,
-) -> tuple[list[str], Int64Array]:
-    """Filter and deduplicate gene identifiers (Ensembl IDs for AG2, or gene symbols for Sequoia).
+) -> tuple[list[str], Int64Array, sp.csr_matrix | None]:
+    """Filter and deduplicate gene identifiers, summing counts across duplicate gene IDs.
 
     When `require_ensembl_ids=True`, strips version suffixes (e.g., `ENSG00000167286.12` ->
     `ENSG00000167286`) via AlphaGenome's `clean_gene_id` and drops non-Ensembl entries.
     When `require_ensembl_ids=False`, retains all non-empty unique gene identifiers.
+    When duplicate cleaned IDs occur, their raw UMI counts are summed rather than dropped.
 
     Returns:
-        Tuple of `(resolved_gene_ids, kept_column_indices)`.
+        Tuple of `(resolved_gene_ids, representative_column_indices, optional_sum_aggregator)`.
+        When no duplicates exist, `optional_sum_aggregator` is `None` for zero-overhead slicing.
 
     Raises:
         ValueError: If no valid gene identifiers remain.
@@ -84,9 +86,11 @@ def _resolve_unique_gene_ids(
         else adata.var_names.astype(str).tolist()
     )
 
-    seen_ids: set[str] = set()
+    id_to_out_idx: dict[str, int] = {}
     kept_ids: list[str] = []
     kept_indices: list[int] = []
+    src_cols: list[int] = []
+    dst_cols: list[int] = []
     n_duplicates = 0
 
     for col_idx, raw_id in enumerate(raw_gene_ids):
@@ -98,12 +102,18 @@ def _resolve_unique_gene_ids(
             cleaned_id = str(raw_id).strip()
             if not cleaned_id or cleaned_id.lower() == "nan":
                 continue
-        if cleaned_id in seen_ids:
+        existing_out = id_to_out_idx.get(cleaned_id)
+        if existing_out is not None:
             n_duplicates += 1
+            src_cols.append(col_idx)
+            dst_cols.append(existing_out)
             continue
-        seen_ids.add(cleaned_id)
+        out_idx = len(kept_ids)
+        id_to_out_idx[cleaned_id] = out_idx
         kept_ids.append(cleaned_id)
         kept_indices.append(col_idx)
+        src_cols.append(col_idx)
+        dst_cols.append(out_idx)
 
     if n_duplicates > 0:
         id_kind = (
@@ -112,7 +122,8 @@ def _resolve_unique_gene_ids(
             else "gene ID(s)"
         )
         warnings.warn(
-            f"Dropped {n_duplicates} duplicate {id_kind} (kept first occurrence).",
+            f"Merged {n_duplicates} duplicate {id_kind} by summing counts across duplicate columns "
+            "(retaining `.var` metadata from first occurrence).",
             UserWarning,
             stacklevel=3,
         )
@@ -126,7 +137,15 @@ def _resolve_unique_gene_ids(
             )
         raise ValueError(f"No valid gene identifiers found in `adata.var_names`{col_hint}.")
 
-    return kept_ids, np.asarray(kept_indices, dtype=np.int64)
+    aggregator: sp.csr_matrix | None = None
+    if n_duplicates > 0:
+        aggregator = sp.csr_matrix(
+            (np.ones(len(src_cols), dtype=np.int32), (src_cols, dst_cols)),
+            shape=(adata.n_vars, len(kept_ids)),
+            dtype=np.int32,
+        )
+
+    return kept_ids, np.asarray(kept_indices, dtype=np.int64), aggregator
 
 
 def prepare_rna_anndata(
@@ -167,12 +186,15 @@ def prepare_rna_anndata(
             than 3 cells / 3 genes remain after filtering.
     """
     raw_csr = _extract_raw_umi_csr(adata, counts_layer=counts_layer)
-    resolved_ids, kept_gene_idx = _resolve_unique_gene_ids(
+    resolved_ids, kept_gene_idx, dedup_aggregator = _resolve_unique_gene_ids(
         adata,
         gene_id_col=gene_id_col,
         require_ensembl_ids=require_ensembl_ids,
     )
-    filtered_csr = raw_csr[:, kept_gene_idx].tocsr()
+    if dedup_aggregator is not None:
+        filtered_csr = (raw_csr @ dedup_aggregator).tocsr()
+    else:
+        filtered_csr = raw_csr[:, kept_gene_idx].tocsr()
     filtered_csr.eliminate_zeros()
 
     # Conditioning cells must contain at least 1 non-zero gene count.

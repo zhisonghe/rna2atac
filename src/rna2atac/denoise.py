@@ -69,12 +69,17 @@ def compute_atac_lsi_embedding(
     tfidf_matrix = term_freq @ sp.diags(inv_doc_freq * 1e4)
     tfidf_matrix.data = np.log1p(np.maximum(tfidf_matrix.data, 0.0))
 
+    max_rank = min(n_cells - 1, tfidf_matrix.shape[1] - 1)
+    if max_rank < 1:
+        raise ValueError(
+            f"Need at least 2 cells and 2 peaks for ATAC LSI embedding, got shape "
+            f"{tfidf_matrix.shape}."
+        )
     n_svd_components = max(
-        2,
+        1,
         min(
             n_components + (1 if drop_first_component else 0),
-            n_cells - 2,
-            tfidf_matrix.shape[1] - 1,
+            max_rank,
         ),
     )
     svd = TruncatedSVD(n_components=n_svd_components, random_state=seed)

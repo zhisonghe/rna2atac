@@ -93,6 +93,42 @@ class SequoiaAccessibilityProtocol(Protocol):
         """Return `(B_peaks, N_cells)` predicted log accessibility rates."""
 
 
+def _model_weights_digest(
+    model: Any,
+    *,
+    tf_names: Sequence[str],
+    tf_mean: Float32Array,
+    tf_std: Float32Array,
+    acc_log_lib_reference: float,
+) -> str:
+    """Compute a content digest covering model weights/parameters and normalization stats."""
+    hasher = hashlib.sha256()
+    hasher.update(type(model).__name__.encode())
+    hasher.update(json.dumps(list(tf_names)).encode())
+    hasher.update(np.ascontiguousarray(tf_mean, dtype=np.float32).tobytes())
+    hasher.update(np.ascontiguousarray(tf_std, dtype=np.float32).tobytes())
+    hasher.update(f"{float(acc_log_lib_reference):.8g}".encode())
+
+    if hasattr(model, "state_dict") and callable(model.state_dict):
+        state = model.state_dict()
+        for key in sorted(state.keys()):
+            hasher.update(str(key).encode())
+            val = _to_numpy_float32(state[key])
+            hasher.update(str(val.shape).encode())
+            hasher.update(np.ascontiguousarray(val).tobytes())
+    else:
+        # Duck-typed / NumPy models: hash all NumPy ndarray and scalar attributes deterministically.
+        for attr_name in sorted(vars(model).keys()):
+            val = getattr(model, attr_name)
+            if isinstance(val, np.ndarray):
+                hasher.update(attr_name.encode())
+                hasher.update(str(val.shape).encode())
+                hasher.update(np.ascontiguousarray(val).tobytes())
+            elif isinstance(val, (int, float, bool, str)):
+                hasher.update(f"{attr_name}={val!r}".encode())
+    return hasher.hexdigest()[:16]
+
+
 @dataclass
 class SequoiaModelBundle:
     """Self-contained bundle of a pretrained Sequoia Part 1 accessibility model and metadata.
@@ -160,6 +196,13 @@ class SequoiaModelBundle:
         )
         covariate_names = list(getattr(joint_model, "covariate_names", []))
 
+        weights_digest = _model_weights_digest(
+            accessibility,
+            tf_names=tf_names,
+            tf_mean=tf_mean,
+            tf_std=tf_std,
+            acc_log_lib_reference=log_lib_ref,
+        )
         fingerprint_payload = {
             "source": "joint_model",
             "options": _json_safe(getattr(joint_model, "options", {})),
@@ -167,6 +210,7 @@ class SequoiaModelBundle:
             "n_covariates": len(covariate_names),
             "seq_len": seq_len,
             "fusion_enabled": bool(getattr(accessibility, "fusion_enabled", True)),
+            "weights_digest": weights_digest,
         }
         fingerprint = hashlib.sha256(
             json.dumps(fingerprint_payload, sort_keys=True).encode()
@@ -296,12 +340,16 @@ def _checkpoint_training_files_exist(spec_kwargs: dict[str, Any]) -> bool:
 
 
 def _checkpoint_fingerprint(ckpt_file: Path, ckpt: dict[str, Any]) -> str:
-    """Build a deterministic cache fingerprint from checkpoint file metadata and model options."""
-    stat = ckpt_file.stat()
+    """Build a deterministic cache fingerprint from checkpoint bytes SHA-256 and model options."""
+    file_hasher = hashlib.sha256()
+    with ckpt_file.open("rb") as fh:
+        while True:
+            chunk = fh.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            file_hasher.update(chunk)
     payload = {
-        "path": str(ckpt_file.resolve()),
-        "size": int(stat.st_size),
-        "mtime_ns": int(stat.st_mtime_ns),
+        "file_sha256": file_hasher.hexdigest()[:24],
         "options": _json_safe(ckpt.get("options", {})),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
@@ -561,7 +609,7 @@ def load_sequoia_peak_embeddings(
         npz_path = Path(embeddings_source)
         if not npz_path.exists():
             raise FileNotFoundError(f"Peak embeddings file not found: {npz_path}")
-        with np.load(npz_path, allow_pickle=True) as npz_data:
+        with np.load(npz_path, allow_pickle=False) as npz_data:
             id_key = "ids" if "ids" in npz_data.files else "peak_names"
             if id_key not in npz_data.files or "embeddings" not in npz_data.files:
                 raise ValueError(
@@ -624,7 +672,7 @@ def load_sequoia_motif_matrix(
     npz_path = Path(motifs_source)
     if not npz_path.exists():
         raise FileNotFoundError(f"Sequoia motif matrix file not found: {npz_path}")
-    with np.load(npz_path, allow_pickle=True) as mnpz:
+    with np.load(npz_path, allow_pickle=False) as mnpz:
         if "peaks" not in mnpz.files or "M" not in mnpz.files:
             raise ValueError(
                 f"Motif archive {npz_path} must contain 'peaks' and 'M'; found {mnpz.files}."
@@ -695,7 +743,14 @@ def _cell_library_sizes(adata: ad.AnnData) -> np.ndarray:
     """Compute full-transcriptome raw library size per cell (matching Sequoia's `_library_sizes`)."""
     obs_df = as_dataframe(adata.obs)
     if "nCount_RNA" in obs_df.columns:
-        return np.asarray(obs_df["nCount_RNA"].to_numpy(), dtype=np.float32)
+        vals = np.asarray(pd.to_numeric(obs_df["nCount_RNA"], errors="coerce"), dtype=np.float32)
+        if np.all(np.isfinite(vals)) and np.all(vals >= 0):
+            return vals
+        warnings.warn(
+            "Non-finite or negative values found in `obs['nCount_RNA']`; recomputing library sizes from `.X`.",
+            UserWarning,
+            stacklevel=2,
+        )
     count_csr = as_csr_matrix(adata.X, dtype=np.float32)
     return np.asarray(count_csr.sum(axis=1), dtype=np.float32).ravel()
 
@@ -930,12 +985,20 @@ class SequoiaATACPredictor(BaseATACPredictor):
                 )
                 if hasattr(self._raw_model, "eval"):
                     self._raw_model.eval()
+                weights_digest = _model_weights_digest(
+                    self._raw_model,
+                    tf_names=resolved_tfs,
+                    tf_mean=tf_mean,
+                    tf_std=tf_std,
+                    acc_log_lib_reference=log_lib_ref,
+                )
                 fingerprint = hashlib.sha256(
                     json.dumps(
                         {
                             "cls": type(self._raw_model).__name__,
                             "tf_names": list(resolved_tfs),
                             "seq_len": self._explicit_seq_len,
+                            "weights_digest": weights_digest,
                         },
                         sort_keys=True,
                     ).encode()
@@ -1050,11 +1113,16 @@ class SequoiaATACPredictor(BaseATACPredictor):
         peaks_df: pd.DataFrame,
         bundle: SequoiaModelBundle,
         *,
+        peak_inputs: np.ndarray | None = None,
+        is_precomputed: bool | None = None,
+        motif_matrix: Float32Array | None = None,
         show_progress: bool = True,
     ) -> Float32Array:
         """Run batched Sequoia Part 1 accessibility inference returning `(N_obs, N_peaks)` rates."""
-        peak_inputs, is_precomputed, _ = self._prepare_peak_features(peaks_df, bundle)
-        motif_matrix = self._prepare_motif_matrix(peaks_df, bundle)
+        if peak_inputs is None or is_precomputed is None:
+            peak_inputs, is_precomputed, _ = self._prepare_peak_features(peaks_df, bundle)
+        if motif_matrix is None:
+            motif_matrix = self._prepare_motif_matrix(peaks_df, bundle)
 
         n_obs = tf_matrix.shape[0]
         n_peaks = len(peaks_df)
@@ -1175,28 +1243,12 @@ class SequoiaATACPredictor(BaseATACPredictor):
         n_peaks = peak_inputs.shape[0]
         needs_motifs = bool(getattr(acc_model, "needs_motifs", False))
 
-        tf_tensor = torch.from_numpy(np.asarray(tf_matrix, dtype=np.float32)).to(model_device)
+        tf_np = np.asarray(tf_matrix, dtype=np.float32)
         tf_mean_t = torch.from_numpy(bundle.tf_mean).to(model_device)
         tf_std_t = torch.from_numpy(bundle.tf_std).to(model_device)
 
         with torch.no_grad():
             cell_input_layer = getattr(acc_model, "cell_input_layer", None)
-            if cell_input_layer is not None:
-                cell_emb_all = cell_input_layer(tf_tensor)
-            else:
-                cell_emb_all = (tf_tensor - tf_mean_t) / tf_std_t
-            if bundle.n_covariates > 0:
-                cov_zeros = torch.zeros(
-                    (n_obs, bundle.n_covariates), dtype=cell_emb_all.dtype, device=model_device
-                )
-                cell_emb_all = torch.cat([cell_emb_all, cov_zeros], dim=1)
-            log_lib_all = torch.full(
-                (n_obs,),
-                float(bundle.acc_log_lib_reference),
-                dtype=torch.float32,
-                device=model_device,
-            )
-
             rates = np.empty((n_obs, n_peaks), dtype=np.float32)
             n_batches = max(1, (n_peaks + self.peak_batch_size - 1) // self.peak_batch_size)
             progress = tqdm(
@@ -1218,12 +1270,30 @@ class SequoiaATACPredictor(BaseATACPredictor):
                     )
                     for cell_start in range(0, n_obs, self.cell_chunk_size):
                         cell_end = min(cell_start + self.cell_chunk_size, n_obs)
+                        tf_chunk = torch.from_numpy(tf_np[cell_start:cell_end]).to(model_device)
+                        if cell_input_layer is not None:
+                            cell_emb_chunk = cell_input_layer(tf_chunk)
+                        else:
+                            cell_emb_chunk = (tf_chunk - tf_mean_t) / tf_std_t
+                        if bundle.n_covariates > 0:
+                            cov_zeros = torch.zeros(
+                                (cell_end - cell_start, bundle.n_covariates),
+                                dtype=cell_emb_chunk.dtype,
+                                device=model_device,
+                            )
+                            cell_emb_chunk = torch.cat([cell_emb_chunk, cov_zeros], dim=1)
+                        log_lib_chunk = torch.full(
+                            (cell_end - cell_start,),
+                            float(bundle.acc_log_lib_reference),
+                            dtype=torch.float32,
+                            device=model_device,
+                        )
                         log_rates = acc_model(
                             None,
-                            cell_emb_batch=cell_emb_all[cell_start:cell_end],
-                            log_lib_batch=log_lib_all[cell_start:cell_end],
+                            cell_emb_batch=cell_emb_chunk,
+                            log_lib_batch=log_lib_chunk,
                             motif_rows=batch_motifs,
-                            tf_batch=tf_tensor[cell_start:cell_end] if needs_motifs else None,
+                            tf_batch=tf_chunk if needs_motifs else None,
                             peak_emb=peak_emb,
                         )
                         rates[cell_start:cell_end, peak_start:peak_end] = (
@@ -1297,6 +1367,8 @@ class SequoiaATACPredictor(BaseATACPredictor):
         bundle: SequoiaModelBundle,
         *,
         mode: str,
+        peak_features_digest: str,
+        motif_digest: str | None,
     ) -> Path | None:
         """Build a content-addressed cache path isolated from AlphaGenome 2 cache files."""
         if self.cache_dir is None:
@@ -1306,7 +1378,7 @@ class SequoiaATACPredictor(BaseATACPredictor):
             for _, row in peaks_df.iterrows()
         ]
         key_payload = {
-            "v": 3,
+            "v": 4,
             "backend": "sequoia",
             "mode": mode,
             "predictor": self.predictor_id,
@@ -1314,10 +1386,30 @@ class SequoiaATACPredictor(BaseATACPredictor):
             "metacell_tf_agg": self.metacell_tf_agg,
             "tf_digest": _array_digest(tf_matrix),
             "peaks_digest": hashlib.sha256(json.dumps(peaks_payload).encode()).hexdigest()[:20],
+            "peak_features_digest": peak_features_digest,
+            "motif_digest": motif_digest or "",
+            "seq_len": bundle.seq_len,
             "standardize_embeddings": self.standardize_embeddings,
         }
         digest = hashlib.sha256(json.dumps(key_payload, sort_keys=True).encode()).hexdigest()[:20]
         return self.cache_dir / f"sequoia_{mode}__{digest}.npz"
+
+    def _load_valid_sequoia_cache(
+        self,
+        cache_path: Path,
+        expected_shape: tuple[int, ...],
+    ) -> Float32Array | None:
+        """Load cached Sequoia predictions if intact and matching `expected_shape`."""
+        try:
+            with np.load(cache_path, allow_pickle=False) as cached:
+                if "scores" not in cached.files:
+                    return None
+                arr = np.asarray(cached["scores"], dtype=np.float32).copy()
+            if arr.shape != expected_shape or not np.all(np.isfinite(arr)):
+                return None
+            return arr
+        except Exception:
+            return None
 
     def predict_metacell_peaks_all_channels(
         self,
@@ -1347,21 +1439,42 @@ class SequoiaATACPredictor(BaseATACPredictor):
             )
 
         tf_matrix = self._compute_metacell_tf_matrix(conditioning_adatas, metacell_names, bundle)
-        cache_path = self._cache_path(tf_matrix, peaks_df, bundle, mode="metacell")
+        peak_inputs, is_precomputed, peak_features_digest = self._prepare_peak_features(
+            peaks_df, bundle
+        )
+        motif_matrix = self._prepare_motif_matrix(peaks_df, bundle)
+        motif_digest = _array_digest(motif_matrix) if motif_matrix is not None else None
+        cache_path = self._cache_path(
+            tf_matrix,
+            peaks_df,
+            bundle,
+            mode="metacell",
+            peak_features_digest=peak_features_digest,
+            motif_digest=motif_digest,
+        )
         meta_path = self._metadata_cache_path()
 
         calls_before = self.api_calls_made
         hits_before = self.cache_hits
 
-        if cache_path is not None and cache_path.exists():
-            with np.load(cache_path) as cached:
-                all_scores = np.asarray(cached["scores"], dtype=np.float32).copy()
+        cached_scores = (
+            self._load_valid_sequoia_cache(cache_path, (n_metacells, n_peaks, 1))
+            if cache_path is not None and cache_path.exists()
+            else None
+        )
+        if cached_scores is not None:
+            all_scores = cached_scores
             self.cache_hits += 1
         else:
+            if cache_path is not None and cache_path.exists():
+                cache_path.unlink(missing_ok=True)
             rates = self._score_matrix(
                 tf_matrix=tf_matrix,
                 peaks_df=peaks_df,
                 bundle=bundle,
+                peak_inputs=peak_inputs,
+                is_precomputed=is_precomputed,
+                motif_matrix=motif_matrix,
                 show_progress=show_progress,
             )
             all_scores = rates[:, :, None]
@@ -1432,16 +1545,37 @@ class SequoiaATACPredictor(BaseATACPredictor):
                 include_self=True,
             )
 
-        cache_path = self._cache_path(tf_matrix, peaks_df, bundle, mode="single_cell")
-        if cache_path is not None and cache_path.exists():
-            with np.load(cache_path) as cached:
-                rates = np.asarray(cached["scores"], dtype=np.float32).copy()
+        peak_inputs, is_precomputed, peak_features_digest = self._prepare_peak_features(
+            peaks_df, bundle
+        )
+        motif_matrix = self._prepare_motif_matrix(peaks_df, bundle)
+        motif_digest = _array_digest(motif_matrix) if motif_matrix is not None else None
+        cache_path = self._cache_path(
+            tf_matrix,
+            peaks_df,
+            bundle,
+            mode="single_cell",
+            peak_features_digest=peak_features_digest,
+            motif_digest=motif_digest,
+        )
+        cached_rates = (
+            self._load_valid_sequoia_cache(cache_path, (rna_adata.n_obs, len(peaks_df)))
+            if cache_path is not None and cache_path.exists()
+            else None
+        )
+        if cached_rates is not None:
+            rates = cached_rates
             self.cache_hits += 1
         else:
+            if cache_path is not None and cache_path.exists():
+                cache_path.unlink(missing_ok=True)
             rates = self._score_matrix(
                 tf_matrix=tf_matrix,
                 peaks_df=peaks_df,
                 bundle=bundle,
+                peak_inputs=peak_inputs,
+                is_precomputed=is_precomputed,
+                motif_matrix=motif_matrix,
                 show_progress=show_progress,
             )
             self.api_calls_made += 1

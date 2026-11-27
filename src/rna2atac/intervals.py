@@ -41,6 +41,12 @@ GRCH38_CHROM_LENGTHS: dict[str, int] = {
     "chrY": 57_227_415,
 }
 
+# Mitochondrial contig lengths (rejected by 16kb-1Mb window packing rather than silently unclamped).
+_GRCH38_MITO_LENGTHS: dict[str, int] = {
+    "chrM": 16_569,
+    "MT": 16_569,
+}
+
 SUPPORTED_WINDOW_LENGTHS: tuple[int, ...] = tuple(
     sorted(dna_client.SUPPORTED_SEQUENCE_LENGTHS.values())
 )
@@ -83,7 +89,9 @@ def _empty_peaks_dataframe() -> pd.DataFrame:
     )
 
 
-def _validate_and_deduplicate_peaks(peaks_df: pd.DataFrame) -> pd.DataFrame:
+def _validate_and_deduplicate_peaks(
+    peaks_df: pd.DataFrame, *, deduplicate: bool = True
+) -> pd.DataFrame:
     """Ensure valid 0-based half-open intervals (`0 <= start < end`) and unique `peak_id`s."""
     if len(peaks_df) == 0:
         return peaks_df.reset_index(drop=True)
@@ -95,7 +103,7 @@ def _validate_and_deduplicate_peaks(peaks_df: pd.DataFrame) -> pd.DataFrame:
     if np.any(ends <= starts):
         raise ValueError("Peak `end` coordinates must be strictly greater than `start`.")
 
-    if peaks_df["peak_id"].duplicated().any():
+    if deduplicate and peaks_df["peak_id"].duplicated().any():
         n_duplicates = int(peaks_df["peak_id"].duplicated().sum())
         warnings.warn(
             f"Detected {n_duplicates} duplicate peak_id entries; deduplicating by keeping first occurrence.",
@@ -107,14 +115,20 @@ def _validate_and_deduplicate_peaks(peaks_df: pd.DataFrame) -> pd.DataFrame:
     return peaks_df.reset_index(drop=True)
 
 
-def parse_peaks(peaks: pd.DataFrame | Sequence[str] | Path | str) -> pd.DataFrame:
+def parse_peaks(
+    peaks: pd.DataFrame | Sequence[str] | Path | str,
+    *,
+    deduplicate: bool = True,
+) -> pd.DataFrame:
     """Parse target peaks into a standardized DataFrame (`peak_id`, `chrom`, `start`, `end`).
 
     Args:
         peaks: One of:
             - A `DataFrame` with `chrom` (or `chr`/`chromosome`), `start`, and `end` columns.
             - A path to a BED/TSV file (skips `#` comments and UCSC `track`/`browser` headers).
-            - A sequence of coordinate strings (`"chr1:1000-1500"` or `"chr1-1000-1500"`).
+            - A single coordinate string (`"chr1:1000-1500"`) or sequence of coordinate strings
+              (`"chr1:1000-1500"`, `"chr1-1000-1500"`, or `"chr1_1000_1500"`).
+        deduplicate: Drop duplicate `peak_id` entries keeping first occurrence (default `True`).
 
     Returns:
         Validated `DataFrame` with at least `peak_id`, `chrom`, `start`, `end` columns.
@@ -122,6 +136,11 @@ def parse_peaks(peaks: pd.DataFrame | Sequence[str] | Path | str) -> pd.DataFram
     Raises:
         ValueError: If columns are missing, strings cannot be parsed, or coordinates are invalid.
     """
+    if isinstance(peaks, str) and _PEAK_COORD_PATTERN.match(peaks.strip()):
+        bed_candidate = Path(peaks)
+        if not bed_candidate.exists():
+            peaks = [peaks]
+
     if isinstance(peaks, (str, Path)):
         bed_path = Path(peaks)
         data_lines: list[str] = []
@@ -191,7 +210,7 @@ def parse_peaks(peaks: pd.DataFrame | Sequence[str] | Path | str) -> pd.DataFram
                     standardized["chrom"], standardized["start"], standardized["end"], strict=True
                 )
             ]
-        return _validate_and_deduplicate_peaks(standardized)
+        return _validate_and_deduplicate_peaks(standardized, deduplicate=deduplicate)
 
     peak_strings = list(peaks)
     if not peak_strings:
@@ -215,12 +234,14 @@ def parse_peaks(peaks: pd.DataFrame | Sequence[str] | Path | str) -> pd.DataFram
         parsed_rows.append(
             {"peak_id": f"{chrom}:{start}-{end}", "chrom": chrom, "start": start, "end": end}
         )
-    return _validate_and_deduplicate_peaks(pd.DataFrame(parsed_rows))
+    return _validate_and_deduplicate_peaks(pd.DataFrame(parsed_rows), deduplicate=deduplicate)
 
 
 def _clamp_window_to_chrom(chrom: str, desired_start: int, window_length: int) -> tuple[int, int]:
     """Clamp a fixed-width genomic window to valid `[0, chrom_length]` GRCh38 bounds."""
     chrom_length = GRCH38_CHROM_LENGTHS.get(chrom)
+    if chrom_length is None:
+        chrom_length = _GRCH38_MITO_LENGTHS.get(chrom)
     if chrom_length is not None and chrom_length < window_length:
         raise ValueError(
             f"Chromosome {chrom!r} length ({chrom_length}) is smaller than window_length={window_length}."
@@ -274,7 +295,8 @@ def pack_peaks_into_intervals(
         raise ValueError("All peaks must satisfy 0 <= start < end.")
 
     for chrom_name, chrom_group in working_df.groupby("chrom", sort=False):
-        chrom_len = GRCH38_CHROM_LENGTHS.get(str(chrom_name))
+        chrom_str = str(chrom_name)
+        chrom_len = GRCH38_CHROM_LENGTHS.get(chrom_str, _GRCH38_MITO_LENGTHS.get(chrom_str))
         if chrom_len is not None and int(chrom_group["end"].max()) > chrom_len:
             raise ValueError(
                 f"Peak on {chrom_name!r} has end={int(chrom_group['end'].max())} "

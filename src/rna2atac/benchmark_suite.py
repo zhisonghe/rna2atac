@@ -79,6 +79,7 @@ class BenchmarkConfig:
     sample_key: str | None = None
     cell_type_key: str | None = "cell_type"
     auto_cluster_single_sample: bool = False
+    auto_cluster_modality: Literal["joint", "rna", "atac"] = "joint"
     auto_cluster_resolution: float = 0.6
     rna_mod_key: str | None = None
     atac_mod_key: str | None = None
@@ -225,8 +226,8 @@ class MultiomeBenchmarkResult:
                 emb_payload[f"{method_name}__rna"] = res.emb_rna.astype(np.float32)
                 emb_payload[f"{method_name}__atac"] = res.emb_atac.astype(np.float32)
             first_res = next(iter(self.setup2_results.values()))
-            emb_payload["rna_cell_names"] = np.asarray(first_res.rna_cell_names, dtype=object)
-            emb_payload["atac_cell_names"] = np.asarray(first_res.atac_cell_names, dtype=object)
+            emb_payload["rna_cell_names"] = np.asarray(first_res.rna_cell_names, dtype=str)
+            emb_payload["atac_cell_names"] = np.asarray(first_res.atac_cell_names, dtype=str)
             if self.rna_obs_eval is not None and self.atac_obs_eval is not None:
                 active_ct_key = self.metadata.get("active_cell_type_key", self.config.cell_type_key)
                 for key_name, col_key in (
@@ -240,33 +241,50 @@ class MultiomeBenchmarkResult:
                     ):
                         emb_payload[f"rna_{key_name}"] = (
                             self.rna_obs_eval.loc[first_res.rna_cell_names, col_key]
+                            .astype(object)
+                            .fillna("")
                             .astype(str)
-                            .to_numpy(dtype=object)
+                            .to_numpy(dtype=str)
                         )
                         emb_payload[f"atac_{key_name}"] = (
                             self.atac_obs_eval.loc[first_res.atac_cell_names, col_key]
+                            .astype(object)
+                            .fillna("")
                             .astype(str)
-                            .to_numpy(dtype=object)
+                            .to_numpy(dtype=str)
                         )
             np.savez_compressed(out / "setup2_embeddings.npz", **emb_payload)
+
+        def _write_metadata_json() -> None:
+            meta_out = {
+                "samples": self.samples,
+                "metadata": self.metadata,
+                "html_report": str(self.html_report_path)
+                if self.html_report_path is not None
+                else None,
+                "config": {
+                    k: str(v) if isinstance(v, Path) else v for k, v in asdict(self.config).items()
+                },
+            }
+            (out / "metadata.json").write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
+
+        # Always persist metadata.json BEFORE HTML rendering so a plotting error never loses data.
+        _write_metadata_json()
 
         should_render_html = (
             self.config.generate_html_report if generate_html is None else generate_html
         )
         if should_render_html and not self.metadata.get("dry_run", False):
-            self.generate_html_report(out / "benchmark_report.html")
-
-        meta_out = {
-            "samples": self.samples,
-            "metadata": self.metadata,
-            "html_report": str(self.html_report_path)
-            if self.html_report_path is not None
-            else None,
-            "config": {
-                k: str(v) if isinstance(v, Path) else v for k, v in asdict(self.config).items()
-            },
-        }
-        (out / "metadata.json").write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
+            try:
+                self.generate_html_report(out / "benchmark_report.html")
+                _write_metadata_json()
+            except Exception as exc:
+                warnings.warn(
+                    f"HTML report generation failed ({type(exc).__name__}: {exc}); "
+                    f"all CSV tables, embeddings, and metadata.json were preserved in {out}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         return out
 
 
@@ -333,6 +351,70 @@ def _propagate_mudata_obs_column(
             atac.obs[col] = values
 
 
+def _normalize_chrom_name(raw_chrom: str) -> str:
+    """Normalize Ensembl-style chromosome names (`1..22`, `X`, `Y`) to UCSC (`chr1..chrY`)."""
+    chrom = str(raw_chrom).strip()
+    if chrom in GRCH38_CHROM_LENGTHS:
+        return chrom
+    if f"chr{chrom}" in GRCH38_CHROM_LENGTHS:
+        return f"chr{chrom}"
+    return chrom
+
+
+def _validate_atac_counts(atac: ad.AnnData) -> None:
+    """Validate that `atac.X` contains non-negative counts; warn if non-integer floats appear."""
+    csr = as_csr_matrix(atac.X)
+    if csr.nnz == 0:
+        return
+    if not np.all(np.isfinite(csr.data)):
+        raise ValueError("ATAC `.X` contains NaN or infinite values.")
+    if np.any(csr.data < 0):
+        raise ValueError(
+            "ATAC `.X` contains negative values; pass raw fragment/peak counts or specify "
+            "`atac_counts_layer`."
+        )
+    if not np.issubdtype(csr.dtype, np.integer) and not np.allclose(
+        csr.data, np.round(csr.data), atol=1e-4
+    ):
+        warnings.warn(
+            "ATAC `.X` contains non-integer floating-point values (possibly pre-normalized or "
+            "TF-IDF transformed). Pass raw peak counts via `atac_counts_layer` for unbiased "
+            "LSI/wKNN/GeneActivity benchmarking.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+def _validate_optional_integration_deps(cfg: BenchmarkConfig) -> None:
+    """Fail fast before paid API calls if enabled integration backends are not installed."""
+    missing: list[str] = []
+    checks: list[tuple[bool, str, str]] = [
+        (True, "harmonypy", "Harmony integration"),
+        (
+            cfg.include_snapatac2,
+            "snapatac2",
+            "SnapATAC2 spectral embedding (`include_snapatac2=True`)",
+        ),
+        (cfg.include_ot, "ot", "POT Sinkhorn OT (`include_ot=True`)"),
+        (cfg.include_glue, "scglue", "GLUE (`include_glue=True`)"),
+        (cfg.include_glue, "networkx", "GLUE guidance graph (`include_glue=True`)"),
+        (cfg.include_glue, "torch", "GLUE PyTorch backend (`include_glue=True`)"),
+    ]
+    for enabled, mod_name, desc in checks:
+        if not enabled:
+            continue
+        try:
+            importlib.import_module(mod_name)
+        except ImportError:
+            missing.append(f"`{mod_name}` ({desc})")
+    if missing:
+        raise ImportError(
+            "Missing optional benchmark integration package(s) before starting predictions: "
+            + ", ".join(missing)
+            + ". Install with `uv sync --extra integration` or disable the corresponding option."
+        )
+
+
 def _load_gene_intervals_from_annotation(
     annotation_path: Path,
 ) -> tuple[dict[str, str], dict[str, str]]:
@@ -349,7 +431,7 @@ def _load_gene_intervals_from_annotation(
                 parts = line.rstrip("\n").split("\t")
                 if len(parts) < 9 or parts[2] != "gene":
                     continue
-                chrom = parts[0]
+                chrom = _normalize_chrom_name(parts[0])
                 if chrom not in GRCH38_CHROM_LENGTHS:
                     continue
                 start_0 = max(0, int(parts[3]) - 1)
@@ -381,7 +463,7 @@ def _load_gene_intervals_from_annotation(
     sym_c = lower_cols.get("gene_symbol") or lower_cols.get("gene_name") or lower_cols.get("symbol")
 
     for _, row in df.iterrows():
-        chrom = str(row[chrom_c])
+        chrom = _normalize_chrom_name(str(row[chrom_c]))
         if chrom not in GRCH38_CHROM_LENGTHS:
             continue
         iv = f"{chrom}:{int(row[start_c])}-{int(row[end_c])}"
@@ -450,7 +532,9 @@ def _ensure_rna_gene_intervals(
     end_c = lower_cols.get("end")
     if chrom_c is not None and start_c is not None and end_c is not None:
         intervals = [
-            f"{c}:{int(s)}-{int(e)}" if pd.notna(c) and pd.notna(s) and pd.notna(e) else ""
+            f"{_normalize_chrom_name(str(c))}:{int(s)}-{int(e)}"
+            if pd.notna(c) and pd.notna(s) and pd.notna(e)
+            else ""
             for c, s, e in zip(rna_var[chrom_c], rna_var[start_c], rna_var[end_c], strict=True)
         ]
         rna.var["interval"] = intervals
@@ -593,6 +677,7 @@ def load_multiome_input(
             elif col in atac_out.obs.columns and col not in rna_out.obs.columns:
                 rna_out.obs[col] = atac_out.obs[col].to_numpy()
 
+    _validate_atac_counts(atac_out)
     atac_out = _ensure_atac_coordinates(atac_out)
     rna_out = _ensure_rna_gene_intervals(
         rna_out, gene_id_col=gene_id_col, gene_annotation_path=gene_annotation_path
@@ -853,7 +938,7 @@ def _aggregate_setup1_tables(per_sample_df: pd.DataFrame) -> pd.DataFrame:
         for col in numeric_cols:
             vals = pd.to_numeric(sub[col], errors="coerce").dropna()
             row[f"{col}_mean"] = float(vals.mean()) if len(vals) > 0 else float("nan")
-            row[f"{col}_std"] = float(vals.std(ddof=1)) if len(vals) > 1 else 0.0
+            row[f"{col}_std"] = float(vals.std(ddof=1)) if len(vals) > 1 else float("nan")
         rows.append(row)
     return pd.DataFrame(rows).set_index("method")
 
@@ -862,35 +947,37 @@ def _cluster_paired_multiome_labels(
     rna: ad.AnnData,
     atac: ad.AnnData,
     *,
+    modality: Literal["joint", "rna", "atac"] = "joint",
     resolution: float = 0.6,
     n_components: int = 20,
     seed: int = 42,
 ) -> np.ndarray:
-    """Cluster a single-sample paired multiome via joint L2-normalized `[RNA PCA | ATAC LSI]`.
+    """Cluster a single-sample paired multiome via joint `[RNA PCA | ATAC LSI]`, RNA-only, or ATAC-only."""
+    emb_parts: list[np.ndarray] = []
+    if modality in ("joint", "rna"):
+        rna_tmp = rna.copy()
+        rna_tmp.X = as_csr_matrix(rna_tmp.X, dtype=np.float32)
+        sc.pp.normalize_total(rna_tmp, target_sum=1e4)
+        sc.pp.log1p(rna_tmp)
+        n_hvg = min(2000, rna_tmp.n_vars)
+        if n_hvg < rna_tmp.n_vars and rna_tmp.n_obs >= 20:
+            sc.pp.highly_variable_genes(rna_tmp, n_top_genes=n_hvg, flavor="seurat", subset=True)
+        n_pcs = max(2, min(n_components, rna_tmp.n_obs - 2, rna_tmp.n_vars - 2))
+        sc.tl.pca(rna_tmp, n_comps=n_pcs, random_state=seed)
+        emb_parts.append(l2_normalize_rows(np.asarray(rna_tmp.obsm["X_pca"], dtype=np.float64)))
 
-    Uses equal weight across RNA and ATAC so generated pseudo-cell-type labels reflect joint
-    multimodal cell states rather than either modality alone.
-    """
-    rna_tmp = rna.copy()
-    rna_tmp.X = as_csr_matrix(rna_tmp.X, dtype=np.float32)
-    sc.pp.normalize_total(rna_tmp, target_sum=1e4)
-    sc.pp.log1p(rna_tmp)
-    n_hvg = min(2000, rna_tmp.n_vars)
-    if n_hvg < rna_tmp.n_vars and rna_tmp.n_obs >= 20:
-        sc.pp.highly_variable_genes(rna_tmp, n_top_genes=n_hvg, flavor="seurat", subset=True)
-    n_pcs = max(2, min(n_components, rna_tmp.n_obs - 2, rna_tmp.n_vars - 2))
-    sc.tl.pca(rna_tmp, n_comps=n_pcs, random_state=seed)
-    rna_pca = l2_normalize_rows(np.asarray(rna_tmp.obsm["X_pca"], dtype=np.float64))
-
-    atac_lsi = l2_normalize_rows(
-        compute_atac_lsi_embedding(
-            atac,
-            n_components=max(2, min(n_components, atac.n_obs - 2, atac.n_vars - 2)),
-            drop_first_component=True,
-            seed=seed,
+    if modality in ("joint", "atac"):
+        atac_lsi = l2_normalize_rows(
+            compute_atac_lsi_embedding(
+                atac,
+                n_components=max(2, min(n_components, atac.n_obs - 2, atac.n_vars - 2)),
+                drop_first_component=True,
+                seed=seed,
+            )
         )
-    )
-    joint_emb = l2_normalize_rows(np.hstack([rna_pca, atac_lsi]))
+        emb_parts.append(atac_lsi)
+
+    joint_emb = l2_normalize_rows(np.hstack(emb_parts)) if len(emb_parts) > 1 else emb_parts[0]
 
     holder = ad.AnnData(X=np.zeros((rna.n_obs, 1), dtype=np.float32))
     holder.obsm["X_multiome"] = joint_emb
@@ -967,6 +1054,10 @@ def run_multiome_benchmark(
     t_total = time.perf_counter()
     cfg = config if config is not None else BenchmarkConfig()
 
+    # Validate optional integration packages upfront before paying any API calls.
+    if not cfg.dry_run:
+        _validate_optional_integration_deps(cfg)
+
     rna_full, atac_full = load_multiome_input(
         data,
         atac,
@@ -997,11 +1088,14 @@ def run_multiome_benchmark(
     # Resolve cell-type labels cleanly without throwing if absent.
     active_cell_type_key: str | None = None
     cell_type_source = "none"
-    has_provided_ct = (
-        cfg.cell_type_key is not None
-        and cfg.cell_type_key in obs_df.columns
-        and obs_df[cfg.cell_type_key].dropna().astype(str).nunique() >= 2
-    )
+    has_provided_ct = False
+    if cfg.cell_type_key is not None and cfg.cell_type_key in obs_df.columns:
+        non_null_ct = [
+            str(v).strip()
+            for v in obs_df[cfg.cell_type_key].dropna().tolist()
+            if str(v).strip().lower() not in {"", "nan", "none", "<na>", "na", "null"}
+        ]
+        has_provided_ct = len(set(non_null_ct)) >= 2
     if has_provided_ct:
         active_cell_type_key = cfg.cell_type_key
         cell_type_source = "provided"
@@ -1010,6 +1104,7 @@ def run_multiome_benchmark(
             auto_labels = _cluster_paired_multiome_labels(
                 rna_full,
                 atac_full,
+                modality=cfg.auto_cluster_modality,
                 resolution=cfg.auto_cluster_resolution,
                 n_components=cfg.n_components,
                 seed=cfg.seed,
@@ -1023,8 +1118,8 @@ def run_multiome_benchmark(
                 warnings.warn(
                     f"No cell-type labels found (cell_type_key={cfg.cell_type_key!r}); "
                     f"generated {n_auto_clusters} joint RNA+ATAC multiome Leiden clusters "
-                    f"(resolution={cfg.auto_cluster_resolution}) as proxy labels for this "
-                    "single-sample dataset.",
+                    f"(modality={cfg.auto_cluster_modality}, resolution={cfg.auto_cluster_resolution}) "
+                    "as proxy labels for this single-sample dataset.",
                     UserWarning,
                     stacklevel=2,
                 )
@@ -1156,6 +1251,48 @@ def run_multiome_benchmark(
                     pred_s_res.pred_atac,
                     mapped_s[:, selected_ids].copy(),
                 )
+
+    # Optional Track (planned BEFORE dry_run return so budget_table includes open_ccre calls).
+    open_pred_res: PerSamplePredictionResult | None = None
+    if cfg.run_open_ccre_recovery:
+        all_ccres = (
+            ccres_df
+            if ccres_df is not None
+            else load_encode_ccres(
+                version=cfg.encode_ccre_version,
+                data_dir=cfg.encode_ccre_dir,
+                ccre_classes=None,
+            )
+        )
+        unbiased_df = select_unbiased_ccres(
+            all_ccres,
+            chroms=cfg.open_ccre_chroms,
+            max_windows=cfg.open_ccre_max_windows,
+            seed=cfg.seed,
+        )
+        open_pred_res = predict_per_sample(
+            rna_full,
+            unbiased_df,
+            sample_key=active_sample_key,
+            gene_id_col=cfg.gene_id_col,
+            protocol=cfg.protocol,
+            target_k_per_sample=cfg.target_k_per_sample,
+            cells_per_metacell=cfg.cells_per_metacell,
+            min_k_per_sample=cfg.min_k_per_sample,
+            max_k_per_sample=cfg.max_k_per_sample,
+            min_cells_per_metacell=cfg.min_cells_per_metacell,
+            sampling=cfg.sampling,
+            weight_method=cfg.weight_method,
+            top_m=cfg.top_m,
+            cache_dir=cfg.cache_dir,
+            predictor=predictor,
+            max_workers=cfg.max_workers,
+            dry_run=cfg.dry_run,
+            seed=cfg.seed,
+        )
+        b_open = open_pred_res.budget_table.copy()
+        b_open.insert(0, "scope", "open_ccre")
+        budget_frames.append(b_open)
 
     budget_table = pd.concat(budget_frames, ignore_index=True) if budget_frames else pd.DataFrame()
 
@@ -1340,45 +1477,10 @@ def run_multiome_benchmark(
     # OPTIONAL TRACK: Unbiased open-vs-closed ENCODE cCRE peak recovery
     # =========================================================================
     open_recovery: OpenCCRERecoveryResult | None = None
-    if cfg.run_open_ccre_recovery:
-        all_ccres = (
-            ccres_df
-            if ccres_df is not None
-            else load_encode_ccres(
-                version=cfg.encode_ccre_version,
-                data_dir=cfg.encode_ccre_dir,
-                ccre_classes=None,
-            )
-        )
-        unbiased_df = select_unbiased_ccres(
-            all_ccres,
-            chroms=cfg.open_ccre_chroms,
-            max_windows=cfg.open_ccre_max_windows,
-            seed=cfg.seed,
-        )
-        open_pred = predict_per_sample(
-            rna_full,
-            unbiased_df,
-            sample_key=active_sample_key,
-            gene_id_col=cfg.gene_id_col,
-            protocol=cfg.protocol,
-            target_k_per_sample=cfg.target_k_per_sample,
-            cells_per_metacell=cfg.cells_per_metacell,
-            min_k_per_sample=cfg.min_k_per_sample,
-            max_k_per_sample=cfg.max_k_per_sample,
-            min_cells_per_metacell=cfg.min_cells_per_metacell,
-            sampling=cfg.sampling,
-            weight_method=cfg.weight_method,
-            top_m=cfg.top_m,
-            cache_dir=cfg.cache_dir,
-            predictor=predictor,
-            max_workers=cfg.max_workers,
-            dry_run=False,
-            seed=cfg.seed,
-        )
-        assert open_pred.pred_atac is not None
+    if cfg.run_open_ccre_recovery and open_pred_res is not None:
+        assert open_pred_res.pred_atac is not None
         open_recovery = evaluate_open_ccre_recovery(
-            open_pred.pred_atac,
+            open_pred_res.pred_atac,
             atac_full,
             min_overlap_bp=cfg.min_overlap_bp,
             cell_type_key=active_cell_type_key or "__no_cell_type__",

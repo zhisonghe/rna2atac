@@ -88,6 +88,28 @@ class DisjointIntegrationResult:
     metrics: dict[str, float]
 
 
+_MISSING_LABEL_TOKENS: frozenset[str] = frozenset({"", "nan", "none", "<na>", "na", "null"})
+
+
+def _valid_cell_type_mask(raw_labels: np.ndarray | pd.Series) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(valid_mask, cleaned_str_labels)` excluding `NaN`/`None`/empty placeholders."""
+    arr = np.asarray(raw_labels, dtype=object)
+    valid = np.ones(len(arr), dtype=bool)
+    cleaned = np.empty(len(arr), dtype=object)
+    for i, val in enumerate(arr):
+        if pd.isna(val):
+            valid[i] = False
+            cleaned[i] = ""
+        else:
+            s = str(val).strip()
+            if s.lower() in _MISSING_LABEL_TOKENS:
+                valid[i] = False
+                cleaned[i] = ""
+            else:
+                cleaned[i] = s
+    return valid, cleaned.astype(str)
+
+
 def _split_indices_single_group(
     n_total: int,
     *,
@@ -95,16 +117,43 @@ def _split_indices_single_group(
     stratify_labels: np.ndarray | None,
     seed: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Split indices `0..n_total-1` into `(rna_idx, atac_idx)` with optional stratification."""
-    if stratify_labels is not None:
-        _, counts = np.unique(stratify_labels, return_counts=True)
-        if len(counts) >= 2 and np.all(counts >= 2):
-            splitter = StratifiedShuffleSplit(
-                n_splits=1, test_size=atac_fraction, random_state=seed
-            )
-            rna_idx, atac_idx = next(splitter.split(np.zeros(n_total), stratify_labels))
-            return np.sort(rna_idx), np.sort(atac_idx)
+    """Split indices `0..n_total-1` into `(rna_idx, atac_idx)` with partial-singleton stratification."""
     rng = np.random.default_rng(seed)
+    if stratify_labels is not None:
+        valid_mask, clean_labels = _valid_cell_type_mask(stratify_labels)
+        valid_pos = np.flatnonzero(valid_mask)
+        if valid_pos.size >= 4:
+            vals, counts = np.unique(clean_labels[valid_pos], return_counts=True)
+            multi_classes = set(vals[counts >= 2].tolist())
+            if len(multi_classes) >= 2:
+                strat_mask = np.zeros(n_total, dtype=bool)
+                strat_mask[valid_pos] = np.isin(clean_labels[valid_pos], list(multi_classes))
+                strat_pos = np.flatnonzero(strat_mask)
+                rem_pos = np.flatnonzero(~strat_mask)
+
+                splitter = StratifiedShuffleSplit(
+                    n_splits=1, test_size=atac_fraction, random_state=seed
+                )
+                r_sub, a_sub = next(
+                    splitter.split(np.zeros(strat_pos.size), clean_labels[strat_pos])
+                )
+                rna_parts = [strat_pos[r_sub]]
+                atac_parts = [strat_pos[a_sub]]
+
+                if rem_pos.size > 0:
+                    warnings.warn(
+                        f"{rem_pos.size} cell(s) have singleton or missing stratification labels; "
+                        "assigning those randomly while keeping remaining classes stratified.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+                    rem_perm = rng.permutation(rem_pos)
+                    n_rem_atac = int(round(rem_pos.size * atac_fraction))
+                    atac_parts.append(rem_perm[:n_rem_atac])
+                    rna_parts.append(rem_perm[n_rem_atac:])
+
+                return np.sort(np.concatenate(rna_parts)), np.sort(np.concatenate(atac_parts))
+
     perm = rng.permutation(n_total)
     n_atac = max(2, min(n_total - 2, int(round(n_total * atac_fraction))))
     return np.sort(perm[n_atac:]), np.sort(perm[:n_atac])
@@ -150,7 +199,7 @@ def split_multiome_disjoint(
 
     obs_df = as_dataframe(rna_aligned.obs)
     strat_all = (
-        obs_df[stratify_key].astype(str).to_numpy()
+        obs_df[stratify_key].to_numpy(dtype=object)
         if stratify_key is not None and stratify_key in obs_df.columns
         else None
     )
@@ -163,10 +212,10 @@ def split_multiome_disjoint(
             atac_parts: list[np.ndarray] = []
             for s_idx, sample_name in enumerate(unique_samples):
                 local_pos = np.flatnonzero(sample_vals == sample_name)
-                if local_pos.size < 4:
+                if local_pos.size < 6:
                     raise ValueError(
                         f"Sample {sample_name!r} has only {local_pos.size} paired cells "
-                        "(need >= 4 to split into disjoint RNA and ATAC halves)."
+                        "(need >= 6 to split into disjoint RNA and ATAC halves with >= 3 cells each)."
                     )
                 local_strat = strat_all[local_pos] if strat_all is not None else None
                 loc_r, loc_a = _split_indices_single_group(
@@ -449,18 +498,32 @@ def evaluate_disjoint_integration(
             )
             metrics["n_batches"] = float(n_batches)
 
-    # Label-free withheld-modality imputation accuracy (zero circularity with cell-type labels).
+    # Label-free withheld-modality imputation accuracy (zero circularity with cell-type labels),
+    # paired with a fixed-seed random-kNN baseline so raw cosine and gain-over-random are explicit.
     k_imp = min(k_transfer, n_rna, n_atac)
+    rng_null = np.random.default_rng(seed)
     if gt_atac_a is not None and gt_atac_b is not None:
         nn_atac = NearestNeighbors(n_neighbors=k_imp, metric="cosine").fit(z_atac)
         _, nbrs_b = nn_atac.kneighbors(z_rna)
         pred_atac_a = l2_normalize_rows(gt_atac_b[nbrs_b].mean(axis=1))
-        metrics["withheld_atac_lsi_cos"] = float(np.mean(np.sum(pred_atac_a * gt_atac_a, axis=1)))
+        obs_atac_cos = float(np.mean(np.sum(pred_atac_a * gt_atac_a, axis=1)))
+        rand_nbrs_b = rng_null.integers(0, n_atac, size=(n_rna, k_imp))
+        rand_atac_a = l2_normalize_rows(gt_atac_b[rand_nbrs_b].mean(axis=1))
+        rand_atac_cos = float(np.mean(np.sum(rand_atac_a * gt_atac_a, axis=1)))
+        metrics["withheld_atac_lsi_cos"] = obs_atac_cos
+        metrics["withheld_atac_lsi_cos_random"] = rand_atac_cos
+        metrics["withheld_atac_lsi_cos_gain"] = obs_atac_cos - rand_atac_cos
     if gt_rna_a is not None and gt_rna_b is not None:
         nn_rna = NearestNeighbors(n_neighbors=k_imp, metric="cosine").fit(z_rna)
         _, nbrs_a = nn_rna.kneighbors(z_atac)
         pred_rna_b = l2_normalize_rows(gt_rna_a[nbrs_a].mean(axis=1))
-        metrics["withheld_rna_pca_cos"] = float(np.mean(np.sum(pred_rna_b * gt_rna_b, axis=1)))
+        obs_rna_cos = float(np.mean(np.sum(pred_rna_b * gt_rna_b, axis=1)))
+        rand_nbrs_a = rng_null.integers(0, n_rna, size=(n_atac, k_imp))
+        rand_rna_b = l2_normalize_rows(gt_rna_a[rand_nbrs_a].mean(axis=1))
+        rand_rna_cos = float(np.mean(np.sum(rand_rna_b * gt_rna_b, axis=1)))
+        metrics["withheld_rna_pca_cos"] = obs_rna_cos
+        metrics["withheld_rna_pca_cos_random"] = rand_rna_cos
+        metrics["withheld_rna_pca_cos_gain"] = obs_rna_cos - rand_rna_cos
 
     bio_components: list[float] = []
     mix_components: list[float] = [metrics["ilisi_norm"]]
@@ -469,39 +532,49 @@ def evaluate_disjoint_integration(
     )
 
     if rna_cell_types is not None and atac_cell_types is not None:
-        ct_rna = np.asarray(rna_cell_types, dtype=str)
-        ct_atac = np.asarray(atac_cell_types, dtype=str)
+        valid_r, ct_rna_clean = _valid_cell_type_mask(rna_cell_types)
+        valid_a, ct_atac_clean = _valid_cell_type_mask(atac_cell_types)
+        ct_rna = ct_rna_clean[valid_r]
+        ct_atac = ct_atac_clean[valid_a]
+        valid_joint = np.concatenate([valid_r, valid_a])
         all_cts = np.concatenate([ct_rna, ct_atac])
         n_classes = len(np.unique(all_cts))
 
-        k_cls = min(k_transfer, n_rna, n_atac)
-        clf_r2a = KNeighborsClassifier(n_neighbors=k_cls, metric="cosine").fit(z_rna, ct_rna)
-        pred_atac_ct = clf_r2a.predict(z_atac)
-        acc_r2a = float(accuracy_score(ct_atac, pred_atac_ct))
-        f1_r2a = float(f1_score(ct_atac, pred_atac_ct, average="macro", zero_division=0))
+        if len(ct_rna) >= 2 and len(ct_atac) >= 2 and n_classes >= 2:
+            z_rna_v = z_rna[valid_r]
+            z_atac_v = z_atac[valid_a]
+            joint_emb_v = joint_emb[valid_joint]
+            modality_labels_v = modality_labels[valid_joint]
+            k_cls = min(k_transfer, len(ct_rna), len(ct_atac))
+            clf_r2a = KNeighborsClassifier(n_neighbors=k_cls, metric="cosine").fit(z_rna_v, ct_rna)
+            pred_atac_ct = clf_r2a.predict(z_atac_v)
+            acc_r2a = float(accuracy_score(ct_atac, pred_atac_ct))
+            f1_r2a = float(f1_score(ct_atac, pred_atac_ct, average="macro", zero_division=0))
 
-        clf_a2r = KNeighborsClassifier(n_neighbors=k_cls, metric="cosine").fit(z_atac, ct_atac)
-        pred_rna_ct = clf_a2r.predict(z_rna)
-        acc_a2r = float(accuracy_score(ct_rna, pred_rna_ct))
-        f1_a2r = float(f1_score(ct_rna, pred_rna_ct, average="macro", zero_division=0))
+            clf_a2r = KNeighborsClassifier(n_neighbors=k_cls, metric="cosine").fit(
+                z_atac_v, ct_atac
+            )
+            pred_rna_ct = clf_a2r.predict(z_rna_v)
+            acc_a2r = float(accuracy_score(ct_rna, pred_rna_ct))
+            f1_a2r = float(f1_score(ct_rna, pred_rna_ct, average="macro", zero_division=0))
 
-        metrics["lt_acc_rna2atac"] = acc_r2a
-        metrics["lt_f1_rna2atac"] = f1_r2a
-        metrics["lt_acc_atac2rna"] = acc_a2r
-        metrics["lt_f1_atac2rna"] = f1_a2r
+            metrics["lt_acc_rna2atac"] = acc_r2a
+            metrics["lt_f1_rna2atac"] = f1_r2a
+            metrics["lt_acc_atac2rna"] = acc_a2r
+            metrics["lt_f1_atac2rna"] = f1_a2r
 
-        if n_classes >= 2:
-            raw_asw_ct = float(silhouette_score(joint_emb, all_cts, metric="cosine"))
+            raw_asw_ct = float(silhouette_score(joint_emb_v, all_cts, metric="cosine"))
             asw_ct = 0.5 * (raw_asw_ct + 1.0)
-            clisi = _compute_lisi_scores(joint_emb, all_cts, perplexity=perplexity)
+            perplexity_v = float(min(30, max(5, len(all_cts) // 10)))
+            clisi = _compute_lisi_scores(joint_emb_v, all_cts, perplexity=perplexity_v)
             clisi_norm = float(
                 np.clip((n_classes - np.median(clisi)) / max(n_classes - 1, 1), 0.0, 1.0)
             )
-            asw_mod = _compute_batch_asw_per_cell_type(joint_emb, modality_labels, all_cts)
+            asw_mod = _compute_batch_asw_per_cell_type(joint_emb_v, modality_labels_v, all_cts)
 
             # Unsupervised Leiden clustering on integrated space -> ARI & NMI vs. cell types.
             tmp_ad = ad.AnnData(X=np.zeros((len(all_cts), 1), dtype=np.float32))
-            tmp_ad.obsm["X_int"] = joint_emb
+            tmp_ad.obsm["X_int"] = joint_emb_v
             sc.pp.neighbors(
                 tmp_ad,
                 n_neighbors=min(15, len(all_cts) - 1),
@@ -535,7 +608,9 @@ def evaluate_disjoint_integration(
                 mix_components.append(asw_mod)
 
             if batch_labels is not None:
-                asw_batch = _compute_batch_asw_per_cell_type(joint_emb, batch_labels, all_cts)
+                asw_batch = _compute_batch_asw_per_cell_type(
+                    joint_emb_v, batch_labels[valid_joint], all_cts
+                )
                 metrics["asw_batch"] = asw_batch
                 if np.isfinite(asw_batch):
                     batch_mix_components.append(asw_batch)
@@ -695,6 +770,12 @@ def _compute_snapatac2_spectral(
             continue
 
     if emb is None:
+        warnings.warn(
+            "SnapATAC2 ARPACK spectral decomposition did not converge; falling back to exact "
+            "dense cosine-Laplacian eigendecomposition.",
+            UserWarning,
+            stacklevel=2,
+        )
         emb = _dense_cosine_spectral_fallback(joint_x.astype(np.float64), n_comps=n_comps)
     return emb[:n_rna], emb[n_rna:]
 
@@ -1027,25 +1108,37 @@ def run_disjoint_vertical_benchmark(
     rna_obs_df = as_dataframe(rna_a.obs)
     atac_obs_df = as_dataframe(atac_b_full.obs)
     ct_rna = (
-        rna_obs_df[cell_type_key].astype(str).to_numpy()
+        rna_obs_df[cell_type_key].to_numpy(dtype=object)
         if cell_type_key is not None and cell_type_key in rna_obs_df.columns
         else None
     )
     ct_atac = (
-        atac_obs_df[cell_type_key].astype(str).to_numpy()
+        atac_obs_df[cell_type_key].to_numpy(dtype=object)
         if cell_type_key is not None and cell_type_key in atac_obs_df.columns
         else None
     )
     if ct_rna is not None and ct_atac is not None:
-        if len(np.unique(np.concatenate([ct_rna, ct_atac]))) < 2:
+        valid_r, clean_r = _valid_cell_type_mask(ct_rna)
+        valid_a, clean_a = _valid_cell_type_mask(ct_atac)
+        n_missing = int((~valid_r).sum() + (~valid_a).sum())
+        valid_classes = np.unique(np.concatenate([clean_r[valid_r], clean_a[valid_a]]))
+        if len(valid_classes) < 2 or int(valid_r.sum()) < 2 or int(valid_a.sum()) < 2:
             warnings.warn(
-                f"Cell-type column {cell_type_key!r} has fewer than 2 unique classes; "
+                f"Cell-type column {cell_type_key!r} has fewer than 2 valid classes; "
                 "skipping cell-type label-based metrics.",
                 UserWarning,
                 stacklevel=2,
             )
             ct_rna = None
             ct_atac = None
+        elif n_missing > 0:
+            warnings.warn(
+                f"Cell-type column {cell_type_key!r} has {n_missing} missing/NaN entries; "
+                "excluding unlabeled cells from cell-type label-based metrics instead of "
+                "treating 'nan' as a cell type.",
+                UserWarning,
+                stacklevel=2,
+            )
     elif cell_type_key is not None:
         warnings.warn(
             f"Cell-type column {cell_type_key!r} not found in `.obs`; skipping cell-type "
@@ -1231,16 +1324,22 @@ def run_disjoint_vertical_benchmark(
     x_atac_ccre_raw = np.maximum(as_dense_float64(atac_b_ccre.X), 0.0)
     x_pred_ccre_raw = np.maximum(as_dense_float64(pred_a.X), 0.0)
 
+    # Normalize un-denoised ATAC cCRE counts by full Half-B ATAC library totals (matching
+    # `denoise_atac_wknn(..., lsi_source_atac=split.atac_half)`) for raw vs. denoised consistency.
+    if not already_normed:
+        full_atac_totals = np.asarray(
+            as_csr_matrix(atac_b_full.X, dtype=np.float64).sum(axis=1)
+        ).ravel()
+        safe_atac_totals = np.where(full_atac_totals > 0, full_atac_totals, 1.0)[:, None]
+        atac_log_c = np.log1p((x_atac_ccre_raw / safe_atac_totals) * 1e4)
+    else:
+        atac_log_c = np.log1p(x_atac_ccre_raw)
+
     if feature_scaling == "per_batch" and rna_samples is not None and atac_samples is not None:
-        if not already_normed:
-            atac_tot_c = np.maximum(x_atac_ccre_raw.sum(axis=1, keepdims=True), 1.0)
-            atac_log_c = np.log1p((x_atac_ccre_raw / atac_tot_c) * 1e4)
-        else:
-            atac_log_c = np.log1p(x_atac_ccre_raw)
         x_atac_std = _zscore_per_batch(atac_log_c, atac_samples)
         x_pred_std = _zscore_per_batch(np.log1p(x_pred_ccre_raw), rna_samples)
     else:
-        x_atac_std = _preprocess_shared_matrix(x_atac_ccre_raw, library_norm=not already_normed)
+        x_atac_std = column_zscore(atac_log_c)
         x_pred_std = _preprocess_shared_matrix(x_pred_ccre_raw, library_norm=False)
 
     k_c = max(2, min(n_components, len(rna_cells) - 1, len(atac_cells) - 1, len(common_ccres) - 1))

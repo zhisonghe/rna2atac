@@ -12,6 +12,7 @@ import base64
 import html
 import importlib
 import io
+import os
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -42,49 +43,55 @@ _FLAGSHIP_PREFERENCE: tuple[tuple[str, str], ...] = (
 )
 
 
-def _import_matplotlib_pyplot() -> Any | None:
-    """Lazily import `matplotlib.pyplot` with headless `Agg` backend and clean styling."""
+_REPORT_RC_PARAMS: dict[str, Any] = {
+    "font.family": "sans-serif",
+    "font.sans-serif": ["DejaVu Sans"],
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "axes.edgecolor": "#334155",
+    "axes.labelcolor": "#1e293b",
+    "xtick.color": "#334155",
+    "ytick.color": "#334155",
+    "text.color": "#0f172a",
+    "axes.titlesize": 11,
+    "axes.titleweight": "bold",
+    "axes.labelsize": 9.5,
+    "xtick.labelsize": 8.5,
+    "ytick.labelsize": 8.5,
+    "legend.fontsize": 8.0,
+    "figure.facecolor": "white",
+    "axes.facecolor": "white",
+}
+
+
+def _import_matplotlib_tools() -> tuple[Any, Any, Any, Any] | None:
+    """Lazily import OO matplotlib classes without mutating global backend or rcParams."""
     try:
         matplotlib = importlib.import_module("matplotlib")
-        matplotlib.use("Agg")
-        plt = importlib.import_module("matplotlib.pyplot")
+        fig_mod = importlib.import_module("matplotlib.figure")
+        agg_mod = importlib.import_module("matplotlib.backends.backend_agg")
+        lines_mod = importlib.import_module("matplotlib.lines")
     except ImportError:
         return None
-    plt.rcParams.update(
-        {
-            "font.family": "sans-serif",
-            "font.sans-serif": ["DejaVu Sans"],
-            "axes.spines.top": False,
-            "axes.spines.right": False,
-            "axes.edgecolor": "#334155",
-            "axes.labelcolor": "#1e293b",
-            "xtick.color": "#334155",
-            "ytick.color": "#334155",
-            "text.color": "#0f172a",
-            "axes.titlesize": 11,
-            "axes.titleweight": "bold",
-            "axes.labelsize": 9.5,
-            "xtick.labelsize": 8.5,
-            "ytick.labelsize": 8.5,
-            "legend.fontsize": 8.0,
-            "figure.facecolor": "white",
-            "axes.facecolor": "white",
-        }
-    )
-    return plt
+    return matplotlib, fig_mod.Figure, agg_mod.FigureCanvasAgg, lines_mod.Line2D
 
 
-def _fig_to_data_uri(plt: Any, fig: Any, *, dpi: int = 200) -> str:
+def _fig_to_data_uri(fig: Any, *, dpi: int = 200) -> str:
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=dpi, bbox_inches="tight", facecolor="white")
-    plt.close(fig)
+    fig.clear()
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/png;base64,{b64}"
 
 
 def _fmt_num(val: Any, digits: int = 3, pct: bool = False) -> str:
-    if val is None or (isinstance(val, float) and not np.isfinite(val)):
+    if val is None:
         return "—"
+    try:
+        if bool(pd.isna(val)):
+            return "—"
+    except (TypeError, ValueError):
+        pass
     try:
         fval = float(val)
     except (TypeError, ValueError):
@@ -112,15 +119,16 @@ def _pick_flagships(available_methods: list[str], *, max_n: int = 5) -> list[tup
 
 
 def _render_setup1_figure(
-    plt: Any,
+    mpl_tools: tuple[Any, Any, Any, Any],
     setup1_summary: pd.DataFrame,
     setup1_per_sample: pd.DataFrame,
     n_samples: int,
 ) -> str:
     """Render 2-panel Setup 1 figure (Pareto scatter + per-sample stability or flagship bars)."""
-    fig, (ax1, ax2) = plt.subplots(
-        1, 2, figsize=(12.2, 4.5), gridspec_kw={"wspace": 0.30, "width_ratios": [1.05, 1.15]}
-    )
+    _, figure_cls, canvas_cls, _ = mpl_tools
+    fig = figure_cls(figsize=(12.2, 4.5))
+    canvas_cls(fig)
+    ax1, ax2 = fig.subplots(1, 2, gridspec_kw={"wspace": 0.30, "width_ratios": [1.05, 1.15]})
 
     has_bio = "bio_score_mean" in setup1_summary.columns
     if has_bio:
@@ -144,14 +152,14 @@ def _render_setup1_figure(
         sub = setup1_summary[setup1_summary["strategy"] == strat]
         if len(sub) == 0:
             continue
-        xv = sub[x_col].to_numpy(dtype=np.float64)
-        yv = sub[y_col].to_numpy(dtype=np.float64)
+        xv = pd.to_numeric(sub[x_col], errors="coerce").to_numpy(dtype=np.float64)
+        yv = pd.to_numeric(sub[y_col], errors="coerce").to_numpy(dtype=np.float64)
         if n_samples >= 2 and x_std_col in sub.columns and y_std_col in sub.columns:
             ax1.errorbar(
                 xv,
                 yv,
-                xerr=sub[x_std_col].to_numpy(dtype=np.float64),
-                yerr=sub[y_std_col].to_numpy(dtype=np.float64),
+                xerr=pd.to_numeric(sub[x_std_col], errors="coerce").to_numpy(dtype=np.float64),
+                yerr=pd.to_numeric(sub[y_std_col], errors="coerce").to_numpy(dtype=np.float64),
                 fmt="none",
                 ecolor=col,
                 alpha=0.35,
@@ -173,13 +181,18 @@ def _render_setup1_figure(
 
     # Annotate top 4 methods by rank_col cleanly.
     if rank_col in setup1_summary.columns:
-        top_methods = setup1_summary.sort_values(rank_col, ascending=False).head(4)
+        valid_rank = pd.to_numeric(setup1_summary[rank_col], errors="coerce").dropna()
+        top_methods = setup1_summary.loc[valid_rank.sort_values(ascending=False).head(4).index]
         offsets = [(8, 8), (8, -14), (-8, 10), (-8, -14)]
         for (m_name, row), (dx, dy) in zip(top_methods.iterrows(), offsets, strict=False):
+            px = float(pd.to_numeric(pd.Series([row[x_col]]), errors="coerce").iloc[0])
+            py = float(pd.to_numeric(pd.Series([row[y_col]]), errors="coerce").iloc[0])
+            if not (np.isfinite(px) and np.isfinite(py)):
+                continue
             ha = "left" if dx >= 0 else "right"
             ax1.annotate(
                 f"{str(m_name).replace('S3_Hybrid_', 'Hyb ').replace('S2_AG2_', 'AG2 ')}",
-                (float(row[x_col]), float(row[y_col])),
+                (px, py),
                 textcoords="offset points",
                 xytext=(dx, dy),
                 ha=ha,
@@ -268,18 +281,19 @@ def _render_setup1_figure(
     ax2.set_xticklabels([lbl.replace(": ", ":\n") for _, lbl in flagships], fontsize=8.0)
     ax2.grid(axis="y", linestyle=":", alpha=0.45)
 
-    return _fig_to_data_uri(plt, fig)
+    return _fig_to_data_uri(fig)
 
 
 def _render_setup2_figure(
-    plt: Any,
+    mpl_tools: tuple[Any, Any, Any, Any],
     setup2_summary: pd.DataFrame,
     setup1_summary: pd.DataFrame | None,
 ) -> str:
     """Render 2-panel Setup 2 figure (Bio vs. 2S-Batch Mixing + Setup 1 vs. Setup 2 comparison)."""
-    fig, (ax1, ax2) = plt.subplots(
-        1, 2, figsize=(12.2, 4.5), gridspec_kw={"wspace": 0.30, "width_ratios": [1.05, 1.15]}
-    )
+    _, figure_cls, canvas_cls, _ = mpl_tools
+    fig = figure_cls(figsize=(12.2, 4.5))
+    canvas_cls(fig)
+    ax1, ax2 = fig.subplots(1, 2, gridspec_kw={"wspace": 0.30, "width_ratios": [1.05, 1.15]})
 
     has_bio = "bio_score" in setup2_summary.columns
     has_batch_mix = "batch_mixing_score" in setup2_summary.columns
@@ -309,8 +323,8 @@ def _render_setup2_figure(
         if len(sub) == 0:
             continue
         ax1.scatter(
-            sub[x_col].to_numpy(dtype=np.float64),
-            sub[y_col].to_numpy(dtype=np.float64),
+            pd.to_numeric(sub[x_col], errors="coerce").to_numpy(dtype=np.float64),
+            pd.to_numeric(sub[y_col], errors="coerce").to_numpy(dtype=np.float64),
             c=col,
             marker=marker,
             s=72,
@@ -321,13 +335,18 @@ def _render_setup2_figure(
         )
 
     if rank_col in setup2_summary.columns:
-        top_methods = setup2_summary.sort_values(rank_col, ascending=False).head(4)
+        valid_rank2 = pd.to_numeric(setup2_summary[rank_col], errors="coerce").dropna()
+        top_methods = setup2_summary.loc[valid_rank2.sort_values(ascending=False).head(4).index]
         offsets = [(8, 8), (8, -14), (-8, 10), (-8, -14)]
         for (m_name, row), (dx, dy) in zip(top_methods.iterrows(), offsets, strict=False):
+            px = float(pd.to_numeric(pd.Series([row[x_col]]), errors="coerce").iloc[0])
+            py = float(pd.to_numeric(pd.Series([row[y_col]]), errors="coerce").iloc[0])
+            if not (np.isfinite(px) and np.isfinite(py)):
+                continue
             ha = "left" if dx >= 0 else "right"
             ax1.annotate(
                 f"{str(m_name).replace('S3_Hybrid_', 'Hyb ').replace('S2_AG2_', 'AG2 ')}",
-                (float(row[x_col]), float(row[y_col])),
+                (px, py),
                 textcoords="offset points",
                 xytext=(dx, dy),
                 ha=ha,
@@ -407,11 +426,11 @@ def _render_setup2_figure(
     ax2.grid(axis="y", linestyle=":", alpha=0.45)
     ax2.legend(loc="best", frameon=True, facecolor="white", edgecolor="#e2e8f0", fontsize=7.6)
 
-    return _fig_to_data_uri(plt, fig)
+    return _fig_to_data_uri(fig)
 
 
 def _render_umap_grid(
-    plt: Any,
+    mpl_tools: tuple[Any, Any, Any, Any],
     results_dict: dict[str, DisjointIntegrationResult],
     summary_df: pd.DataFrame,
     *,
@@ -423,6 +442,7 @@ def _render_umap_grid(
     seed: int = 42,
 ) -> str | None:
     """Render a 1-, 2-, or 3-row UMAP grid (Modality, Sample, Cell Type) across flagship methods."""
+    matplotlib, figure_cls, canvas_cls, line2d_cls = mpl_tools
     try:
         umap_mod = importlib.import_module("umap")
     except ImportError:
@@ -433,8 +453,10 @@ def _render_umap_grid(
         return None
 
     first_res = results_dict[flagships[0][0]]
-    n_rna = first_res.emb_rna.shape[0]
-    n_atac = first_res.emb_atac.shape[0]
+    canon_rna_names = list(first_res.rna_cell_names)
+    canon_atac_names = list(first_res.atac_cell_names)
+    n_rna = len(canon_rna_names)
+    n_atac = len(canon_atac_names)
     n_total = n_rna + n_atac
     if n_total < 12:
         return None
@@ -458,8 +480,16 @@ def _render_umap_grid(
     ):
         s_vec = np.concatenate(
             [
-                rna_obs.loc[first_res.rna_cell_names, sample_key].astype(str).to_numpy(),
-                atac_obs.loc[first_res.atac_cell_names, sample_key].astype(str).to_numpy(),
+                rna_obs.loc[canon_rna_names, sample_key]
+                .astype(object)
+                .fillna("Unknown")
+                .astype(str)
+                .to_numpy(),
+                atac_obs.loc[canon_atac_names, sample_key]
+                .astype(object)
+                .fillna("Unknown")
+                .astype(str)
+                .to_numpy(),
             ]
         )[keep_idx]
         if len(np.unique(s_vec)) >= 2:
@@ -475,8 +505,16 @@ def _render_umap_grid(
     ):
         ct_vec = np.concatenate(
             [
-                rna_obs.loc[first_res.rna_cell_names, cell_type_key].astype(str).to_numpy(),
-                atac_obs.loc[first_res.atac_cell_names, cell_type_key].astype(str).to_numpy(),
+                rna_obs.loc[canon_rna_names, cell_type_key]
+                .astype(object)
+                .fillna("Unlabeled")
+                .astype(str)
+                .to_numpy(),
+                atac_obs.loc[canon_atac_names, cell_type_key]
+                .astype(object)
+                .fillna("Unlabeled")
+                .astype(str)
+                .to_numpy(),
             ]
         )[keep_idx]
         if len(np.unique(ct_vec)) >= 2:
@@ -486,7 +524,7 @@ def _render_umap_grid(
     mod_colors = {"RNA (Half A)": "#2563eb", "ATAC (Half B)": "#f97316"}
     row_specs.append(("By Modality", all_mod, mod_colors, ["RNA (Half A)", "ATAC (Half B)"]))
 
-    cmap_tab = plt.get_cmap("tab20")
+    cmap_tab = matplotlib.colormaps["tab20"]
     if all_samples is not None:
         s_unique = list(dict.fromkeys(all_samples.tolist()))
         s_colors = {s: _rgba_to_hex(cmap_tab(i % 20)) for i, s in enumerate(s_unique)}
@@ -498,10 +536,11 @@ def _render_umap_grid(
 
     n_rows = len(row_specs)
     n_cols = len(flagships)
-    fig, axes = plt.subplots(
+    fig = figure_cls(figsize=(2.85 * n_cols, 2.75 * n_rows))
+    canvas_cls(fig)
+    axes = fig.subplots(
         n_rows,
         n_cols,
-        figsize=(2.85 * n_cols, 2.75 * n_rows),
         gridspec_kw={"wspace": 0.14, "hspace": 0.28},
         squeeze=False,
     )
@@ -509,7 +548,16 @@ def _render_umap_grid(
     n_neighbors = min(20, max(5, len(keep_idx) // 10))
     for col_idx, (m_key, m_lbl) in enumerate(flagships):
         res = results_dict[m_key]
-        emb_all = np.vstack([res.emb_rna, res.emb_atac])[keep_idx].astype(np.float32)
+        # Align each method's RNA and ATAC rows explicitly to canonical cell names.
+        emb_r = res.emb_rna
+        if list(res.rna_cell_names) != canon_rna_names:
+            r_map = {name: idx for idx, name in enumerate(res.rna_cell_names)}
+            emb_r = emb_r[[r_map[name] for name in canon_rna_names]]
+        emb_a = res.emb_atac
+        if list(res.atac_cell_names) != canon_atac_names:
+            a_map = {name: idx for idx, name in enumerate(res.atac_cell_names)}
+            emb_a = emb_a[[a_map[name] for name in canon_atac_names]]
+        emb_all = np.vstack([emb_r, emb_a])[keep_idx].astype(np.float32)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             reducer = umap_mod.UMAP(
@@ -564,7 +612,7 @@ def _render_umap_grid(
 
     # Compact legend for modality on top and last row on bottom.
     mod_handles = [
-        plt.Line2D(
+        line2d_cls(
             [0], [0], marker="o", color="w", markerfacecolor=mod_colors[k], markersize=6, label=k
         )
         for k in ["RNA (Half A)", "ATAC (Half B)"]
@@ -581,7 +629,7 @@ def _render_umap_grid(
         _, _, last_cmap, last_order = row_specs[-1]
         if len(last_order) <= 14:
             last_handles = [
-                plt.Line2D(
+                line2d_cls(
                     [0],
                     [0],
                     marker="o",
@@ -601,7 +649,7 @@ def _render_umap_grid(
                 fontsize=7.8,
             )
 
-    return _fig_to_data_uri(plt, fig, dpi=190)
+    return _fig_to_data_uri(fig, dpi=190)
 
 
 def _rgba_to_hex(rgba: tuple[float, ...]) -> str:
@@ -609,7 +657,7 @@ def _rgba_to_hex(rgba: tuple[float, ...]) -> str:
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
-def _render_open_ccre_figure(plt: Any, open_res: Any) -> str:
+def _render_open_ccre_figure(mpl_tools: tuple[Any, Any, Any, Any], open_res: Any) -> str:
     """Render ROC & Precision-Recall curves from an `OpenCCRERecoveryResult`."""
     from sklearn.metrics import (
         average_precision_score,
@@ -618,8 +666,11 @@ def _render_open_ccre_figure(plt: Any, open_res: Any) -> str:
         roc_curve,
     )
 
+    _, figure_cls, canvas_cls, _ = mpl_tools
     df = open_res.ccre_scores_df
-    fig, (ax_roc, ax_pr) = plt.subplots(1, 2, figsize=(11.2, 4.2), gridspec_kw={"wspace": 0.25})
+    fig = figure_cls(figsize=(11.2, 4.2))
+    canvas_cls(fig)
+    ax_roc, ax_pr = fig.subplots(1, 2, gridspec_kw={"wspace": 0.25})
     class_palette = [
         ("all", "All cCREs", "#0f172a", 2.3, "-"),
         ("PLS", "PLS (Promoters)", "#059669", 1.9, "-"),
@@ -674,7 +725,7 @@ def _render_open_ccre_figure(plt: Any, open_res: Any) -> str:
     ax_pr.legend(
         loc="upper right", frameon=True, facecolor="white", edgecolor="#e2e8f0", fontsize=7.6
     )
-    return _fig_to_data_uri(plt, fig)
+    return _fig_to_data_uri(fig)
 
 
 def _df_to_html_table(
@@ -742,7 +793,7 @@ def generate_benchmark_html_report(
     Returns:
         Resolved `Path` to the written `.html` report.
     """
-    plt = _import_matplotlib_pyplot()
+    mpl_tools = _import_matplotlib_tools()
     cfg = report.config
     meta = report.metadata
     n_samples = len(report.samples)
@@ -780,15 +831,17 @@ def generate_benchmark_html_report(
             else "withheld_atac_lsi_cos_mean"
         )
         if rank1 in report.setup1_summary.columns:
-            best_s1_name = str(report.setup1_summary[rank1].idxmax())
-            best_s1_val = float(report.setup1_summary.loc[best_s1_name, rank1])
-            kpis.append(
-                (
-                    _fmt_num(best_s1_val, 4),
-                    f"Setup 1 #1 ({best_s1_name}) · "
-                    f"{'Mean scIB' if 'scib' in rank1 else 'Withheld ATAC Cos'}",
+            valid_s1 = pd.to_numeric(report.setup1_summary[rank1], errors="coerce").dropna()
+            if len(valid_s1) > 0:
+                best_s1_name = str(valid_s1.idxmax())
+                best_s1_val = float(valid_s1.loc[best_s1_name])
+                kpis.append(
+                    (
+                        _fmt_num(best_s1_val, 4),
+                        f"Setup 1 #1 ({best_s1_name}) · "
+                        f"{'Mean scIB' if 'scib' in rank1 else 'Withheld ATAC Cos'}",
+                    )
                 )
-            )
 
     best_s2_name: str | None = None
     if report.setup2_summary is not None and len(report.setup2_summary) > 0:
@@ -802,14 +855,16 @@ def generate_benchmark_html_report(
             )
         )
         if rank2 in report.setup2_summary.columns:
-            best_s2_name = str(report.setup2_summary[rank2].idxmax())
-            best_s2_val = float(report.setup2_summary.loc[best_s2_name, rank2])
-            kpis.append(
-                (
-                    _fmt_num(best_s2_val, 4),
-                    f"Setup 2 ({2 * n_samples} Batches) #1 ({best_s2_name})",
+            valid_s2 = pd.to_numeric(report.setup2_summary[rank2], errors="coerce").dropna()
+            if len(valid_s2) > 0:
+                best_s2_name = str(valid_s2.idxmax())
+                best_s2_val = float(valid_s2.loc[best_s2_name])
+                kpis.append(
+                    (
+                        _fmt_num(best_s2_val, 4),
+                        f"Setup 2 ({2 * n_samples} Batches) #1 ({best_s2_name})",
+                    )
                 )
-            )
 
     if (
         report.open_ccre_recovery is not None
@@ -823,75 +878,75 @@ def generate_benchmark_html_report(
             )
         )
 
-    # Render charts.
+    # Render charts inside a scoped rc_context (zero global matplotlib state mutation).
     fig_s1_uri: str | None = None
-    if (
-        plt is not None
-        and report.setup1_summary is not None
-        and report.setup1_per_sample is not None
-    ):
-        fig_s1_uri = _render_setup1_figure(
-            plt, report.setup1_summary, report.setup1_per_sample, n_samples
-        )
-
     fig_s2_uri: str | None = None
-    if plt is not None and report.setup2_summary is not None:
-        fig_s2_uri = _render_setup2_figure(plt, report.setup2_summary, report.setup1_summary)
-
+    fig_umap_uri: str | None = None
+    fig_open_uri: str | None = None
+    umap_caption = ""
     active_ct_key = meta.get("active_cell_type_key", cfg.cell_type_key)
     ct_source = str(meta.get("cell_type_source", "provided" if active_ct_key else "none"))
 
-    fig_umap_uri: str | None = None
-    umap_caption = ""
-    if plt is not None and include_umaps:
-        if report.setup2_results and report.setup2_summary is not None:
-            fig_umap_uri = _render_umap_grid(
-                plt,
-                report.setup2_results,
-                report.setup2_summary,
-                rna_obs=report.rna_obs_eval,
-                atac_obs=report.atac_obs_eval,
-                sample_key=cfg.sample_key,
-                cell_type_key=active_ct_key,
-                max_cells=max_umap_cells,
-                seed=seed,
-            )
-            umap_caption = (
-                f"Joint UMAP embeddings across all {2 * n_samples} independent sample×modality batches "
-                "(Setup 2), colored by modality, sample/donor, and cell type."
-                if active_ct_key
-                else f"Joint UMAP embeddings across all {2 * n_samples} independent sample×modality batches "
-                "(Setup 2), colored by modality and sample/donor (label-free mode)."
-            )
-        elif report.setup1_results and report.setup1_per_sample is not None:
-            first_sample = report.samples[0]
-            s_results = report.setup1_results.get(first_sample, {})
-            s_table = report.setup1_per_sample[
-                report.setup1_per_sample["sample"].astype(str) == first_sample
-            ].set_index("method")
-            if s_results:
-                fig_umap_uri = _render_umap_grid(
-                    plt,
-                    s_results,
-                    s_table,
-                    rna_obs=report.rna_obs_eval,
-                    atac_obs=report.atac_obs_eval,
-                    sample_key=None,
-                    cell_type_key=active_ct_key,
-                    max_cells=max_umap_cells,
-                    seed=seed,
+    if mpl_tools is not None:
+        matplotlib_mod = mpl_tools[0]
+        with matplotlib_mod.rc_context(_REPORT_RC_PARAMS):
+            if report.setup1_summary is not None and report.setup1_per_sample is not None:
+                fig_s1_uri = _render_setup1_figure(
+                    mpl_tools, report.setup1_summary, report.setup1_per_sample, n_samples
                 )
-                umap_caption = (
-                    f"Joint UMAP embeddings for sample `{first_sample}` (Setup 1), colored by modality "
-                    "and cell type."
-                    if active_ct_key
-                    else f"Joint UMAP embeddings for sample `{first_sample}` (Setup 1), colored by modality "
-                    "(label-free mode)."
+            if report.setup2_summary is not None:
+                fig_s2_uri = _render_setup2_figure(
+                    mpl_tools, report.setup2_summary, report.setup1_summary
                 )
-
-    fig_open_uri: str | None = None
-    if plt is not None and report.open_ccre_recovery is not None:
-        fig_open_uri = _render_open_ccre_figure(plt, report.open_ccre_recovery)
+            if include_umaps:
+                if report.setup2_results and report.setup2_summary is not None:
+                    fig_umap_uri = _render_umap_grid(
+                        mpl_tools,
+                        report.setup2_results,
+                        report.setup2_summary,
+                        rna_obs=report.rna_obs_eval,
+                        atac_obs=report.atac_obs_eval,
+                        sample_key=cfg.sample_key,
+                        cell_type_key=active_ct_key,
+                        max_cells=max_umap_cells,
+                        seed=seed,
+                    )
+                    umap_caption = (
+                        f"Joint UMAP embeddings across all {2 * n_samples} independent "
+                        "sample×modality batches (Setup 2), colored by modality, sample/donor, "
+                        "and cell type."
+                        if active_ct_key
+                        else f"Joint UMAP embeddings across all {2 * n_samples} independent "
+                        "sample×modality batches (Setup 2), colored by modality and sample/donor "
+                        "(label-free mode)."
+                    )
+                elif report.setup1_results and report.setup1_per_sample is not None:
+                    first_sample = report.samples[0]
+                    s_results = report.setup1_results.get(first_sample, {})
+                    s_table = report.setup1_per_sample[
+                        report.setup1_per_sample["sample"].astype(str) == first_sample
+                    ].set_index("method")
+                    if s_results:
+                        fig_umap_uri = _render_umap_grid(
+                            mpl_tools,
+                            s_results,
+                            s_table,
+                            rna_obs=report.rna_obs_eval,
+                            atac_obs=report.atac_obs_eval,
+                            sample_key=None,
+                            cell_type_key=active_ct_key,
+                            max_cells=max_umap_cells,
+                            seed=seed,
+                        )
+                        umap_caption = (
+                            f"Joint UMAP embeddings for sample `{first_sample}` (Setup 1), "
+                            "colored by modality and cell type."
+                            if active_ct_key
+                            else f"Joint UMAP embeddings for sample `{first_sample}` (Setup 1), "
+                            "colored by modality (label-free mode)."
+                        )
+            if report.open_ccre_recovery is not None:
+                fig_open_uri = _render_open_ccre_figure(mpl_tools, report.open_ccre_recovery)
 
     # Build HTML sections.
     toc_links = ['<a href="#sec-overview">1. Overview &amp; Budget</a>']
@@ -1260,5 +1315,11 @@ def generate_benchmark_html_report(
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(html_doc, encoding="utf-8")
+    tmp_out = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    try:
+        tmp_out.write_text(html_doc, encoding="utf-8")
+        tmp_out.replace(out)
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        raise
     return out

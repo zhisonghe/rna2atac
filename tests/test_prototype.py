@@ -108,7 +108,7 @@ def test_notebook_api_caching_protocol_switching_and_repropagation(tmp_path) -> 
     assert pred1.api_calls_made == int(budget["total_api_calls"])
     assert pred1.cache_hits == 0
     assert len(model.track_metadata()) == 5
-    assert (cache_dir / "sc_atac_track_metadata.csv").exists()
+    assert list(cache_dir.glob("sc_atac_track_metadata*.csv"))
 
     # Instant protocol switching in memory -> 0 extra API calls!
     pred_share = model.select_protocol("share_seq")

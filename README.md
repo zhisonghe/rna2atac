@@ -168,7 +168,7 @@ Remove `--dry-run` and specify `--cache-dir` and `--output-dir`. By default, the
 ```
 
 **Useful optional flags:**
-* `--auto-cluster-cell-types --auto-cluster-resolution 0.6` — for **single-sample** datasets with no cell-type labels, clusters the paired multiome (`[RNA PCA | ATAC LSI]` Leiden) prior to the 50/50 split to compute cluster-based metrics instead of skipping them.
+* `--auto-cluster-cell-types --auto-cluster-modality joint --auto-cluster-resolution 0.6` — for **single-sample** datasets with no cell-type labels, clusters the paired multiome (`joint` `[RNA PCA | ATAC LSI]`, `rna`, or `atac` Leiden) prior to the 50/50 split to compute cluster-based metrics instead of skipping them.
 * `--run-open-ccre --open-ccre-chroms chr22` — also runs the unbiased open-vs-closed ENCODE4 cCRE peak-overlap benchmark (adds ROC/PR curves and class-stratified overlap table to the HTML report).
 * `--include-raw-atac` — additionally evaluates all strategies on raw un-denoised ATAC alongside symmetric ATAC-only $M^2$ denoised ATAC.
 * `--target-k-per-sample 20` — fix the metacell count $K$ per sample instead of adaptive `--cells-per-metacell 80`.

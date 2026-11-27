@@ -56,10 +56,26 @@ def propagate_to_single_cells(
     metacell_matrix = np.asarray(metacell_atac, dtype=np.float32)
     weight_matrix = as_csr_matrix(weights)
 
+    if metacell_matrix.ndim != 2:
+        raise ValueError(f"`metacell_atac` must be 2D (K, P), got shape {metacell_matrix.shape}.")
+    if not np.all(np.isfinite(metacell_matrix)):
+        raise ValueError("`metacell_atac` contains NaN or infinite values.")
+    if weight_matrix.nnz > 0 and not np.all(np.isfinite(weight_matrix.data)):
+        raise ValueError("`weights` contains NaN or infinite values.")
+    if weight_matrix.shape[0] != len(cell_obs):
+        raise ValueError(
+            f"Shape mismatch: weights has N={weight_matrix.shape[0]} cells, "
+            f"but cell_obs has N={len(cell_obs)} rows."
+        )
     if weight_matrix.shape[1] != metacell_matrix.shape[0]:
         raise ValueError(
             f"Shape mismatch: weights has K={weight_matrix.shape[1]} metacells, "
             f"but metacell_atac has K={metacell_matrix.shape[0]}."
+        )
+    if metacell_matrix.shape[1] != len(peaks_df):
+        raise ValueError(
+            f"Shape mismatch: metacell_atac has P={metacell_matrix.shape[1]} peaks, "
+            f"but peaks_df has P={len(peaks_df)} rows."
         )
 
     if scale == "linear":
@@ -72,6 +88,20 @@ def propagate_to_single_cells(
 
     obs_df = cell_obs.copy()
     if metacell_labels is not None:
+        if len(metacell_labels) != len(cell_obs):
+            raise ValueError(
+                f"Length mismatch: metacell_labels has {len(metacell_labels)} entries, "
+                f"expected {len(cell_obs)}."
+            )
+        valid_mc_set = set(metacell_names)
+        unknown_labels = {
+            str(lbl) for lbl in metacell_labels if pd.notna(lbl) and str(lbl) not in valid_mc_set
+        }
+        if unknown_labels:
+            raise ValueError(
+                f"`metacell_labels` contains labels not present in `metacell_names`: "
+                f"{sorted(unknown_labels)[:5]}."
+            )
         obs_df["metacell_id"] = pd.Categorical(metacell_labels, categories=metacell_names)
 
     var_df = peaks_df.copy()

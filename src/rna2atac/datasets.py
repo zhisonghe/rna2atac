@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import urllib.request
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -158,10 +159,20 @@ def read_10x_multiome_h5(h5_path: str | Path) -> MultiomeDataset:
 
     # --- ATAC modality ---
     atac_cols = np.flatnonzero(feature_types == "Peaks")
-    peaks_df = parse_peaks(feature_ids[atac_cols].astype(str))
+    peaks_df = parse_peaks(feature_ids[atac_cols].astype(str), deduplicate=False)
+    peaks_df["_source_col"] = atac_cols
+    if peaks_df["peak_id"].duplicated().any():
+        n_dup_peaks = int(peaks_df["peak_id"].duplicated().sum())
+        warnings.warn(
+            f"Detected {n_dup_peaks} duplicate ATAC peak_id entries in {file_path.name}; "
+            "keeping first occurrence while maintaining exact matrix column alignment.",
+            UserWarning,
+            stacklevel=2,
+        )
+        peaks_df = peaks_df.drop_duplicates(subset=["peak_id"], keep="first")
     primary_chrom_mask = peaks_df["chrom"].isin(GRCH38_CHROM_LENGTHS).to_numpy()
-    kept_atac_cols = atac_cols[primary_chrom_mask]
     peaks_df = peaks_df.loc[primary_chrom_mask].reset_index(drop=True)
+    kept_atac_cols = peaks_df.pop("_source_col").to_numpy(dtype=np.int64)
     peaks_df["peak_type"] = _annotate_promoter_vs_distal(peaks_df, rna_var["interval"])
 
     atac_csr = all_features_csr[:, kept_atac_cols].tocsr()
@@ -303,9 +314,28 @@ def annotate_pbmc_cell_types(
         work_rna.var_names = work_var["gene_symbol"].astype(str)
         work_rna.var_names_make_unique()
 
-    sc.pp.highly_variable_genes(work_rna, n_top_genes=min(2000, work_rna.n_vars), flavor="seurat")
-    sc.tl.pca(work_rna, n_comps=30, mask_var="highly_variable", random_state=seed)
-    sc.pp.neighbors(work_rna, n_neighbors=15, use_rep="X_pca", random_state=seed)
+    n_hvg = min(2000, work_rna.n_vars)
+    if n_hvg < work_rna.n_vars and work_rna.n_obs >= 20:
+        sc.pp.highly_variable_genes(work_rna, n_top_genes=n_hvg, flavor="seurat")
+        n_selected_hvg = int(as_dataframe(work_rna.var)["highly_variable"].sum())
+    else:
+        work_rna.var["highly_variable"] = True
+        n_selected_hvg = work_rna.n_vars
+    n_pca = max(2, min(30, work_rna.n_obs - 2, n_selected_hvg - 1))
+    svd_solver = "arpack" if min(work_rna.n_obs, n_selected_hvg) > n_pca + 2 else "full"
+    sc.tl.pca(
+        work_rna,
+        n_comps=n_pca,
+        mask_var="highly_variable",
+        svd_solver=svd_solver,
+        random_state=seed,
+    )
+    sc.pp.neighbors(
+        work_rna,
+        n_neighbors=min(15, max(2, work_rna.n_obs - 1)),
+        use_rep="X_pca",
+        random_state=seed,
+    )
     sc.tl.leiden(
         work_rna,
         resolution=resolution,
@@ -317,12 +347,14 @@ def annotate_pbmc_cell_types(
     )
 
     panel_names = list(PBMC_MARKER_PANELS.keys())
-    panel_scores = np.zeros((work_rna.n_obs, len(panel_names)), dtype=np.float64)
+    panel_scores = np.full((work_rna.n_obs, len(panel_names)), -np.inf, dtype=np.float64)
+    n_matched_panels = 0
     for col_idx, panel_name in enumerate(panel_names):
         present_markers = [
             gene for gene in PBMC_MARKER_PANELS[panel_name] if gene in work_rna.var_names
         ]
         if present_markers:
+            n_matched_panels += 1
             panel_values = as_dense_float64(work_rna[:, present_markers].X)
             mean_expr = panel_values.mean(axis=1)
             expr_std = float(mean_expr.std())
@@ -330,14 +362,29 @@ def annotate_pbmc_cell_types(
                 expr_std if expr_std > 1e-6 else 1.0
             )
 
+    if n_matched_panels == 0:
+        warnings.warn(
+            "None of the canonical PBMC marker genes were found in `rna.var_names`; "
+            "assigning 'Unknown' to all clusters instead of fabricating cell types.",
+            UserWarning,
+            stacklevel=2,
+        )
+
     cluster_ids = work_rna.obs["_ct_leiden"].astype(str).to_numpy()
     assigned_types = np.empty(work_rna.n_obs, dtype=object)
+    used_unknown = False
     for cluster_id in np.unique(cluster_ids):
         cluster_mask = cluster_ids == cluster_id
-        best_panel = panel_names[int(np.argmax(panel_scores[cluster_mask].mean(axis=0)))]
-        assigned_types[cluster_mask] = best_panel
+        cluster_means = panel_scores[cluster_mask].mean(axis=0)
+        if not np.any(np.isfinite(cluster_means)):
+            assigned_types[cluster_mask] = "Unknown"
+            used_unknown = True
+        else:
+            best_panel = panel_names[int(np.argmax(cluster_means))]
+            assigned_types[cluster_mask] = best_panel
 
-    return pd.Categorical(assigned_types, categories=panel_names)
+    categories = [*panel_names, "Unknown"] if used_unknown else panel_names
+    return pd.Categorical(assigned_types, categories=categories)
 
 
 def select_dense_pilot_peaks(

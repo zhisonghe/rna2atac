@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 
 import anndata as ad
 
@@ -92,19 +93,30 @@ def _cmd_mock_demo(args: argparse.Namespace) -> None:
         print(f"\nSaved predicted single-cell ATAC AnnData to {out_path}")
 
 
+def _expand_path(raw: str | None) -> Path | None:
+    """Expand leading `~` in optional CLI file or directory paths."""
+    return Path(raw).expanduser() if raw is not None else None
+
+
 def _cmd_predict(args: argparse.Namespace) -> None:
     if not args.dry_run and not args.output:
         raise SystemExit("Error: --output is required unless --dry-run is specified.")
+    if args.target_k < 2:
+        raise SystemExit("Error: --target-k must be >= 2.")
+    if args.min_cells_per_metacell < 2:
+        raise SystemExit("Error: --min-cells-per-metacell must be >= 2.")
+    if args.max_workers < 1:
+        raise SystemExit("Error: --max-workers must be >= 1.")
 
-    rna = ad.read_h5ad(args.rna_h5ad)
+    rna = ad.read_h5ad(Path(args.rna_h5ad).expanduser())
     model = RNA2ATAC(
         rna,
-        args.peaks_bed,
+        Path(args.peaks_bed).expanduser(),
         counts_layer=args.counts_layer,
         gene_id_col=args.gene_id_col,
         protocol=args.protocol,
         peak_agg=args.peak_agg,
-        cache_dir=args.cache_dir,
+        cache_dir=_expand_path(args.cache_dir),
         seed=args.seed,
     )
     model.build_metacells(
@@ -123,7 +135,7 @@ def _cmd_predict(args: argparse.Namespace) -> None:
         return
 
     model.predict(max_workers=args.max_workers)
-    out_path = model.save(args.output)
+    out_path = model.save(Path(args.output).expanduser())
     print(f"Saved predicted single-cell ATAC AnnData to {out_path}")
 
 
@@ -132,6 +144,20 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
         raise SystemExit("Error: pass either --h5mu OR (--rna-h5ad and --atac-h5ad), not both.")
     if not args.h5mu and not (args.rna_h5ad and args.atac_h5ad):
         raise SystemExit("Error: provide either --h5mu OR both --rna-h5ad and --atac-h5ad.")
+    if not (0.0 < args.atac_fraction < 1.0):
+        raise SystemExit("Error: --atac-fraction must be strictly between 0 and 1.")
+    if args.max_windows < 1:
+        raise SystemExit("Error: --max-windows must be >= 1.")
+    if args.cells_per_metacell < 1:
+        raise SystemExit("Error: --cells-per-metacell must be >= 1.")
+    if args.min_k_per_sample < 2 or args.max_k_per_sample < args.min_k_per_sample:
+        raise SystemExit("Error: require 2 <= --min-k-per-sample <= --max-k-per-sample.")
+    if args.target_k_per_sample is not None and args.target_k_per_sample < 2:
+        raise SystemExit("Error: --target-k-per-sample must be >= 2.")
+    if args.min_cells_per_metacell < 2:
+        raise SystemExit("Error: --min-cells-per-metacell must be >= 2.")
+    if args.max_workers < 1:
+        raise SystemExit("Error: --max-workers must be >= 1.")
 
     setups: tuple[BenchmarkSetup, ...]
     if args.setups == "both":
@@ -144,22 +170,26 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
     ccre_classes = tuple(c.strip() for c in args.ccre_classes.split(",") if c.strip())
     open_chroms = tuple(c.strip() for c in args.open_ccre_chroms.split(",") if c.strip())
 
+    # Avoid double-rendering HTML when the user specifies an explicit --html-report path.
+    auto_render_in_output_dir = (not args.no_html_report) and (args.html_report is None)
+
     cfg = BenchmarkConfig(
         sample_key=args.sample_key,
         cell_type_key=args.cell_type_key if args.cell_type_key != "none" else None,
         auto_cluster_single_sample=args.auto_cluster_cell_types,
+        auto_cluster_modality=args.auto_cluster_modality,
         auto_cluster_resolution=args.auto_cluster_resolution,
         rna_mod_key=args.rna_mod_key,
         atac_mod_key=args.atac_mod_key,
         rna_counts_layer=args.rna_counts_layer,
         atac_counts_layer=args.atac_counts_layer,
         gene_id_col=args.gene_id_col,
-        gene_annotation_path=args.gene_annotation,
+        gene_annotation_path=_expand_path(args.gene_annotation),
         setups=setups,
         atac_fraction=args.atac_fraction,
         window_selection_mode=args.window_selection,
         use_encode_ccres=not args.no_encode_ccres,
-        encode_ccre_dir=args.encode_ccre_dir,
+        encode_ccre_dir=Path(args.encode_ccre_dir).expanduser(),
         ccre_classes=ccre_classes,
         max_windows=args.max_windows,
         max_ccres_per_window=args.max_ccres_per_window,
@@ -184,9 +214,9 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
         run_open_ccre_recovery=args.run_open_ccre,
         open_ccre_chroms=open_chroms,
         open_ccre_max_windows=args.open_ccre_max_windows,
-        cache_dir=args.cache_dir,
-        output_dir=args.output_dir,
-        generate_html_report=not args.no_html_report,
+        cache_dir=_expand_path(args.cache_dir),
+        output_dir=_expand_path(args.output_dir),
+        generate_html_report=auto_render_in_output_dir,
         include_umap_in_report=not args.no_umap,
         report_title=args.report_title,
         max_workers=args.max_workers,
@@ -195,9 +225,13 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
     )
 
     if args.h5mu:
-        report = run_multiome_benchmark(args.h5mu, config=cfg)
+        report = run_multiome_benchmark(Path(args.h5mu).expanduser(), config=cfg)
     else:
-        report = run_multiome_benchmark(args.rna_h5ad, args.atac_h5ad, config=cfg)
+        report = run_multiome_benchmark(
+            Path(args.rna_h5ad).expanduser(),
+            Path(args.atac_h5ad).expanduser(),
+            config=cfg,
+        )
 
     print("\n=== Per-Sample Metacell & API Budget Summary ===")
     print(report.budget_table.to_string(index=False))
@@ -255,7 +289,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
         print(report.setup2_summary[cols2].to_string(float_format=lambda v: f"{v:.4f}"))
 
     if args.html_report and not args.no_html_report:
-        html_path = report.generate_html_report(args.html_report)
+        html_path = report.generate_html_report(Path(args.html_report).expanduser())
         print(f"\nSaved self-contained HTML web report to {html_path}")
     elif report.html_report_path is not None:
         print(f"\nSaved self-contained HTML web report to {report.html_report_path}")
@@ -355,6 +389,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="When cell-type labels are absent on a single-sample dataset, cluster the paired "
         "multiome (RNA PCA + ATAC LSI Leiden) first to generate proxy cluster labels.",
+    )
+    p_bench.add_argument(
+        "--auto-cluster-modality",
+        default="joint",
+        choices=["joint", "rna", "atac"],
+        help="Modality used for --auto-cluster-cell-types (default: joint).",
     )
     p_bench.add_argument(
         "--auto-cluster-resolution",

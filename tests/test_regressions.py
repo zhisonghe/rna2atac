@@ -61,7 +61,7 @@ def test_cache_key_isolates_different_metacell_contents_in_same_dir(tmp_path) ->
     m2.pack_windows()
     m2.predict(show_progress=False)
     assert p2.api_calls_made > 0
-    assert p2.cache_hits < p2.api_calls_made + p2.cache_hits
+    assert p2.cache_hits == 0
 
 
 def test_parallel_and_sequential_predictions_are_bit_identical(tmp_path) -> None:
@@ -182,9 +182,10 @@ def test_pool_rejects_out_of_window_peak() -> None:
 
 
 def test_duplicate_ensembl_warns_and_small_n_rejected() -> None:
-    """Major #9 regression: duplicate Ensembl IDs emit warning; <3 cells raises ValueError."""
+    """Major #9 regression: duplicate Ensembl IDs warn & sum counts; <3 cells raises ValueError."""
     mock = generate_mock_multiome(n_cells=30, n_genes=20, n_peaks=10, seed=2)
     dup = mock.rna.copy()
+    expected_sum = dup.X[:, 0].toarray().ravel() + dup.X[:, 1].toarray().ravel()
     names = list(dup.var_names)
     names[1] = names[0] + ".5"  # versioned duplicate of gene 0
     dup.var_names = names
@@ -193,6 +194,7 @@ def test_duplicate_ensembl_warns_and_small_n_rejected() -> None:
         prep = prepare_rna_anndata(dup, n_pcs=5, n_neighbors=5)
     assert any("duplicate Ensembl" in str(w.message) for w in caught)
     assert prep.raw_counts_adata.n_vars == mock.rna.n_vars - 1
+    np.testing.assert_array_equal(prep.raw_counts_adata.X[:, 0].toarray().ravel(), expected_sum)
 
     with pytest.raises(ValueError, match="at least 3 cells"):
         prepare_rna_anndata(mock.rna[:2].copy())
@@ -247,3 +249,132 @@ def test_symmetric_denoised_gene_activity_benchmark() -> None:
     assert summ.loc["GeneActivity_MNN_on_RNA_emb", "foscttm"] < 0.25
     assert summ.loc["Hybrid_AG2_plus_GeneActivity", "foscttm"] < 0.20
     assert "cos_rel_pair_dist_median" in summ.columns
+
+
+def test_mock_ag2_cache_invalidation_corrupt_recovery_and_worker_cancellation(tmp_path) -> None:
+    """Verify mock AG2 seed/noise cache isolation, corrupt cache recovery, and fatal cancellation."""
+    mock = generate_mock_multiome(n_cells=200, n_genes=100, n_peaks=40, seed=21)
+    cache_dir = tmp_path / "ag2_hardening"
+
+    p1 = MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        cache_dir=cache_dir,
+        noise_std=0.02,
+        seed=21,
+    )
+    m1 = rna2atac.RNA2ATAC(mock.rna, mock.peaks_df, predictor=p1, cache_dir=cache_dir, seed=21)
+    m1.build_metacells(target_k=5, min_cells_per_metacell=10).pack_windows()
+    m1.predict(show_progress=False)
+    assert p1.api_calls_made > 0
+
+    # Changing seed or noise_std in the same cache_dir must NOT reuse stale predictions.
+    p2 = MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        cache_dir=cache_dir,
+        noise_std=0.10,
+        seed=21,
+    )
+    m2 = rna2atac.RNA2ATAC(mock.rna, mock.peaks_df, predictor=p2, cache_dir=cache_dir, seed=21)
+    m2.build_metacells(target_k=5, min_cells_per_metacell=10).pack_windows()
+    m2.predict(show_progress=False)
+    assert p2.api_calls_made == p1.api_calls_made
+    assert p2.cache_hits == 0
+
+    # Corrupting cached .npz files triggers graceful warning + recomputation.
+    npz_files = sorted(cache_dir.glob("*.npz"))
+    assert len(npz_files) > 0
+    for fpath in npz_files:
+        fpath.write_bytes(b"corrupt_not_a_zip")
+    p3 = MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        cache_dir=cache_dir,
+        noise_std=0.02,
+        seed=21,
+    )
+    m3 = rna2atac.RNA2ATAC(mock.rna, mock.peaks_df, predictor=p3, cache_dir=cache_dir, seed=21)
+    m3.build_metacells(target_k=5, min_cells_per_metacell=10).pack_windows()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        m3.predict(show_progress=False)
+    assert p3.api_calls_made >= 1
+    assert any("Corrupt or mismatched cache" in str(w.message) for w in caught)
+
+    # Fatal worker error cancels queued tasks in ThreadPoolExecutor.
+    call_counter = {"n": 0}
+
+    class FailingMockPredictor(MockAlphaGenome2Predictor):
+        def _predict_window_track(self, interval, conditioning_adata, condition_name):
+            call_counter["n"] += 1
+            raise RuntimeError("Fatal auth error")
+
+    p_fail = FailingMockPredictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        seed=21,
+    )
+    m_fail = rna2atac.RNA2ATAC(mock.rna, mock.peaks_df, predictor=p_fail, seed=21)
+    m_fail.build_metacells(target_k=8, min_cells_per_metacell=8).pack_windows()
+    planned = int(m_fail.budget_summary()["total_api_calls"])
+    with pytest.raises(RuntimeError, match="Fatal auth error"):
+        m_fail.predict(show_progress=False, max_workers=2)
+    assert call_counter["n"] < planned
+
+
+def test_budget_summary_non_mutation_scalar_peaks_chrm_and_validation() -> None:
+    """Verify budget_summary non-mutation, scalar parse_peaks, chrM rejection, & guards."""
+    # Scalar coordinate string parses without FileNotFoundError.
+    single = parse_peaks("chr1:100-200")
+    assert len(single) == 1
+    assert single.iloc[0]["chrom"] == "chr1"
+    assert int(single.iloc[0]["start"]) == 100
+    assert int(single.iloc[0]["end"]) == 200
+
+    # chrM peak is explicitly rejected by window packing rather than producing unclamped windows.
+    mito_df = parse_peaks("chrM:100-500")
+    with pytest.raises(ValueError, match="chrM"):
+        pack_peaks_into_intervals(mito_df, window_length=dna_client.SEQUENCE_LENGTH_1MB)
+
+    # budget_summary() does not mutate model.windows when windows is None.
+    mock = generate_mock_multiome(n_cells=160, n_genes=80, n_peaks=30, seed=22)
+    model = rna2atac.RNA2ATAC(mock.rna, mock.peaks_df, seed=22)
+    model.build_metacells(target_k=4, min_cells_per_metacell=10)
+    assert model.windows is None
+    summary = model.budget_summary()
+    assert int(summary["n_windows"]) >= 1
+    assert model.windows is None
+
+    # propagate_to_single_cells rejects non-finite inputs and unknown metacell labels.
+    from rna2atac.propagate import propagate_to_single_cells
+
+    bad_mc = np.zeros((2, len(mock.peaks_df)), dtype=np.float32)
+    bad_mc[0, 0] = np.nan
+    w = np.full((mock.rna.n_obs, 2), 0.5, dtype=np.float32)
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        propagate_to_single_cells(bad_mc, w, mock.peaks_df, mock.rna.obs, ["mc_0", "mc_1"])
+
+    good_mc = np.ones((2, len(mock.peaks_df)), dtype=np.float32)
+    with pytest.raises(ValueError, match="not present in `metacell_names`"):
+        propagate_to_single_cells(
+            good_mc,
+            w,
+            mock.peaks_df,
+            mock.rna.obs,
+            ["mc_0", "mc_1"],
+            metacell_labels=np.array(["mc_999"] * mock.rna.n_obs),
+        )
+
+    # annotate_pbmc_cell_types assigns Unknown (not CD14_Mono) when no PBMC markers exist.
+    from rna2atac.datasets import annotate_pbmc_cell_types
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ct = annotate_pbmc_cell_types(mock.rna, seed=22)
+    assert any("Unknown" in str(w.message) for w in caught)
+    assert set(ct.astype(str)) == {"Unknown"}

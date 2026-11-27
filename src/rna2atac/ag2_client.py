@@ -9,12 +9,13 @@ import random
 import re
 import threading
 import time
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import anndata as ad
 import dotenv
@@ -291,6 +292,10 @@ class BaseATACPredictor(ABC):
         peak_agg: PeakAggMethod = "mean",
         cache_dir: str | Path | None = None,
     ) -> None:
+        if peak_agg not in ("mean", "sum", "max"):
+            raise ValueError(
+                f"Unsupported peak_agg={peak_agg!r}. Choose from 'mean', 'sum', or 'max'."
+            )
         self.protocol: ProtocolChoice | str = (
             protocol if protocol is not None else self.default_protocol
         )
@@ -306,6 +311,10 @@ class BaseATACPredictor(ABC):
     def predictor_id(self) -> str:
         """Predictor class tag included in cache keys so backends and mocks never collide."""
         return type(self).__name__
+
+    def extra_cache_params(self) -> dict[str, Any]:
+        """Optional predictor-specific parameters hashed into cache keys (e.g. model version/seed)."""
+        return {}
 
     @abstractmethod
     def predict_metacell_peaks_all_channels(
@@ -355,7 +364,25 @@ class BaseWindowATACPredictor(BaseATACPredictor):
         """Predict `SC_ATAC` `TrackData` for one `(condition, genomic interval)` pair."""
 
     def _metadata_cache_path(self) -> Path | None:
-        return (self.cache_dir / "sc_atac_track_metadata.csv") if self.cache_dir else None
+        if self.cache_dir is None:
+            return None
+        extra = self.extra_cache_params()
+        if not extra:
+            tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.predictor_id)
+            scoped = self.cache_dir / f"sc_atac_track_metadata__{tag}.csv"
+            legacy = self.cache_dir / "sc_atac_track_metadata.csv"
+            # Preserve backwards-compatible read of existing v3 default live caches.
+            if (
+                not scoped.exists()
+                and legacy.exists()
+                and self.predictor_id == "AlphaGenome2Predictor"
+            ):
+                return legacy
+            return scoped
+        fp = hashlib.sha256(
+            json.dumps({"predictor": self.predictor_id, "extra": extra}, sort_keys=True).encode()
+        ).hexdigest()[:12]
+        return self.cache_dir / f"sc_atac_track_metadata__{fp}.csv"
 
     def _cache_path(
         self,
@@ -368,7 +395,7 @@ class BaseWindowATACPredictor(BaseATACPredictor):
         if self.cache_dir is None:
             return None
         interval = window.interval
-        key_payload = {
+        key_payload: dict[str, Any] = {
             "v": 3,
             "predictor": self.predictor_id,
             "cond_digest": conditioning_digest,
@@ -383,6 +410,9 @@ class BaseWindowATACPredictor(BaseATACPredictor):
                 for idx in window.peak_indices
             ],
         }
+        extra = self.extra_cache_params()
+        if extra:
+            key_payload["extra"] = extra
         digest = hashlib.sha256(json.dumps(key_payload, sort_keys=True).encode()).hexdigest()[:20]
         safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", metacell_name)
         return (
@@ -407,19 +437,27 @@ class BaseWindowATACPredictor(BaseATACPredictor):
 
         # Validate each metacell's conditioning AnnData and hash its content ONCE before the loop.
         conditioning_digests: dict[str, str] = {}
+        max_cond = (
+            self.max_conditioning_cells
+            if self.max_conditioning_cells is not None
+            else dna_client.MAX_CONDITIONING_CELLS
+        )
         for mc_name in metacell_names:
             cond_adata = conditioning_adatas[mc_name]
-            if cond_adata.n_obs > dna_client.MAX_CONDITIONING_CELLS:
+            if cond_adata.n_obs > max_cond:
                 raise ValueError(
                     f"Metacell {mc_name!r} has {cond_adata.n_obs} cells, "
-                    f"exceeding MAX_CONDITIONING_CELLS={dna_client.MAX_CONDITIONING_CELLS}."
+                    f"exceeding max_conditioning_cells={max_cond}."
                 )
             gene_counts_condition.from_anndata(cond_adata)
             conditioning_digests[mc_name] = _conditioning_content_digest(cond_adata)
 
         meta_path = self._metadata_cache_path()
         if self.last_track_metadata is None and meta_path is not None and meta_path.exists():
-            self.last_track_metadata = pd.read_csv(meta_path)
+            try:
+                self.last_track_metadata = pd.read_csv(meta_path)
+            except Exception:
+                self.last_track_metadata = None
 
         task_list = [
             (mc_idx, mc_name, window)
@@ -434,19 +472,49 @@ class BaseWindowATACPredictor(BaseATACPredictor):
         calls_before = self.api_calls_made
         hits_before = self.cache_hits
         state_lock = threading.Lock()
+        stop_event = threading.Event()
+
+        def _load_valid_cache(cache_path: Path, expected_peaks: int) -> Float32Array | None:
+            try:
+                with np.load(cache_path, allow_pickle=False) as cached_npz:
+                    if "scores" not in cached_npz.files:
+                        return None
+                    arr = np.asarray(cached_npz["scores"], dtype=np.float32).copy()
+                if (
+                    arr.ndim != 2
+                    or arr.shape[0] != expected_peaks
+                    or arr.shape[1] < 1
+                    or not np.all(np.isfinite(arr))
+                ):
+                    return None
+                return arr
+            except Exception:
+                return None
 
         def _evaluate_task(
             mc_idx: int,
             mc_name: str,
             window: PackedWindow,
         ) -> tuple[int, PackedWindow, Float32Array]:
+            if stop_event.is_set():
+                raise RuntimeError("Cancelled after earlier fatal prediction error.")
             cache_path = self._cache_path(mc_name, conditioning_digests[mc_name], window, peaks_df)
             if cache_path is not None and cache_path.exists():
-                with np.load(cache_path) as cached_npz:
-                    peak_scores = np.asarray(cached_npz["scores"], dtype=np.float32).copy()
-                with state_lock:
-                    self.cache_hits += 1
-                return mc_idx, window, peak_scores
+                cached_scores = _load_valid_cache(cache_path, len(window.peak_indices))
+                if cached_scores is not None:
+                    with state_lock:
+                        self.cache_hits += 1
+                    return mc_idx, window, cached_scores
+                # Corrupt or shape-mismatched cache file: warn, remove, and recompute cleanly.
+                warnings.warn(
+                    f"Corrupt or mismatched cache file {cache_path.name}; deleting and recomputing.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                cache_path.unlink(missing_ok=True)
+
+            if stop_event.is_set():
+                raise RuntimeError("Cancelled after earlier fatal prediction error.")
 
             track = self._predict_window_track(
                 interval=window.interval,
@@ -498,14 +566,22 @@ class BaseWindowATACPredictor(BaseATACPredictor):
                     res_mc, res_win, scores = _evaluate_task(mc_idx, mc_name, window)
                     _record_result(res_mc, res_win, scores)
             else:
-                with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+                executor = ThreadPoolExecutor(max_workers=effective_workers)
+                try:
                     futures = [
                         executor.submit(_evaluate_task, mc_idx, mc_name, window)
                         for mc_idx, mc_name, window in task_list
                     ]
                     for future in as_completed(futures):
-                        res_mc, res_win, scores = future.result()
+                        try:
+                            res_mc, res_win, scores = future.result()
+                        except Exception:
+                            stop_event.set()
+                            executor.shutdown(wait=False, cancel_futures=True)
+                            raise
                         _record_result(res_mc, res_win, scores)
+                finally:
+                    executor.shutdown(wait=not stop_event.is_set(), cancel_futures=True)
         finally:
             progress_bar.close()
 
@@ -557,17 +633,22 @@ class AlphaGenome2Predictor(BaseWindowATACPredictor):
         protocol: ProtocolChoice | str = "10x_scatac",
         peak_agg: PeakAggMethod = "mean",
         cache_dir: str | Path | None = None,
+        model_version: str | None = None,
         max_retries: int = 4,
         base_backoff_s: float = 2.0,
         timeout: float | None = 120.0,
     ) -> None:
         super().__init__(protocol=protocol, peak_agg=peak_agg, cache_dir=cache_dir)
         self._explicit_api_key: str | None = api_key
+        self.model_version: str | None = model_version
         self._timeout: float | None = timeout
         self._client: dna_client.DnaClient | None = None
         self._client_lock = threading.Lock()
         self.max_retries: int = max_retries
         self.base_backoff_s: float = base_backoff_s
+
+    def extra_cache_params(self) -> dict[str, Any]:
+        return {"model_version": self.model_version} if self.model_version is not None else {}
 
     def _ensure_client(self) -> dna_client.DnaClient:
         """Thread-safely and lazily initialize the gRPC AlphaGenome 2 client on cache miss."""
@@ -582,7 +663,10 @@ class AlphaGenome2Predictor(BaseWindowATACPredictor):
                         "Register at https://deepmind.google.com/science/alphagenome/ "
                         "and save it to ~/.env."
                     )
-                self._client = dna_client.create(api_key=resolved_key, timeout=self._timeout)
+                create_kwargs: dict[str, Any] = {"api_key": resolved_key, "timeout": self._timeout}
+                if self.model_version is not None:
+                    create_kwargs["model_version"] = self.model_version
+                self._client = dna_client.create(**create_kwargs)
         return self._client
 
     def encode_cells_diagnostic(
@@ -706,6 +790,18 @@ class MockAlphaGenome2Predictor(BaseWindowATACPredictor):
         self._resolution = int(resolution)
         self._noise_std = float(noise_std)
         self._seed = int(seed)
+        h = hashlib.sha256()
+        h.update(np.ascontiguousarray(self._tf_to_peak, dtype=np.float64).tobytes())
+        h.update(np.ascontiguousarray(self._constitutive, dtype=np.float64).tobytes())
+        self._weights_digest = h.hexdigest()[:16]
+
+    def extra_cache_params(self) -> dict[str, Any]:
+        return {
+            "seed": self._seed,
+            "noise_std": self._noise_std,
+            "resolution": self._resolution,
+            "weights_digest": self._weights_digest,
+        }
 
     def _infer_latent_program_from_rna(self, conditioning_adata: ad.AnnData) -> np.ndarray:
         """Estimate mock TF program weights from the conditioning cells' mean gene counts."""
