@@ -1036,6 +1036,24 @@ def run_disjoint_vertical_benchmark(
         if cell_type_key is not None and cell_type_key in atac_obs_df.columns
         else None
     )
+    if ct_rna is not None and ct_atac is not None:
+        if len(np.unique(np.concatenate([ct_rna, ct_atac]))) < 2:
+            warnings.warn(
+                f"Cell-type column {cell_type_key!r} has fewer than 2 unique classes; "
+                "skipping cell-type label-based metrics.",
+                UserWarning,
+                stacklevel=2,
+            )
+            ct_rna = None
+            ct_atac = None
+    elif cell_type_key is not None:
+        warnings.warn(
+            f"Cell-type column {cell_type_key!r} not found in `.obs`; skipping cell-type "
+            "label-based metrics (label transfer, ASW_CT, cLISI, Leiden ARI/NMI, "
+            "ASW_modality/batch, bio_score, scib_overall) and computing label-free metrics only.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     # Detect multi-sample mode (Setup 2: >= 2 distinct samples).
     rna_samples: np.ndarray | None = None

@@ -103,7 +103,7 @@ The benchmark accepts **two native input formats**:
 | **ATAC peak coordinates** | GRCh38 `chrom`, `start`, `end` columns in `atac.var` **or** coordinate strings (`chr1:1000-1500` / `chr1-1000-1500`) in `atac.var_names` (auto-parsed). | Automatic; non-primary contigs are dropped with a warning. |
 | **RNA gene intervals *(for Strategy 1 GeneActivity & Strategy 4 GLUE)*** | `rna.var["interval"]` (`"chr1:start-end"`) **or** `chrom`/`start`/`end` columns in `rna.var`. | If absent, pass `--gene-annotation genes.gtf` (GTF/GFF/BED/TSV) to map by Ensembl ID or symbol; otherwise Strategy 1 & GLUE are skipped gracefully. |
 | **Sample / donor column *(optional)*** | `.obs` column identifying samples (on `mdata.obs` or either modality's `.obs`). | `--sample-key sample`. Omit for single-sample datasets. |
-| **Cell-type labels *(optional)*** | `.obs` column used **only for post-hoc evaluation** (never exposed during integration). | `--cell-type-key cell_type`, or `--cell-type-key none` for fully label-free evaluation (withheld-modality imputation + `iLISI`). |
+| **Cell-type labels *(optional)*** | `.obs` column used **only for post-hoc evaluation** (never exposed during integration). | `--cell-type-key cell_type`. If the column is missing (or `--cell-type-key none`), cell-type metrics are **skipped cleanly with a warning** (never throwing an error) and label-free metrics (withheld-modality imputation + `iLISI`) are computed instead. For **single-sample** datasets without labels, pass `--auto-cluster-cell-types` (`auto_cluster_single_sample=True`) to optionally cluster the paired multiome (`[RNA PCA | ATAC LSI]` Leiden) first as proxy cluster labels. |
 
 ### Step 3 — Preview Metacell & AG2 API Budget (`--dry-run`, 0 API Calls)
 
@@ -168,6 +168,7 @@ Remove `--dry-run` and specify `--cache-dir` and `--output-dir`. By default, the
 ```
 
 **Useful optional flags:**
+* `--auto-cluster-cell-types --auto-cluster-resolution 0.6` — for **single-sample** datasets with no cell-type labels, clusters the paired multiome (`[RNA PCA | ATAC LSI]` Leiden) prior to the 50/50 split to compute cluster-based metrics instead of skipping them.
 * `--run-open-ccre --open-ccre-chroms chr22` — also runs the unbiased open-vs-closed ENCODE4 cCRE peak-overlap benchmark (adds ROC/PR curves and class-stratified overlap table to the HTML report).
 * `--include-raw-atac` — additionally evaluates all strategies on raw un-denoised ATAC alongside symmetric ATAC-only $M^2$ denoised ATAC.
 * `--target-k-per-sample 20` — fix the metacell count $K$ per sample instead of adaptive `--cells-per-metacell 80`.

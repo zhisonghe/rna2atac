@@ -29,8 +29,9 @@ from typing import Any, Literal
 import anndata as ad
 import numpy as np
 import pandas as pd
+import scanpy as sc
 
-from rna2atac._matrix import as_csr_matrix, as_dataframe
+from rna2atac._matrix import as_csr_matrix, as_dataframe, l2_normalize_rows
 from rna2atac.ag2_client import BaseATACPredictor
 from rna2atac.api import RNA2ATAC
 from rna2atac.ccres import (
@@ -40,7 +41,7 @@ from rna2atac.ccres import (
     select_da_ccre_windows,
     select_unbiased_ccres,
 )
-from rna2atac.denoise import KernelType, denoise_atac_wknn
+from rna2atac.denoise import KernelType, compute_atac_lsi_embedding, denoise_atac_wknn
 from rna2atac.disjoint_benchmark import (
     DisjointIntegrationResult,
     DisjointMultiomeSplit,
@@ -77,6 +78,8 @@ class BenchmarkConfig:
 
     sample_key: str | None = None
     cell_type_key: str | None = "cell_type"
+    auto_cluster_single_sample: bool = False
+    auto_cluster_resolution: float = 0.6
     rna_mod_key: str | None = None
     atac_mod_key: str | None = None
     rna_counts_layer: str | None = None
@@ -225,9 +228,10 @@ class MultiomeBenchmarkResult:
             emb_payload["rna_cell_names"] = np.asarray(first_res.rna_cell_names, dtype=object)
             emb_payload["atac_cell_names"] = np.asarray(first_res.atac_cell_names, dtype=object)
             if self.rna_obs_eval is not None and self.atac_obs_eval is not None:
+                active_ct_key = self.metadata.get("active_cell_type_key", self.config.cell_type_key)
                 for key_name, col_key in (
                     ("samples", self.config.sample_key),
-                    ("cell_types", self.config.cell_type_key),
+                    ("cell_types", active_ct_key),
                 ):
                     if (
                         col_key is not None
@@ -854,6 +858,62 @@ def _aggregate_setup1_tables(per_sample_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("method")
 
 
+def _cluster_paired_multiome_labels(
+    rna: ad.AnnData,
+    atac: ad.AnnData,
+    *,
+    resolution: float = 0.6,
+    n_components: int = 20,
+    seed: int = 42,
+) -> np.ndarray:
+    """Cluster a single-sample paired multiome via joint L2-normalized `[RNA PCA | ATAC LSI]`.
+
+    Uses equal weight across RNA and ATAC so generated pseudo-cell-type labels reflect joint
+    multimodal cell states rather than either modality alone.
+    """
+    rna_tmp = rna.copy()
+    rna_tmp.X = as_csr_matrix(rna_tmp.X, dtype=np.float32)
+    sc.pp.normalize_total(rna_tmp, target_sum=1e4)
+    sc.pp.log1p(rna_tmp)
+    n_hvg = min(2000, rna_tmp.n_vars)
+    if n_hvg < rna_tmp.n_vars and rna_tmp.n_obs >= 20:
+        sc.pp.highly_variable_genes(rna_tmp, n_top_genes=n_hvg, flavor="seurat", subset=True)
+    n_pcs = max(2, min(n_components, rna_tmp.n_obs - 2, rna_tmp.n_vars - 2))
+    sc.tl.pca(rna_tmp, n_comps=n_pcs, random_state=seed)
+    rna_pca = l2_normalize_rows(np.asarray(rna_tmp.obsm["X_pca"], dtype=np.float64))
+
+    atac_lsi = l2_normalize_rows(
+        compute_atac_lsi_embedding(
+            atac,
+            n_components=max(2, min(n_components, atac.n_obs - 2, atac.n_vars - 2)),
+            drop_first_component=True,
+            seed=seed,
+        )
+    )
+    joint_emb = l2_normalize_rows(np.hstack([rna_pca, atac_lsi]))
+
+    holder = ad.AnnData(X=np.zeros((rna.n_obs, 1), dtype=np.float32))
+    holder.obsm["X_multiome"] = joint_emb
+    sc.pp.neighbors(
+        holder,
+        n_neighbors=min(15, max(2, rna.n_obs - 1)),
+        use_rep="X_multiome",
+        metric="cosine",
+        random_state=seed,
+    )
+    sc.tl.leiden(
+        holder,
+        resolution=resolution,
+        key_added="_multiome_leiden",
+        flavor="igraph",
+        n_iterations=2,
+        directed=False,
+        random_state=seed,
+    )
+    raw_ids = holder.obs["_multiome_leiden"].astype(str).to_numpy()
+    return np.array([f"cluster_{cid}" for cid in raw_ids], dtype=object)
+
+
 def _slice_disjoint_split(
     split: DisjointMultiomeSplit,
     sample_key: str,
@@ -934,12 +994,76 @@ def run_multiome_benchmark(
     else:
         sample_names = ["all"]
 
+    # Resolve cell-type labels cleanly without throwing if absent.
+    active_cell_type_key: str | None = None
+    cell_type_source = "none"
+    has_provided_ct = (
+        cfg.cell_type_key is not None
+        and cfg.cell_type_key in obs_df.columns
+        and obs_df[cfg.cell_type_key].dropna().astype(str).nunique() >= 2
+    )
+    if has_provided_ct:
+        active_cell_type_key = cfg.cell_type_key
+        cell_type_source = "provided"
+    else:
+        if cfg.auto_cluster_single_sample and active_sample_key is None:
+            auto_labels = _cluster_paired_multiome_labels(
+                rna_full,
+                atac_full,
+                resolution=cfg.auto_cluster_resolution,
+                n_components=cfg.n_components,
+                seed=cfg.seed,
+            )
+            n_auto_clusters = int(len(np.unique(auto_labels)))
+            if n_auto_clusters >= 2:
+                active_cell_type_key = "_auto_multiome_cluster"
+                cell_type_source = "auto_multiome_leiden"
+                rna_full.obs[active_cell_type_key] = auto_labels
+                atac_full.obs[active_cell_type_key] = auto_labels
+                warnings.warn(
+                    f"No cell-type labels found (cell_type_key={cfg.cell_type_key!r}); "
+                    f"generated {n_auto_clusters} joint RNA+ATAC multiome Leiden clusters "
+                    f"(resolution={cfg.auto_cluster_resolution}) as proxy labels for this "
+                    "single-sample dataset.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            else:
+                warnings.warn(
+                    "Auto-clustering produced fewer than 2 clusters; skipping cell-type "
+                    "label-based metrics (computing label-free withheld-modality imputation "
+                    "and iLISI mixing metrics only).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        else:
+            extra_hint = (
+                " Note: `auto_cluster_single_sample=True` only applies to single-sample datasets "
+                "(disabled for multi-sample datasets to avoid confounding clusters with sample batch effects)."
+                if cfg.auto_cluster_single_sample and active_sample_key is not None
+                else (
+                    " For single-sample datasets, you may optionally set "
+                    "`auto_cluster_single_sample=True` (CLI: `--auto-cluster-cell-types`) to "
+                    "cluster the paired multiome first."
+                    if active_sample_key is None
+                    else ""
+                )
+            )
+            warnings.warn(
+                f"Cell-type labels are unavailable (cell_type_key={cfg.cell_type_key!r} not found "
+                "or <2 classes); skipping cell-type label-based metrics (label transfer, ASW_CT, "
+                "cLISI, Leiden ARI/NMI, ASW_modality/batch, bio_score, scib_overall) and "
+                f"evaluating on label-free metrics instead.{extra_hint}",
+                UserWarning,
+                stacklevel=2,
+            )
+
     # Stratified 50/50 split per sample so Setup 1 and Setup 2 share identical cell partitions.
     split_all = split_multiome_disjoint(
         rna_full,
         atac_full,
         atac_fraction=cfg.atac_fraction,
-        stratify_key=cfg.cell_type_key,
+        stratify_key=active_cell_type_key,
         sample_key=active_sample_key,
         seed=cfg.seed,
     )
@@ -1104,7 +1228,7 @@ def run_multiome_benchmark(
                 split_s,
                 pred_s,
                 atac_ccre_target_s,
-                cell_type_key=cfg.cell_type_key,
+                cell_type_key=active_cell_type_key,
                 sample_key=None,
                 n_components=cfg.n_components,
                 harmony_theta=cfg.harmony_theta,
@@ -1125,7 +1249,7 @@ def run_multiome_benchmark(
                     split_s,
                     pred_s,
                     atac_ccre_raw_s,
-                    cell_type_key=cfg.cell_type_key,
+                    cell_type_key=active_cell_type_key,
                     sample_key=None,
                     n_components=cfg.n_components,
                     harmony_theta=cfg.harmony_theta,
@@ -1182,7 +1306,7 @@ def run_multiome_benchmark(
             split_all,
             shared_pred_res.pred_atac,
             atac_ccre_target_all,
-            cell_type_key=cfg.cell_type_key,
+            cell_type_key=active_cell_type_key,
             sample_key=active_sample_key,
             feature_scaling=cfg.feature_scaling,
             n_components=cfg.n_components,
@@ -1200,7 +1324,7 @@ def run_multiome_benchmark(
                 split_all,
                 shared_pred_res.pred_atac,
                 atac_ccre_raw_all,
-                cell_type_key=cfg.cell_type_key,
+                cell_type_key=active_cell_type_key,
                 sample_key=active_sample_key,
                 feature_scaling=cfg.feature_scaling,
                 n_components=cfg.n_components,
@@ -1257,7 +1381,7 @@ def run_multiome_benchmark(
             open_pred.pred_atac,
             atac_full,
             min_overlap_bp=cfg.min_overlap_bp,
-            cell_type_key=cfg.cell_type_key or "cell_type",
+            cell_type_key=active_cell_type_key or "__no_cell_type__",
         )
 
     result = MultiomeBenchmarkResult(
@@ -1282,6 +1406,8 @@ def run_multiome_benchmark(
             "n_atac_half": int(split_all.atac_half.n_obs),
             "n_samples": int(len(sample_names)),
             "multi_sample": active_sample_key is not None,
+            "active_cell_type_key": active_cell_type_key,
+            "cell_type_source": cell_type_source,
             "n_target_features": int(len(shared_peaks_df)) if shared_peaks_df is not None else 0,
             "total_api_calls_made": int(budget_table["api_calls_made"].sum())
             if "api_calls_made" in budget_table.columns

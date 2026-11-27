@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import warnings
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -368,3 +369,100 @@ def test_per_sample_windows_label_free_and_cli_dry_run(tmp_path: Path) -> None:
     assert proc.returncode == 0, f"CLI failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "Dry run complete" in proc.stdout
     assert "S1" in proc.stdout and "S2" in proc.stdout and "S3" in proc.stdout
+
+
+def test_missing_cell_types_warns_skips_and_supports_single_sample_auto_clustering(
+    tmp_path: Path,
+) -> None:
+    """Missing cell-type labels should warn (never throw) and support single-sample clustering."""
+    rna, atac, mock = _make_three_sample_mock_multiome(seed=77)
+    rna_no_ct = rna.copy()
+    atac_no_ct = atac.copy()
+    rna_no_ct.obs = rna_no_ct.obs.drop(columns=["cell_type"])
+    atac_no_ct.obs = atac_no_ct.obs.drop(columns=["cell_type"])
+
+    predictor = rna2atac.MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        cache_dir=tmp_path / "cache_noct",
+        seed=77,
+    )
+
+    # 1. Multi-sample dataset with missing "cell_type" column + auto_cluster_single_sample=True:
+    #    must NOT throw, must emit warning that cell-type metrics are skipped (single-sample only),
+    #    and must still finish Setup 1 & Setup 2 with label-free metrics + HTML report.
+    cfg_ms = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",  # deliberately absent from .obs
+        auto_cluster_single_sample=True,
+        setups=("per_sample", "all_independent"),
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=3,
+        min_cells_per_metacell=8,
+        denoise_k=10,
+        n_components=10,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=False,
+        cache_dir=tmp_path / "cache_noct",
+        output_dir=tmp_path / "out_ms_noct",
+        seed=77,
+    )
+    with warnings.catch_warnings(record=True) as caught_ms:
+        warnings.simplefilter("always")
+        rep_ms = rna2atac.run_multiome_benchmark(
+            rna_no_ct, atac_no_ct, config=cfg_ms, predictor=predictor
+        )
+    ms_msgs = [str(w.message) for w in caught_ms]
+    assert any("skipping cell-type label-based metrics" in m for m in ms_msgs)
+    assert rep_ms.metadata["cell_type_source"] == "none"
+    assert rep_ms.metadata["active_cell_type_key"] is None
+    assert (
+        rep_ms.setup1_summary is not None and "bio_score_mean" not in rep_ms.setup1_summary.columns
+    )
+    assert (
+        rep_ms.setup2_summary is not None
+        and "withheld_atac_lsi_cos" in rep_ms.setup2_summary.columns
+    )
+    ms_html = (tmp_path / "out_ms_noct" / "benchmark_report.html").read_text(encoding="utf-8")
+    assert "Label-Free Mode" in ms_html
+
+    # 2. Single-sample dataset without cell-type labels + auto_cluster_single_sample=True:
+    #    clusters the paired multiome first and computes full label-based metrics + HTML report.
+    s1_mask = rna_no_ct.obs["sample"].astype(str).to_numpy() == "S1"
+    rna_s1 = rna_no_ct[s1_mask].copy()
+    atac_s1 = atac_no_ct[s1_mask].copy()
+    cfg_s1 = rna2atac.BenchmarkConfig(
+        sample_key=None,
+        cell_type_key="cell_type",  # absent
+        auto_cluster_single_sample=True,
+        auto_cluster_resolution=0.6,
+        setups=("per_sample",),
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=4,
+        min_cells_per_metacell=8,
+        denoise_k=10,
+        n_components=10,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=False,
+        cache_dir=tmp_path / "cache_noct",
+        output_dir=tmp_path / "out_s1_autoclust",
+        seed=77,
+    )
+    with warnings.catch_warnings(record=True) as caught_s1:
+        warnings.simplefilter("always")
+        rep_s1 = rna2atac.run_multiome_benchmark(
+            rna_s1, atac_s1, config=cfg_s1, predictor=predictor
+        )
+    s1_msgs = [str(w.message) for w in caught_s1]
+    assert any("joint RNA+ATAC multiome Leiden clusters" in m for m in s1_msgs)
+    assert rep_s1.metadata["cell_type_source"] == "auto_multiome_leiden"
+    assert rep_s1.setup1_summary is not None
+    assert "bio_score_mean" in rep_s1.setup1_summary.columns
+    assert "scib_overall_mean" in rep_s1.setup1_summary.columns
+    s1_html = (tmp_path / "out_s1_autoclust" / "benchmark_report.html").read_text(encoding="utf-8")
+    assert "Auto-Clustered Multiome Proxy Labels" in s1_html

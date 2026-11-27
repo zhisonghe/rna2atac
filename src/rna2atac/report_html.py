@@ -838,6 +838,9 @@ def generate_benchmark_html_report(
     if plt is not None and report.setup2_summary is not None:
         fig_s2_uri = _render_setup2_figure(plt, report.setup2_summary, report.setup1_summary)
 
+    active_ct_key = meta.get("active_cell_type_key", cfg.cell_type_key)
+    ct_source = str(meta.get("cell_type_source", "provided" if active_ct_key else "none"))
+
     fig_umap_uri: str | None = None
     umap_caption = ""
     if plt is not None and include_umaps:
@@ -849,13 +852,16 @@ def generate_benchmark_html_report(
                 rna_obs=report.rna_obs_eval,
                 atac_obs=report.atac_obs_eval,
                 sample_key=cfg.sample_key,
-                cell_type_key=cfg.cell_type_key,
+                cell_type_key=active_ct_key,
                 max_cells=max_umap_cells,
                 seed=seed,
             )
             umap_caption = (
                 f"Joint UMAP embeddings across all {2 * n_samples} independent sample×modality batches "
                 "(Setup 2), colored by modality, sample/donor, and cell type."
+                if active_ct_key
+                else f"Joint UMAP embeddings across all {2 * n_samples} independent sample×modality batches "
+                "(Setup 2), colored by modality and sample/donor (label-free mode)."
             )
         elif report.setup1_results and report.setup1_per_sample is not None:
             first_sample = report.samples[0]
@@ -871,13 +877,16 @@ def generate_benchmark_html_report(
                     rna_obs=report.rna_obs_eval,
                     atac_obs=report.atac_obs_eval,
                     sample_key=None,
-                    cell_type_key=cfg.cell_type_key,
+                    cell_type_key=active_ct_key,
                     max_cells=max_umap_cells,
                     seed=seed,
                 )
                 umap_caption = (
                     f"Joint UMAP embeddings for sample `{first_sample}` (Setup 1), colored by modality "
                     "and cell type."
+                    if active_ct_key
+                    else f"Joint UMAP embeddings for sample `{first_sample}` (Setup 1), colored by modality "
+                    "(label-free mode)."
                 )
 
     fig_open_uri: str | None = None
@@ -909,6 +918,22 @@ def generate_benchmark_html_report(
         if len(report.budget_table) > 0
         else "<p>No prediction budget entries recorded.</p>"
     )
+    ct_notice_html = ""
+    if ct_source == "none":
+        ct_notice_html = (
+            '<div class="callout amber"><strong>Cell-Type Labels Unavailable (Label-Free Mode):</strong> '
+            "Cell-type label-based metrics (label transfer, ASW<sub>CT</sub>, cLISI, Leiden ARI/NMI, "
+            "ASW<sub>Mod</sub>/ASW<sub>2S</sub>, Bio, scIB) were skipped without error; methods are "
+            "evaluated using label-free withheld-modality imputation cosine and iLISI mixing metrics.</div>"
+        )
+    elif ct_source == "auto_multiome_leiden":
+        ct_notice_html = (
+            '<div class="callout amber"><strong>Auto-Clustered Multiome Proxy Labels (Single-Sample Mode):</strong> '
+            "No cell-type annotations were provided, so joint RNA PCA + ATAC LSI Leiden clustering "
+            f"(<code>resolution={cfg.auto_cluster_resolution}</code>) was run on the paired multiome "
+            "prior to the 50/50 split to compute cluster-level evaluation metrics.</div>"
+        )
+
     sections_html.append(
         f"""
 <section class="card" id="sec-overview">
@@ -920,12 +945,13 @@ def generate_benchmark_html_report(
     <strong>Run Configuration:</strong>
     Samples = <code>{html.escape(", ".join(report.samples))}</code> ·
     <code>sample_key={html.escape(str(cfg.sample_key))}</code> ·
-    <code>cell_type_key={html.escape(str(cfg.cell_type_key))}</code> ·
+    <code>cell_type_key={html.escape(str(active_ct_key))}</code> ({html.escape(ct_source)}) ·
     <code>window_selection_mode={html.escape(cfg.window_selection_mode)}</code> ·
     <code>denoise_atac={cfg.denoise_atac}</code> ·
     <code>feature_scaling={html.escape(cfg.feature_scaling)}</code> ·
     <code>elapsed={_fmt_num(meta.get("elapsed_total_s"), 1)}s</code>
   </div>
+  {ct_notice_html}
   <h3>Per-Sample Metacell &amp; API Budget Summary</h3>
   {budget_table_html}
 </section>
@@ -1072,9 +1098,9 @@ def generate_benchmark_html_report(
     if report.open_ccre_recovery is not None:
         toc_links.append('<a href="#sec-open-ccre">Open-vs-Closed cCRE Recovery</a>')
         ov_cols = [
-            ("n_total", "Total cCREs", 0, False),
-            ("n_open_called", "Called Open", 0, False),
-            ("open_rate", "Open %", 1, True),
+            ("n_ccres", "Total cCREs", 0, False),
+            ("n_called_open", "Called Open", 0, False),
+            ("called_open_frac", "Open %", 1, True),
             ("auprc", "AUPRC ↑", 4, False),
             ("auroc", "AUROC ↑", 4, False),
             ("precision_at_n", "Prec@N ↑", 1, True),
@@ -1177,6 +1203,9 @@ def generate_benchmark_html_report(
   .callout {{
     border-left: 4px solid var(--accent); background: #eff6ff; padding: 0.85rem 1.1rem;
     border-radius: 0 8px 8px 0; margin: 1rem 0 1.2rem; font-size: 0.92rem;
+  }}
+  .callout.amber {{
+    border-left-color: #d97706; background: #fffbeb;
   }}
   .table-wrap {{
     overflow-x: auto; margin: 0.9rem 0 1.25rem; border: 1px solid var(--border); border-radius: 10px;

@@ -147,6 +147,8 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
     cfg = BenchmarkConfig(
         sample_key=args.sample_key,
         cell_type_key=args.cell_type_key if args.cell_type_key != "none" else None,
+        auto_cluster_single_sample=args.auto_cluster_cell_types,
+        auto_cluster_resolution=args.auto_cluster_resolution,
         rna_mod_key=args.rna_mod_key,
         atac_mod_key=args.atac_mod_key,
         rna_counts_layer=args.rna_counts_layer,
@@ -215,6 +217,9 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
             for c in [
                 "strategy",
                 "n_samples",
+                "withheld_atac_lsi_cos_mean",
+                "withheld_rna_pca_cos_mean",
+                "ilisi_norm_mean",
                 "lt_f1_rna2atac_mean",
                 "lt_f1_atac2rna_mean",
                 "bio_score_mean",
@@ -232,6 +237,8 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
             c
             for c in [
                 "strategy",
+                "withheld_atac_lsi_cos",
+                "withheld_rna_pca_cos",
                 "lt_f1_rna2atac",
                 "lt_f1_atac2rna",
                 "ilisi_norm",
@@ -340,7 +347,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument(
         "--cell-type-key",
         default="cell_type",
-        help=".obs column with cell-type labels (pass 'none' for label-free mode).",
+        help=".obs column with cell-type labels (if missing or 'none', label-based metrics are "
+        "skipped with a warning unless --auto-cluster-cell-types is used on a single-sample dataset).",
+    )
+    p_bench.add_argument(
+        "--auto-cluster-cell-types",
+        action="store_true",
+        help="When cell-type labels are absent on a single-sample dataset, cluster the paired "
+        "multiome (RNA PCA + ATAC LSI Leiden) first to generate proxy cluster labels.",
+    )
+    p_bench.add_argument(
+        "--auto-cluster-resolution",
+        type=float,
+        default=0.6,
+        help="Leiden resolution for --auto-cluster-cell-types (default: 0.6).",
     )
     p_bench.add_argument("--rna-counts-layer", default=None)
     p_bench.add_argument("--atac-counts-layer", default=None)
