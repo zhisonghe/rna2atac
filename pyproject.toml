@@ -31,6 +31,14 @@ sequoia = [
     "pyyaml>=6.0",
     "torch>=2.6.0",
 ]
+# Optional dependencies for the disjoint 50/50 vertical/diagonal integration benchmark.
+integration = [
+    "harmonypy>=2.0.0",
+    "pot>=0.9.0",
+    "scglue>=0.5.0",
+    "snapatac2>=2.8.0",
+    "torch>=2.6.0",
+]
 
 [project.scripts]
 rna2atac = "rna2atac.cli:main"

@@ -32,6 +32,13 @@ from rna2atac.denoise import (
     denoise_atac_wknn,
     diffuse_matrix,
 )
+from rna2atac.disjoint_benchmark import (
+    DisjointIntegrationResult,
+    DisjointMultiomeSplit,
+    evaluate_disjoint_integration,
+    run_disjoint_vertical_benchmark,
+    split_multiome_disjoint,
+)
 from rna2atac.evaluate import (
     OpenCCRERecoveryResult,
     evaluate_open_ccre_recovery,
@@ -75,6 +82,8 @@ __all__ = [
     "AlphaGenome2Predictor",
     "BaseATACPredictor",
     "BaseWindowATACPredictor",
+    "DisjointIntegrationResult",
+    "DisjointMultiomeSplit",
     "IntegrationResult",
     "MetacellPredictionResult",
     "MetacellResult",
@@ -104,6 +113,7 @@ __all__ = [
     "download_encode_ccres",
     "estimate_api_budget",
     "evaluate_cross_modal_embedding",
+    "evaluate_disjoint_integration",
     "evaluate_open_ccre_recovery",
     "evaluate_predictions",
     "extract_peak_one_hot_windows",
@@ -121,6 +131,7 @@ __all__ = [
     "read_10x_multiome_h5",
     "repropagate_with_method",
     "run_cross_modal_integration_benchmark",
+    "run_disjoint_vertical_benchmark",
     "run_rna2atac_pipeline",
     "select_da_ccre_windows",
     "select_dense_pilot_peaks",
@@ -128,5 +139,6 @@ __all__ = [
     "select_sc_atac_track_indices",
     "select_unbiased_ccres",
     "smooth_tf_expression_knn",
+    "split_multiome_disjoint",
     "write_mock_genome_fasta",
 ]

@@ -58,6 +58,13 @@ uv sync --python 3.12 --extra sequoia
 uv pip install "git+https://github.com/quadbio/sequoia.git"
 ```
 
+### Optional: Disjoint Vertical Integration Suite (`harmonypy`, `snapatac2`, `pot`, `scglue`)
+To run all four integration strategy families in `run_disjoint_vertical_benchmark` (Gene-space CCA + Harmony, ATAC-space SVD / native SnapATAC2 spectral embedding + Harmony, Hybrid Concat + Harmony, Sinkhorn Optimal Transport, and GLUE):
+
+```bash
+uv sync --python 3.12 --extra integration
+```
+
 ---
 
 ## Quickstart (Interactive Notebook Python API)
@@ -290,11 +297,14 @@ All types below are exported directly from `rna2atac`:
 * `diffuse_matrix(transition, x, *, n_steps=2) -> ndarray`
 * `denoise_atac_wknn(atac, *, lsi_source_atac=None, k=30, n_steps=2, kernel="gaussian", ka=None, n_lsi=30, drop_first_lsi=True, library_norm=True, target_sum=1e4, seed=42) -> AnnData`
 
-#### Cross-Modal Integration & Evaluation (`integrate`, `evaluate`)
+#### Cross-Modal Integration, Disjoint Vertical Benchmark & Evaluation (`integrate`, `disjoint_benchmark`, `evaluate`)
 * `compute_gene_activity(atac, rna, *, upstream_bp=2_000, length_normalize=True) -> AnnData`
 * `evaluate_cross_modal_embedding(ref_emb, qry_emb, *, cell_types=None, k_transfer=15, method_name="integration", cell_names=None) -> IntegrationResult`
   * Key metrics: `rel_pair_dist_median` (linear Euclidean chord distance ratio, `j != i`), `cos_rel_pair_dist_median`, `within_ct_rel_dist_median`, `foscttm` (symmetric mid-rank tie-corrected), `median_rank_pct`, `top5pct_recall`, `label_transfer_acc_rna2atac`, `label_transfer_macro_f1_rna2atac`, `label_transfer_acc_atac2rna`, `modality_mixing`, plus `per_cell_type_metrics`.
 * `run_cross_modal_integration_benchmark(rna, measured_atac_ccre, pred_atac_ccre, *, measured_atac_full=None, cell_type_key="cell_type", n_components=25, k_mnn=20, k_anchor=30, hybrid_ag2_weight=0.5, denoise_gene_activity=False, seed=42) -> tuple[DataFrame, dict[str, IntegrationResult]]`
+* `split_multiome_disjoint(rna, atac, *, rna_frac=0.5, stratify_key="cell_type", seed=42) -> DisjointMultiomeSplit` — stratified 50/50 split into disjoint RNA-only and ATAC-only cells with withheld-modality ground truth preserved strictly for post-hoc evaluation.
+* `evaluate_disjoint_integration(rna_emb, atac_emb, *, rna_cell_types=None, atac_cell_types=None, rna_withheld_atac_lsi=None, atac_withheld_rna_pca=None, method_name="integration", strategy="", k_transfer=15, k_lisi=90, seed=42) -> DisjointIntegrationResult` — scIB-style bio conservation (`lt_acc`/`lt_f1`, `asw_cell_type`, `clisi_norm`, Leiden `ARI`/`NMI`, label-free withheld-modality imputation cosine) + modality mixing (`ilisi_norm`, `asw_modality`) → `scib_overall`.
+* `run_disjoint_vertical_benchmark(rna_a, atac_b_ccre, pred_atac_a_ccre, *, atac_b_full=None, rna_withheld_atac_lsi=None, atac_withheld_rna_pca=None, cell_type_key="cell_type", n_components=20, denoise_gene_activity=False, include_harmony=True, include_snapatac2=True, include_ot=True, include_glue=False, ...) -> tuple[DataFrame, dict[str, DisjointIntegrationResult]]` — compares up to 15 integration pipelines across all 4 strategy families (`1_GeneSpace`, `2_ATACSpace`, `3_Hybrid`, `4_Other` incl. Sinkhorn OT & optional `scglue`).
 * `evaluate_predictions(pred_atac, true_atac, *, metacell_key="metacell_id", cell_type_key="cell_type", library_norm_true=True) -> dict[str, float]`
 * `evaluate_open_ccre_recovery(pred_atac, measured_atac, *, min_overlap_bp=50, score_agg="max_group", group_key="metacell_id", cell_type_key="cell_type", cell_type_ccre_classes=("dELS",), min_ct_open_frac=0.05, min_ct_fold_change=2.0, min_ct_peaks=10) -> OpenCCRERecoveryResult`
 
@@ -330,12 +340,13 @@ RNA2ATAC4integration/
 │   ├── intervals.py / ag2_client.py       # Window packing + AlphaGenome 2 predictor & mock
 │   ├── sequoia_client.py                  # Sequoia Part 1 accessibility predictor, loader & mock
 │   ├── ccres.py / denoise.py
-│   ├── integrate.py / evaluate.py
+│   ├── integrate.py / disjoint_benchmark.py / evaluate.py
 │   ├── datasets.py / mock_data.py
 │   └── pipeline.py / cli.py
 └── tests/
     ├── test_prototype.py
     ├── test_integration_and_ccres.py
+    ├── test_disjoint_benchmark.py         # 4-strategy disjoint split integration & metric tests
     ├── test_regressions.py
     └── test_sequoia_backend.py            # Sequoia adapter, FASTA, motifs, cache & direct-SC tests
 ```

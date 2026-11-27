@@ -162,6 +162,42 @@ Scoring each cell type's specific called `dELS` (`open_frac >= 0.05` and `FC >= 
 * **7/7 PBMC lineages** achieve `is_best_matched_ct = True` with matched `AUROC = 0.939–0.991` (vs. `0.275–0.359` mismatched controls) and `21×–84×` top-$N$ fold enrichment over random `dELS`, demonstrating genuine RNA-conditioned lineage specificity rather than constitutive sequence-only bias.
 * **Pure RNA-driven feature selection (zero ATAC peak calling):** Selecting the top `1,000` most variable `chr22` `dELS` purely from AG2 metacell predictions recovers **`799/1,000` (`79.9%`)** real called PBMC peaks (`7.5×` enrichment) and achieves **`95.7%` label transfer accuracy** (`AG2_MNN` chord distance `0.1868`, `FOSCTTM = 0.0800`; **`Hybrid` `FOSCTTM = 0.0555`, `LT = 95.2%`** vs. full-genome `GeneActivity_MNN` `0.0575`, `LT = 94.6%`).
 
+### 4.4 Disjoint 50/50 Split RNA–ATAC Vertical/Diagonal Integration Benchmark (4 Strategy Families + GLUE)
+
+To test genuine **unpaired vertical/diagonal integration** with **zero cell overlap and zero data leakage**, we implemented `src/rna2atac/disjoint_benchmark.py` (`split_multiome_disjoint`, `evaluate_disjoint_integration`, `run_disjoint_vertical_benchmark`) and installed optional integration backends (`harmonypy==2.1.0`, `snapatac2==2.10.0`, `pot==0.9.7.post1`, `torch==2.15.0`, `scglue==0.5.2`; declared under `[project.optional-dependencies] integration`).
+
+**Strict leak-free protocol on PBMC 3k (`2,605` QC cells):**
+* **Stratified 50/50 split (`seed=42`):** Half A = **`1,302` RNA-only cells** (measured ATAC withheld strictly for post-hoc evaluation); Half B = **`1,303` ATAC-only cells** (measured RNA withheld strictly for post-hoc evaluation).
+* **ATAC-only feature selection:** `883` ENCODE4 `dELS` across `6` 1-Mb windows selected strictly on Half B (`select_da_ccre_windows`).
+* **RNA-only AG2 prediction:** `K = 20` metacells built strictly on Half A → `120` live AG2 API calls (`cache/pbmc3k_disjoint_halfA_dels_v3`).
+* **Evaluation metrics (no shared cell IDs used during integration):** scIB-style **Bio Conservation** (bidirectional kNN label-transfer accuracy & Macro-F1, `ASW_cell_type`, `cLISI`, Leiden `ARI`/`NMI`, and **label-free withheld-modality imputation cosine**: predicting Half A's withheld ATAC-LSI from Half B neighbors and Half B's withheld RNA-PCA from Half A neighbors) + **Modality Mixing** (`iLISI`, `ASW_modality`), combined into `scib_overall = 0.6 * bio_score + 0.4 * mixing_score`.
+
+#### Table 8 — Disjoint 50/50 PBMC 3k Integration Across All 4 Strategy Families (Symmetric ATAC-Only $M^2$ Denoising + GLUE)
+| Method | Strategy | RNA→ATAC Acc / F1 ↑ | ATAC→RNA Acc / F1 ↑ | ASW_CT ↑ | Leiden ARI / NMI ↑ | iLISI ↑ | ASW_Mod ↑ | Withheld ATAC / RNA Cos ↑ | Bio ↑ | Mix ↑ | **scIB Overall ↑** |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`S3_Hybrid_CCA_SVD_Harmony`** | 3_Hybrid | 95.2% / 0.929 | 94.8% / 0.915 | 0.735 | 0.517 / 0.745 | 0.200 | **0.846** | 0.880 / 0.895 | 0.870 | 0.523 | **0.7315 (#1)** |
+| `S4_GLUE` | 4_Other | 80.7% / 0.626 | 89.9% / 0.737 | 0.619 | 0.468 / 0.653 | **0.521** | 0.828 | 0.845 / 0.808 | 0.761 | **0.675** | 0.7262 (#2) |
+| **`S3_Hybrid_CCA_Spectral_Harmony`** | 3_Hybrid | 95.2% / 0.930 | 96.1% / 0.942 | 0.738 | **0.538 / 0.759** | 0.151 | 0.802 | **0.882 / 0.895** | **0.878 (#1)** | 0.476 | 0.7172 (#3) |
+| `S3_Hybrid_PostHarmony_Concat` | 3_Hybrid | 95.1% / 0.928 | 96.1% / 0.940 | 0.739 | 0.507 / 0.746 | 0.145 | 0.804 | 0.882 / 0.895 | 0.875 | 0.474 | 0.7147 |
+| `S1_GA_CCA_Harmony` | 1_GeneSpace | 94.8% / 0.922 | 92.0% / 0.863 | 0.700 | 0.512 / 0.720 | 0.105 | 0.732 | 0.866 / 0.893 | 0.849 | 0.418 | 0.6769 |
+| `S1_GA_CCA` | 1_GeneSpace | 94.7% / 0.920 | 91.6% / 0.858 | 0.696 | 0.504 / 0.711 | 0.102 | 0.736 | 0.866 / 0.891 | 0.846 | 0.419 | 0.6749 |
+| `S4_GA_CCA_MNN` | 4_Other | 94.3% / 0.916 | 92.1% / 0.861 | 0.701 | 0.523 / 0.732 | 0.075 | 0.664 | 0.866 / 0.891 | 0.851 | 0.369 | 0.6581 |
+| **`S2_AG2_Spectral_Harmony`** | 2_ATACSpace | **95.2% / 0.936** | **97.6% / 0.969** | **0.814** | 0.210 / 0.605 | 0.004 | 0.683 | 0.877 / 0.880 | 0.867 | 0.343 | 0.6576 |
+| `S4_Hybrid_Sinkhorn_OT` | 4_Other | 94.7% / 0.921 | 93.9% / 0.903 | 0.783 | 0.334 / 0.668 | 0.087 | 0.561 | 0.880 / 0.890 | 0.861 | 0.324 | 0.6462 |
+| `S1_GA_PCA_Harmony` | 1_GeneSpace | 91.5% / 0.853 | 94.1% / 0.905 | 0.751 | 0.429 / 0.682 | 0.016 | 0.661 | 0.864 / 0.878 | 0.848 | 0.339 | 0.6442 |
+| `S2_AG2_SVD_MNN` | 2_ATACSpace | 94.9% / 0.930 | 97.1% / 0.959 | 0.793 | 0.231 / 0.608 | 0.034 | 0.591 | 0.877 / 0.883 | 0.861 | 0.313 | 0.6417 |
+| `S2_AG2_SVD_Harmony` | 2_ATACSpace | 94.6% / 0.929 | 96.2% / 0.949 | 0.799 | 0.219 / 0.604 | 0.000 | 0.553 | 0.880 / 0.882 | 0.859 | 0.276 | 0.6260 |
+| `S2_AG2_Spectral_SnapATAC2` | 2_ATACSpace | 94.5% / 0.926 | **97.6% / 0.967** | 0.775 | 0.188 / 0.584 | 0.000 | 0.526 | 0.860 / 0.869 | 0.853 | 0.263 | 0.6171 |
+| `S4_AG2_Sinkhorn_OT` | 4_Other | 94.4% / 0.925 | 95.9% / 0.942 | 0.797 | 0.188 / 0.594 | 0.000 | 0.517 | 0.879 / 0.873 | 0.855 | 0.258 | 0.6164 |
+| `S2_AG2_SVD_Direct` | 2_ATACSpace | 94.9% / 0.930 | 96.0% / 0.946 | 0.788 | 0.240 / 0.612 | 0.000 | 0.498 | 0.874 / 0.878 | 0.858 | 0.249 | 0.6146 |
+
+**Key scientific & geometric insights from the disjoint 50/50 benchmark:**
+1. **Strategy 3 (`Hybrid Concat + Harmony`) wins overall:** `S3_Hybrid_CCA_SVD_Harmony` ranks #1 on `scib_overall` (`0.7315`) and #1 on `ASW_modality` (`0.846`), while `S3_Hybrid_CCA_Spectral_Harmony` ranks #1 on `bio_score` (`0.8777`), #1 on unsupervised clustering (`ARI=0.538`, `NMI=0.759`), and #1 on label-free withheld-modality imputation in *both* directions (`withheld_atac_lsi_cos=0.8817`, `withheld_rna_pca_cos=0.8953`).
+2. **Strategy 2 (`S2_AG2_Spectral_Harmony` using native `snapatac2.tl.spectral` + Harmony)** achieves the **highest bidirectional label transfer (`95.2%` RNA→ATAC / Macro-F1 `0.936`; `97.6%` ATAC→RNA / Macro-F1 `0.969`) and highest `ASW_cell_type` (`0.814`)** of all 15 methods — using only `883` `dELS` across `6` 1-Mb windows. Crucially, feeding **rectified positive z-scores** `clip(z, 0, 6)` into `snapatac2.tl.spectral` keeps both modalities sparse, non-negative, and zero-anchored at peak baseline, avoiding both modality disconnection (raw `log1p`) and DC-offset swamping (`clip(z,-3,3)+3`).
+3. **Why standalone AG2 has low local kNN `iLISI` (`0.00–0.03`) despite high `ASW_modality` (`0.68`) and top label transfer:** Metacell-propagated `W @ Â_mc` collapses intra-metacell variance onto a tight 20-vertex simplex, so Euclidean kNN (`k=90`) finds same-metacell RNA cells at near-zero distance before reaching ATAC cells. Concatenating `GA_CCA` (which preserves single-cell RNA spread) + `AG2` + Harmony solves this dispersion mismatch (`iLISI: 0.000 → 0.200`, `ASW_modality: 0.553 → 0.846`, `Leiden ARI: 0.219 → 0.538`).
+4. **Comparison with `S4_GLUE` (`scglue==0.5.2`):** GLUE's adversarial discriminator delivers the highest local mixing (`iLISI = 0.521`, `ASW_modality = 0.828`, #2 `scib_overall = 0.7262`), but loses substantial biological fidelity on this `1,302 / 1,303`-cell split (`bio_score = 0.761`, `RNA→ATAC` Macro-F1 `0.626`, `withheld_rna_pca_cos = 0.808`) compared to `S3_Hybrid` (`bio_score = 0.878`, Macro-F1 `0.930`, `withheld_rna_pca_cos = 0.895`).
+5. **Raw un-denoised ATAC trade-off (`disjoint_50_50_raw.csv`):** Without ATAC $M^2$ denoising, `S4_GA_CCA_MNN` (`scib=0.844`, `iLISI=0.887`) and `S1_GA_CCA_Harmony` (`scib=0.830`, `iLISI=0.834`) achieve much higher `iLISI` because both modalities retain matched single-cell noise dispersion, at the cost of significantly lower biological accuracy (`RNA→ATAC` Acc `86.6%–87.0%`, Macro-F1 `0.797–0.798`; `S3_Hybrid_CCA_Spectral_Harmony` still leads raw ATAC biological fidelity among hybrids with `Macro-F1 = 0.810 / 0.908` and `withheld_rna_pca_cos = 0.860`).
+
 ---
 
 ## 5. Methodological Caveats & Next Steps
@@ -169,12 +205,12 @@ Scoring each cell type's specific called `dELS` (`open_frac >= 0.05` and `FC >= 
 1. **Caveats to keep in mind for these PBMC 3k results:**
    * *PBMC training overlap:* Human PBMCs are well-represented in public genomics corpora likely seen during AlphaGenome 2 training (zero-shot w.r.t. paired multiome training and custom cCRE coordinates, not out-of-distribution tissue).
    * *RNA-derived coarse labels:* `annotate_pbmc_cell_types` derives 7 coarse labels from RNA marker panels; independent multimodal/Azimuth annotations + fine-grained subtypes (Naive vs Memory T/B, pDC vs cDC) are needed for stronger label-transfer claims.
-   * *Post-selection & matched proportions:* The 6 DA `dELS` windows were selected on the same 2,605 cells, and paired multiome cells have identical cell-type proportions across RNA and ATAC (unlike imbalanced unpaired cohorts).
-   * *Neighborhood-smoothed target:* `smooth_r` under $M^2$ measures neighborhood-smoothed agreement (~100–300 effective ATAC neighbors), not raw single-cell noise-floor correlation.
+   * *Matched modality proportions:* The 50/50 disjoint split eliminated cell-overlap and post-selection leakage, but stratified splitting still preserves matched cell-type proportions across RNA and ATAC (unlike imbalanced unpaired cohorts).
+   * *Metacell-simplex dispersion & smoothed targets:* Metacell-propagated `W @ Â_mc` has tighter intra-cluster variance than single-cell RNA (depressing local Euclidean `iLISI` on standalone AG2 unless combined with `GA_CCA + Harmony`), and `smooth_r` under $M^2$ reflects neighborhood-level agreement (~100–300 effective ATAC neighbors).
 2. **Recommended next experiments:**
-   * **Cross-cohort out-of-sample test:** Select `dELS` windows on `pbmc_3k` and evaluate unseen `pbmc_10k`, plus an imbalanced-proportion stress test (downsampling one lineage 5× in ATAC).
+   * **Cross-cohort & imbalanced-proportion stress test:** Select `dELS` windows on `pbmc_3k` and evaluate unseen `pbmc_10k`, plus downsample one lineage 5× in ATAC to test Harmony/GLUE/Hybrid robustness under severe composition shift.
    * **Harder biology:** Benchmark on continuous differentiation (e.g., BMMC hematopoiesis / brain organoids where chromatin priming precedes transcription).
-   * **Graph/OT integration backends:** Plug AG2-predicted `dELS` into **GLUE** (state-aware regulatory guidance graph) or **moscot / Optimal Transport**.
+   * **AG2-guided GLUE prior graph:** Replace static genomic-distance RNA–ATAC edges in GLUE with AG2-predicted cell-state-aware `dELS`–gene links, and benchmark direct single-cell Sequoia checkpoints (which avoid metacell-simplex compression) once trained on PBMCs.
 
 ---
 
