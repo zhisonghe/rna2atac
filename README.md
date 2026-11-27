@@ -527,7 +527,7 @@ RNA2ATAC4integration/
 
 ```bash
 .venv/bin/pytest -v
-.venv/bin/ruff check src tests
+.venv/bin/ruff check src tests scripts
 .venv/bin/mypy src/rna2atac
 ```
 

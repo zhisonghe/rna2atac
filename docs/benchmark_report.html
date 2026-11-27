@@ -679,7 +679,7 @@ model.compare_weight_methods(atac_denoised)
 summary, results = model.benchmark_integration(atac_denoised, measured_atac_full=ds.atac, denoise_gene_activity=True)
 open_res = model.evaluate_open_ccre_recovery(ds.atac)</code></pre>
   <p>
-    Every source module adheres to <code>python-pro</code> standards: <strong><code>ruff format</code> &amp; <code>ruff check src tests</code></strong> pass with 0 warnings, <strong><code>mypy src/rna2atac</code> (<code>strict = true</code>)</strong> passes with 0 errors across all 18 modules (including <code>disjoint_benchmark.py</code>), and <strong><code>pytest -v</code></strong> passes all <strong>28/28</strong> tests (core prototype, integration/cCREs, disjoint 4-strategy vertical benchmark, 9 review regression tests, and 7 Sequoia backend tests).
+    Every source module adheres to <code>python-pro</code> standards: <strong><code>ruff format</code> &amp; <code>ruff check src tests scripts</code></strong> pass with 0 warnings, <strong><code>mypy src/rna2atac</code> (<code>strict = true</code>)</strong> passes with 0 errors across all 20 modules (including <code>disjoint_benchmark.py</code>, <code>benchmark_suite.py</code>, and <code>report_html.py</code>), and <strong><code>pytest -v</code></strong> passes all <strong>33/33</strong> tests (core prototype, integration/cCREs, disjoint 4-strategy vertical benchmark, multi-sample Setup 1/2 + MuData + HTML report + missing-label tests, 9 review regression tests, and 7 Sequoia backend tests).
   </p>
 </section>
 
