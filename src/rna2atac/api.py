@@ -19,7 +19,12 @@ from rna2atac.ag2_client import (
     PeakAggMethod,
     ProtocolChoice,
 )
-from rna2atac.evaluate import evaluate_predictions
+from rna2atac.evaluate import (
+    OpenCCRERecoveryResult,
+    OpenScoreAgg,
+    evaluate_open_ccre_recovery,
+    evaluate_predictions,
+)
 from rna2atac.integrate import IntegrationResult, run_cross_modal_integration_benchmark
 from rna2atac.intervals import (
     PackedWindow,
@@ -416,6 +421,37 @@ class RNA2ATAC:
         return pd.Series(
             evaluate_predictions(target, true_atac, library_norm_true=library_norm_true),
             name="metrics",
+        )
+
+    def evaluate_open_ccre_recovery(
+        self,
+        measured_atac: ad.AnnData,
+        *,
+        pred_atac: ad.AnnData | None = None,
+        min_overlap_bp: int = 50,
+        score_agg: OpenScoreAgg = "max_group",
+        group_key: str = "metacell_id",
+        cell_type_key: str = "cell_type",
+        cell_type_ccre_classes: Sequence[str] | None = ("dELS",),
+        min_ct_open_frac: float = 0.05,
+        min_ct_fold_change: float = 2.0,
+        min_ct_peaks: int = 10,
+    ) -> OpenCCRERecoveryResult:
+        """Evaluate open-vs-closed ENCODE cCRE peak recovery against measured called ATAC peaks."""
+        target = pred_atac if pred_atac is not None else self.pred_atac
+        if target is None:
+            raise RuntimeError("Call `.predict()` first or pass `pred_atac`.")
+        return evaluate_open_ccre_recovery(
+            target,
+            measured_atac,
+            min_overlap_bp=min_overlap_bp,
+            score_agg=score_agg,
+            group_key=group_key,
+            cell_type_key=cell_type_key,
+            cell_type_ccre_classes=cell_type_ccre_classes,
+            min_ct_open_frac=min_ct_open_frac,
+            min_ct_fold_change=min_ct_fold_change,
+            min_ct_peaks=min_ct_peaks,
         )
 
     def compare_weight_methods(

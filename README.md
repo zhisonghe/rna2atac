@@ -239,6 +239,7 @@ RNA2ATAC(
 | `.select_protocol(protocol, *, propagation_scale=None, inplace=True)` | Switches the active `SC_ATAC` channel using cached multi-channel predictions (**0 extra API calls**). |
 | `.repropagate(*, weight_method="knn_diffusion", top_m=4, diffusion_steps=3, rbf_temperature=1.0, propagation_scale=None, protocol=None, inplace=False)` | Recomputes single-cell ATAC under a different soft-clustering weight scheme (**0 extra API calls**). |
 | `.evaluate(true_atac, *, pred_atac=None, library_norm_true=True)` | Returns a `Series` of per-peak correlations (cell & metacell, stratified by `peak_type`), `n_peaks_valid`, and symmetric metacell / cell-type top-1 retrieval. |
+| `.evaluate_open_ccre_recovery(measured_atac, *, pred_atac=None, min_overlap_bp=50, score_agg="max_group", group_key="metacell_id", cell_type_key="cell_type", cell_type_ccre_classes=("dELS",), min_ct_open_frac=0.05, min_ct_fold_change=2.0, min_ct_peaks=10)` | Benchmarks unbiased open-vs-closed ENCODE cCRE recovery against measured called ATAC peaks (`overall_table` stratified by cCRE class + `per_cell_type_table` matched vs. mismatched negative controls). Returns `OpenCCRERecoveryResult`. |
 | `.compare_weight_methods(true_atac, *, methods=("hard", "knn_diffusion", "gmm", "topk_rbf"), top_m=4, diffusion_steps=3, rbf_temperature=1.0, propagation_scale=None, protocol=None, library_norm_true=True)` | Benchmarks propagation strategies side-by-side (**0 extra API calls**). |
 | `.benchmark_integration(measured_atac_ccre, *, measured_atac_full=None, pred_atac=None, cell_type_key="cell_type", n_components=25, k_mnn=20, k_anchor=30, hybrid_ag2_weight=0.5, denoise_gene_activity=False)` | Runs the unpaired cross-modal integration benchmark across 5 methods (`AG2_direct_on_ATAC_emb`, `AG2_MNN_on_ATAC_emb`, `GeneActivity_direct_on_RNA_emb`, `GeneActivity_MNN_on_RNA_emb`, `Hybrid_AG2_plus_GeneActivity`). Returns `(summary_df, dict[str, IntegrationResult])`. |
 | `.save(path)` | Writes the current predicted single-cell ATAC `AnnData` to `.h5ad`. |
@@ -282,6 +283,8 @@ All types below are exported directly from `rna2atac`:
 * `map_atac_to_ccres(atac, ccres_df, *, min_overlap_bp=50, drop_empty_ccres=True) -> AnnData`
 * `select_genome_wide_ccres(atac_ccre, *, max_windows=12, window_length=1_048_576, edge_margin=32_768, min_cell_frac=0.02, max_ccres_per_window=150, min_ccres_per_window=20, prefer_enhancers_and_promoters=True) -> DataFrame`
 * `select_da_ccre_windows(atac_ccre, *, lsi_source_atac=None, ccre_classes=("dELS",), max_windows=8, window_length=1_048_576, edge_margin=32_768, min_cell_frac=0.005, min_cluster_open_frac=0.05, max_ccres_per_window=150, min_ccres_per_window=15, atac_cluster_resolution=0.6, seed=42) -> DataFrame`
+* `select_unbiased_ccres(ccres_df, *, chroms=("chr22",), ccre_classes=None, max_windows=None, window_length=1_048_576, edge_margin=32_768, sampling="evenly_spaced", seed=42) -> DataFrame`
+* `annotate_ccre_peak_overlaps(ccres_df, called_peaks, *, min_overlap_bp=50) -> DataFrame`
 * `compute_atac_lsi_embedding(atac, *, n_components=30, drop_first_component=True, depth_corr_threshold=0.7, min_cells_per_peak=5, seed=42) -> ndarray`
 * `build_wknn_transition_matrix(embedding, *, k=30, kernel="gaussian", ka=None, metric="cosine", symmetric=True, include_self=True) -> csr_matrix`
 * `diffuse_matrix(transition, x, *, n_steps=2) -> ndarray`
@@ -293,6 +296,7 @@ All types below are exported directly from `rna2atac`:
   * Key metrics: `rel_pair_dist_median` (linear Euclidean chord distance ratio, `j != i`), `cos_rel_pair_dist_median`, `within_ct_rel_dist_median`, `foscttm` (symmetric mid-rank tie-corrected), `median_rank_pct`, `top5pct_recall`, `label_transfer_acc_rna2atac`, `label_transfer_macro_f1_rna2atac`, `label_transfer_acc_atac2rna`, `modality_mixing`, plus `per_cell_type_metrics`.
 * `run_cross_modal_integration_benchmark(rna, measured_atac_ccre, pred_atac_ccre, *, measured_atac_full=None, cell_type_key="cell_type", n_components=25, k_mnn=20, k_anchor=30, hybrid_ag2_weight=0.5, denoise_gene_activity=False, seed=42) -> tuple[DataFrame, dict[str, IntegrationResult]]`
 * `evaluate_predictions(pred_atac, true_atac, *, metacell_key="metacell_id", cell_type_key="cell_type", library_norm_true=True) -> dict[str, float]`
+* `evaluate_open_ccre_recovery(pred_atac, measured_atac, *, min_overlap_bp=50, score_agg="max_group", group_key="metacell_id", cell_type_key="cell_type", cell_type_ccre_classes=("dELS",), min_ct_open_frac=0.05, min_ct_fold_change=2.0, min_ct_peaks=10) -> OpenCCRERecoveryResult`
 
 #### Datasets & Mock Generator (`datasets`, `mock_data`)
 * `load_10x_multiome_pbmc(variant="pbmc_3k", data_dir="data/pbmc_multiome", *, min_rna_counts=500, max_rna_counts=25_000, max_pct_mt=20.0, min_atac_counts=500, max_atac_counts=100_000, annotate_cell_types=True) -> MultiomeDataset`

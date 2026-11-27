@@ -522,3 +522,144 @@ def select_da_ccre_windows(
         window_length=window_length,
         edge_margin=edge_margin,
     )
+
+
+def select_unbiased_ccres(
+    ccres_df: pd.DataFrame,
+    *,
+    chroms: Sequence[str] = ("chr22",),
+    ccre_classes: Sequence[str] | None = None,
+    max_windows: int | None = None,
+    window_length: int = dna_client.SEQUENCE_LENGTH_1MB,
+    edge_margin: int = 32_768,
+    sampling: Literal["evenly_spaced", "random"] = "evenly_spaced",
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Select an unbiased set of ENCODE cCREs (both open and closed) with zero ATAC filtering.
+
+    Designed for benchmarking open-vs-closed chromatin recovery: retains every ENCODE cCRE
+    inside the selected chromosome(s) or 1-Mb windows regardless of whether any ATAC peak was
+    called there.
+
+    Args:
+        ccres_df: Full ENCODE cCRE DataFrame returned by `load_encode_ccres`.
+        chroms: Chromosomes to include (default `("chr22",)` — ~40 1-Mb windows covering all
+            ~43k ENCODE4 cCREs on chr22).
+        ccre_classes: Optional subset of `ccre_primary` classes to retain (`None` keeps all
+            classes already present in `ccres_df`).
+        max_windows: Optional cap on the number of 1-Mb AG2 windows (`None` keeps every
+            window covering `chroms`).
+        window_length: AlphaGenome 2 genomic interval length (bp).
+        edge_margin: Flanking buffer reserved near window boundaries when packing.
+        sampling: How to subsample windows when `max_windows` is smaller than total windows
+            (`"evenly_spaced"` along the chromosome(s) or `"random"`).
+        seed: Random generator seed used when `sampling="random"`.
+
+    Returns:
+        Sorted `DataFrame` of unbiased ENCODE cCREs ready for `RNA2ATAC`.
+
+    Raises:
+        ValueError: If no cCREs match `chroms`/`ccre_classes` or `sampling` is unsupported.
+    """
+    selected = ccres_df[ccres_df["chrom"].isin(set(chroms))].copy()
+    if ccre_classes is not None and "ccre_primary" in selected.columns:
+        selected = selected[selected["ccre_primary"].isin(set(ccre_classes))].copy()
+    selected = selected.sort_values(["chrom", "start", "end"]).reset_index(drop=True)
+    if len(selected) == 0:
+        raise ValueError(
+            f"No ENCODE cCREs found for chroms={tuple(chroms)!r}, ccre_classes={ccre_classes!r}."
+        )
+
+    if max_windows is None:
+        return selected
+
+    packed = pack_peaks_into_intervals(
+        selected, window_length=window_length, edge_margin=edge_margin
+    )
+    if len(packed) <= max_windows:
+        return selected
+
+    if sampling == "evenly_spaced":
+        chosen_win_idx = np.linspace(0, len(packed) - 1, int(max_windows), dtype=int)
+    elif sampling == "random":
+        rng = np.random.default_rng(seed)
+        chosen_win_idx = np.sort(rng.choice(len(packed), size=int(max_windows), replace=False))
+    else:
+        raise ValueError(f"Unsupported sampling={sampling!r}; use 'evenly_spaced' or 'random'.")
+
+    kept_rows = sorted(
+        {idx for win_idx in chosen_win_idx for idx in packed[int(win_idx)].peak_indices}
+    )
+    return selected.iloc[kept_rows].sort_values(["chrom", "start", "end"]).reset_index(drop=True)
+
+
+def annotate_ccre_peak_overlaps(
+    ccres_df: pd.DataFrame,
+    called_peaks: ad.AnnData | pd.DataFrame,
+    *,
+    min_overlap_bp: int = 50,
+) -> pd.DataFrame:
+    """Annotate every ENCODE cCRE with whether it overlaps any called ATAC peak (`O(N log M)`).
+
+    Args:
+        ccres_df: Target ENCODE cCRE DataFrame containing `chrom`, `start`, `end`.
+        called_peaks: Either a peak-level scATAC `AnnData` (reads `.var`) or a peak `DataFrame`
+            with `chrom`, `start`, `end` columns.
+        min_overlap_bp: Minimum base-pair overlap required to count a cCRE as overlapping a
+            called peak.
+
+    Returns:
+        Copy of `ccres_df` with added columns:
+          - `overlaps_called_peak` (`bool`)
+          - `max_overlap_bp` (`int64`)
+    """
+    peaks_df = (
+        as_dataframe(called_peaks.var) if isinstance(called_peaks, ad.AnnData) else called_peaks
+    )
+    for required_col in ("chrom", "start", "end"):
+        if required_col not in peaks_df.columns:
+            raise ValueError(f"`called_peaks` must contain column {required_col!r}.")
+
+    ccres_out = ccres_df.copy().reset_index(drop=True)
+    overlaps_flag = np.zeros(len(ccres_out), dtype=bool)
+    max_overlap = np.zeros(len(ccres_out), dtype=np.int64)
+
+    peaks_by_chrom = {
+        str(chrom): grp
+        for chrom, grp in peaks_df.reset_index(drop=True).groupby("chrom", sort=False)
+    }
+
+    for chrom_name, ccre_group in ccres_out.groupby("chrom", sort=False):
+        peak_group = peaks_by_chrom.get(str(chrom_name))
+        if peak_group is None or len(peak_group) == 0:
+            continue
+
+        peak_order = np.argsort(peak_group["start"].to_numpy(dtype=np.int64))
+        peak_starts = peak_group["start"].to_numpy(dtype=np.int64)[peak_order]
+        peak_ends = peak_group["end"].to_numpy(dtype=np.int64)[peak_order]
+        max_peak_width = int(np.max(peak_ends - peak_starts))
+
+        ccre_indices = ccre_group.index.to_numpy(dtype=np.int64)
+        ccre_starts = ccre_group["start"].to_numpy(dtype=np.int64)
+        ccre_ends = ccre_group["end"].to_numpy(dtype=np.int64)
+
+        left_bounds = np.searchsorted(peak_starts, ccre_starts - max_peak_width, side="left")
+        right_bounds = np.searchsorted(peak_starts, ccre_ends, side="left")
+
+        for local_idx in range(len(ccre_indices)):
+            left = int(left_bounds[local_idx])
+            right = int(right_bounds[local_idx])
+            if left >= right:
+                continue
+            ov = np.minimum(int(ccre_ends[local_idx]), peak_ends[left:right]) - np.maximum(
+                int(ccre_starts[local_idx]), peak_starts[left:right]
+            )
+            best_ov = int(np.max(ov)) if ov.size > 0 else 0
+            if best_ov > 0:
+                row_pos = int(ccre_indices[local_idx])
+                max_overlap[row_pos] = best_ov
+                overlaps_flag[row_pos] = best_ov >= min_overlap_bp
+
+    ccres_out["overlaps_called_peak"] = overlaps_flag
+    ccres_out["max_overlap_bp"] = max_overlap
+    return ccres_out

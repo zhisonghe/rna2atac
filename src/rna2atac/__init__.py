@@ -10,11 +10,13 @@ from rna2atac.ag2_client import (
 )
 from rna2atac.api import RNA2ATAC
 from rna2atac.ccres import (
+    annotate_ccre_peak_overlaps,
     download_encode_ccres,
     load_encode_ccres,
     map_atac_to_ccres,
     select_da_ccre_windows,
     select_genome_wide_ccres,
+    select_unbiased_ccres,
 )
 from rna2atac.datasets import (
     MultiomeDataset,
@@ -30,7 +32,11 @@ from rna2atac.denoise import (
     denoise_atac_wknn,
     diffuse_matrix,
 )
-from rna2atac.evaluate import evaluate_predictions
+from rna2atac.evaluate import (
+    OpenCCRERecoveryResult,
+    evaluate_open_ccre_recovery,
+    evaluate_predictions,
+)
 from rna2atac.integrate import (
     IntegrationResult,
     compute_gene_activity,
@@ -77,6 +83,7 @@ __all__ = [
     "MockSequoiaATACPredictor",
     "MockSequoiaAccessibilityModel",
     "MultiomeDataset",
+    "OpenCCRERecoveryResult",
     "PackedWindow",
     "PipelineResult",
     "PreparedRNA",
@@ -84,6 +91,7 @@ __all__ = [
     "SequoiaATACPredictor",
     "SequoiaAccessibilityProtocol",
     "SequoiaModelBundle",
+    "annotate_ccre_peak_overlaps",
     "annotate_pbmc_cell_types",
     "build_metacells",
     "build_wknn_transition_matrix",
@@ -96,6 +104,7 @@ __all__ = [
     "download_encode_ccres",
     "estimate_api_budget",
     "evaluate_cross_modal_embedding",
+    "evaluate_open_ccre_recovery",
     "evaluate_predictions",
     "extract_peak_one_hot_windows",
     "extract_sequoia_tf_expression",
@@ -117,6 +126,7 @@ __all__ = [
     "select_dense_pilot_peaks",
     "select_genome_wide_ccres",
     "select_sc_atac_track_indices",
+    "select_unbiased_ccres",
     "smooth_tf_expression_knn",
     "write_mock_genome_fasta",
 ]

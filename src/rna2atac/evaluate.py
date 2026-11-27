@@ -2,17 +2,50 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
+
 import anndata as ad
 import numpy as np
-from scipy.stats import pearsonr, spearmanr
+import pandas as pd
+from scipy.stats import hypergeom, pearsonr, spearmanr
+from sklearn.metrics import average_precision_score, roc_auc_score
 
 from rna2atac._matrix import (
     Float64Array,
+    as_csr_matrix,
     as_dataframe,
     as_dense_float64,
     column_zscore,
     l2_normalize_rows,
 )
+from rna2atac.ccres import annotate_ccre_peak_overlaps, map_atac_to_ccres
+
+OpenScoreAgg = Literal["max_group", "mean", "p95"]
+
+
+@dataclass
+class OpenCCRERecoveryResult:
+    """Results of unbiased open-vs-closed ENCODE cCRE peak-overlap benchmarking.
+
+    Attributes:
+        overall_table: Per-cCRE-class summary (`all`, `PLS`, `pELS`, `dELS`, ...) containing
+            threshold-free (`auprc`, `auroc`, `spearman_vs_atac_frac`) and matched-budget
+            overlap metrics (`precision_at_n`, `fold_enrichment_at_n`, `odds_ratio_at_n`,
+            `log10_p_at_n`, `jaccard_at_n`, `closed_fpr_at_open_median`).
+        per_cell_type_table: Optional per-cell-type differential peak-recovery table controlling
+            for constitutive sequence-only openness (`auroc_matched_ct` vs.
+            `auroc_mismatched_ct_mean` negative control).
+        ccre_scores_df: Per-cCRE table of predicted openness scores and measured peak-overlap
+            annotations for downstream inspection and PR/ROC curve plotting.
+        metadata: Benchmark parameters (aggregation method, overlap cutoff, class filters).
+    """
+
+    overall_table: pd.DataFrame
+    per_cell_type_table: pd.DataFrame | None
+    ccre_scores_df: pd.DataFrame
+    metadata: dict[str, object]
 
 
 def _columnwise_correlations(
@@ -179,3 +212,335 @@ def evaluate_predictions(
             )
 
     return metrics
+
+
+def _binary_recovery_metrics(
+    scores: Float64Array,
+    is_open: np.ndarray,
+    atac_open_frac: Float64Array | None = None,
+) -> dict[str, float]:
+    """Compute threshold-free and matched-budget peak-overlap enrichment metrics."""
+    y_true = np.asarray(is_open, dtype=bool)
+    score_vec = np.asarray(scores, dtype=np.float64)
+    n_total = int(len(y_true))
+    n_open = int(np.sum(y_true))
+    n_closed = n_total - n_open
+    base_rate = n_open / n_total if n_total > 0 else float("nan")
+
+    out: dict[str, float] = {
+        "n_ccres": float(n_total),
+        "n_called_open": float(n_open),
+        "called_open_frac": float(base_rate),
+        "auprc": float("nan"),
+        "auroc": float("nan"),
+        "precision_at_n": float("nan"),
+        "fold_enrichment_at_n": float("nan"),
+        "odds_ratio_at_n": float("nan"),
+        "log10_p_at_n": float("nan"),
+        "jaccard_at_n": float("nan"),
+        "closed_fpr_at_open_median": float("nan"),
+        "spearman_vs_atac_frac": float("nan"),
+    }
+    if n_open == 0 or n_closed == 0 or np.std(score_vec) < 1e-12:
+        return out
+
+    out["auprc"] = float(average_precision_score(y_true.astype(np.int32), score_vec))
+    out["auroc"] = float(roc_auc_score(y_true.astype(np.int32), score_vec))
+
+    # Matched-budget top-N overlap where N = number of truly called open cCREs.
+    top_n_indices = np.argpartition(-score_vec, kth=n_open - 1)[:n_open]
+    tp = int(np.sum(y_true[top_n_indices]))
+    fp = n_open - tp
+    fn = n_open - tp
+    tn = n_closed - fp
+
+    precision_at_n = tp / float(n_open)
+    out["precision_at_n"] = float(precision_at_n)
+    out["fold_enrichment_at_n"] = (
+        float(precision_at_n / base_rate) if base_rate > 0 else float("nan")
+    )
+    # Haldane-Anscombe 0.5 continuity correction when any contingency cell is zero.
+    if fp == 0 or fn == 0 or tp == 0 or tn == 0:
+        odds_ratio = ((tp + 0.5) * (tn + 0.5)) / ((fp + 0.5) * (fn + 0.5))
+    else:
+        odds_ratio = (tp * tn) / (fp * fn)
+    out["odds_ratio_at_n"] = float(odds_ratio)
+
+    # Exact one-sided hypergeometric log10(p) without float64 underflow to 0.0.
+    log_p = float(hypergeom.logsf(tp - 1, n_total, n_open, n_open))
+    out["log10_p_at_n"] = float(log_p / np.log(10.0))
+
+    union = tp + fp + fn
+    out["jaccard_at_n"] = float(tp / union) if union > 0 else 0.0
+
+    # Sequoia-style negatives check: share of closed cCREs exceeding the median open cCRE score.
+    open_median = float(np.median(score_vec[y_true]))
+    out["closed_fpr_at_open_median"] = float(np.mean(score_vec[~y_true] > open_median))
+
+    if atac_open_frac is not None and np.std(atac_open_frac) > 1e-12:
+        out["spearman_vs_atac_frac"] = float(spearmanr(score_vec, atac_open_frac).statistic)
+
+    return out
+
+
+def evaluate_open_ccre_recovery(
+    pred_atac: ad.AnnData,
+    measured_atac: ad.AnnData,
+    *,
+    min_overlap_bp: int = 50,
+    score_agg: OpenScoreAgg = "max_group",
+    group_key: str = "metacell_id",
+    cell_type_key: str = "cell_type",
+    cell_type_ccre_classes: Sequence[str] | None = ("dELS",),
+    min_ct_open_frac: float = 0.05,
+    min_ct_fold_change: float = 2.0,
+    min_ct_peaks: int = 10,
+) -> OpenCCRERecoveryResult:
+    """Evaluate how well predicted openness over unbiased ENCODE cCREs recovers called ATAC peaks.
+
+    Tests two complementary aspects of sequence-to-ATAC fidelity:
+      1. **Tissue-level open vs. closed (`overall_table`):** Stratified across `"all"` and each
+         ENCODE cCRE class (`PLS`, `pELS`, `dELS`, `CA-CTCF`, ...) so constitutive promoters do
+         not mask distal enhancer accuracy.
+      2. **Cell-type-specific peak recovery (`per_cell_type_table`):** Controls for sequence-only
+         constitutive openness by testing whether each cell type's *differential* predicted score
+         (`log1p(pred_ct) - mean_other log1p(pred_other)`) recovers that cell type's specific
+         called ATAC peaks better than mismatched cell types (negative control).
+
+    Args:
+        pred_atac: Predicted single-cell ATAC `AnnData` covering an unbiased set of ENCODE cCREs
+            (both open and closed; `.var` must have `chrom`, `start`, `end`).
+        measured_atac: Measured peak-level scATAC `AnnData` containing called peaks in `.var`
+            (`chrom`, `start`, `end`) and fragment counts in `.X`.
+        min_overlap_bp: Minimum bp overlap to consider a cCRE covered by a called ATAC peak.
+        score_agg: How to aggregate per-cell predicted accessibility into a single tissue-level
+            openness score per cCRE:
+              - `"max_group"` *(default)*: max group-mean `log1p(pred)` across `group_key`
+                (or `cell_type_key` if `group_key` is absent), preserving rare-lineage enhancers.
+              - `"mean"`: global mean `log1p(pred)` across all cells.
+              - `"p95"`: 95th percentile of `log1p(pred)` across cells.
+        group_key: `.obs` column used by `score_agg="max_group"` (defaults to `"metacell_id"`).
+        cell_type_key: `.obs` column with cell-type labels for cell-type-specific peak recovery.
+        cell_type_ccre_classes: cCRE classes evaluated in `per_cell_type_table` (defaults to
+            `("dELS",)` when present, falling back to all cCREs otherwise).
+        min_ct_open_frac: Minimum fraction of cells open in cell type `c` for a cCRE to count as
+            a cell-type-specific marker peak.
+        min_ct_fold_change: Minimum fold enrichment `open_frac_c / (mean_other + 0.01)` for a
+            cell-type-specific marker peak.
+        min_ct_peaks: Minimum number of cell-type-specific peaks required to score a cell type.
+
+    Returns:
+        `OpenCCRERecoveryResult` with `overall_table`, `per_cell_type_table`, `ccre_scores_df`,
+        and `metadata`.
+    """
+    pred_var = as_dataframe(pred_atac.var).copy().reset_index(drop=True)
+    if "peak_id" not in pred_var.columns:
+        pred_var["peak_id"] = pred_atac.var_names.astype(str).to_numpy()
+    for required_col in ("chrom", "start", "end"):
+        if required_col not in pred_var.columns:
+            raise ValueError(f"`pred_atac.var` must contain column {required_col!r}.")
+
+    # Step 1: Annotate exact interval overlap with called ATAC peaks (`min_overlap_bp`).
+    annotated = annotate_ccre_peak_overlaps(pred_var, measured_atac, min_overlap_bp=min_overlap_bp)
+
+    # Step 2: Map measured ATAC counts onto all target cCREs (including closed zeros).
+    common_cells = pred_atac.obs_names.intersection(measured_atac.obs_names)
+    atac_for_mapping = measured_atac[common_cells] if len(common_cells) > 0 else measured_atac
+    mapped_ccre_atac: ad.AnnData | None = None
+    atac_open_frac: Float64Array | None = None
+    try:
+        mapped_ccre_atac = map_atac_to_ccres(
+            atac_for_mapping,
+            pred_var,
+            min_overlap_bp=min_overlap_bp,
+            drop_empty_ccres=False,
+        )
+        mapped_csr = as_csr_matrix(mapped_ccre_atac.X, dtype=np.float32)
+        atac_open_frac = np.asarray((mapped_csr > 0).sum(axis=0)).ravel().astype(np.float64) / max(
+            1, mapped_ccre_atac.n_obs
+        )
+    except ValueError:
+        atac_open_frac = np.zeros(len(pred_var), dtype=np.float64)
+
+    # Step 3: Aggregate per-cell predicted accessibility to a tissue-level openness score per cCRE.
+    pred_raw = np.maximum(as_dense_float64(pred_atac.X), 0.0)
+    pred_log1p = np.log1p(pred_raw)
+    pred_mean = pred_log1p.mean(axis=0)
+    pred_p95 = np.percentile(pred_log1p, 95, axis=0)
+
+    pred_obs = as_dataframe(pred_atac.obs)
+    active_group_key = (
+        group_key
+        if group_key in pred_obs.columns
+        else (cell_type_key if cell_type_key in pred_obs.columns else None)
+    )
+    if active_group_key is not None:
+        group_vals = pred_obs[active_group_key].astype(str).to_numpy()
+        unique_groups = sorted(np.unique(group_vals).tolist())
+        group_means = np.vstack(
+            [pred_log1p[group_vals == grp].mean(axis=0) for grp in unique_groups]
+        )
+        pred_max_group = group_means.max(axis=0)
+    else:
+        pred_max_group = pred_p95
+
+    if score_agg == "max_group":
+        primary_score = pred_max_group
+    elif score_agg == "mean":
+        primary_score = pred_mean
+    elif score_agg == "p95":
+        primary_score = pred_p95
+    else:
+        raise ValueError(f"Unknown score_agg={score_agg!r}; use 'max_group', 'mean', or 'p95'.")
+
+    annotated["pred_score"] = primary_score
+    annotated["pred_max_group"] = pred_max_group
+    annotated["pred_mean"] = pred_mean
+    annotated["pred_p95"] = pred_p95
+    annotated["atac_open_frac"] = atac_open_frac
+
+    # Step 4: Stratified tissue-level recovery metrics across all cCREs and per cCRE class.
+    class_col = (
+        "ccre_primary"
+        if "ccre_primary" in annotated.columns
+        else ("peak_type" if "peak_type" in annotated.columns else None)
+    )
+    overall_rows: list[dict[str, object]] = [
+        {
+            "ccre_class": "all",
+            **_binary_recovery_metrics(
+                primary_score,
+                annotated["overlaps_called_peak"].to_numpy(dtype=bool),
+                atac_open_frac,
+            ),
+        }
+    ]
+    if class_col is not None:
+        class_values = annotated[class_col].astype(str).to_numpy()
+        for cls_name in sorted(np.unique(class_values).tolist()):
+            cls_mask = class_values == cls_name
+            overall_rows.append(
+                {
+                    "ccre_class": cls_name,
+                    **_binary_recovery_metrics(
+                        primary_score[cls_mask],
+                        annotated["overlaps_called_peak"].to_numpy(dtype=bool)[cls_mask],
+                        atac_open_frac[cls_mask] if atac_open_frac is not None else None,
+                    ),
+                }
+            )
+    overall_table = pd.DataFrame(overall_rows).set_index("ccre_class")
+
+    # Step 5: Per-cell-type differential peak recovery (matched vs. mismatched cell-type control).
+    per_ct_table: pd.DataFrame | None = None
+    if (
+        mapped_ccre_atac is not None
+        and len(common_cells) > 0
+        and cell_type_key in pred_obs.columns
+        and cell_type_key in as_dataframe(measured_atac.obs).columns
+    ):
+        pred_common = pred_atac[common_cells]
+        pred_common_log = np.log1p(np.maximum(as_dense_float64(pred_common.X), 0.0))
+        ct_labels = as_dataframe(pred_common.obs)[cell_type_key].astype(str).to_numpy()
+        ordered_cts = sorted(np.unique(ct_labels).tolist())
+
+        if len(ordered_cts) >= 2:
+            if (
+                cell_type_ccre_classes is not None
+                and class_col is not None
+                and np.any(annotated[class_col].isin(set(cell_type_ccre_classes)).to_numpy())
+            ):
+                ct_eval_mask = annotated[class_col].isin(set(cell_type_ccre_classes)).to_numpy()
+            else:
+                ct_eval_mask = np.ones(len(annotated), dtype=bool)
+
+            mapped_csr = as_csr_matrix(mapped_ccre_atac.X, dtype=np.float32)[:, ct_eval_mask]
+            called_mask_sub = annotated["overlaps_called_peak"].to_numpy(dtype=bool)[ct_eval_mask]
+            pred_log_sub = pred_common_log[:, ct_eval_mask]
+
+            n_cts = len(ordered_cts)
+            n_eval_ccres = int(np.sum(ct_eval_mask))
+            obs_open_by_ct = np.zeros((n_cts, n_eval_ccres), dtype=np.float64)
+            pred_mean_by_ct = np.zeros((n_cts, n_eval_ccres), dtype=np.float64)
+            for ct_idx, ct_name in enumerate(ordered_cts):
+                ct_cells = np.flatnonzero(ct_labels == ct_name)
+                obs_open_by_ct[ct_idx] = np.asarray(
+                    (mapped_csr[ct_cells] > 0).sum(axis=0)
+                ).ravel().astype(np.float64) / max(1, len(ct_cells))
+                pred_mean_by_ct[ct_idx] = pred_log_sub[ct_cells].mean(axis=0)
+
+            # Strip constitutive sequence-only openness via cross-cell-type differential score.
+            delta_pred_by_ct = np.zeros_like(pred_mean_by_ct)
+            for ct_idx in range(n_cts):
+                other_mask = np.arange(n_cts) != ct_idx
+                delta_pred_by_ct[ct_idx] = pred_mean_by_ct[ct_idx] - pred_mean_by_ct[
+                    other_mask
+                ].mean(axis=0)
+
+            ct_rows: list[dict[str, object]] = []
+            for ct_idx, ct_name in enumerate(ordered_cts):
+                other_mask = np.arange(n_cts) != ct_idx
+                other_open_mean = obs_open_by_ct[other_mask].mean(axis=0)
+                fc = obs_open_by_ct[ct_idx] / (other_open_mean + 0.01)
+                ct_specific = (
+                    called_mask_sub
+                    & (obs_open_by_ct[ct_idx] >= min_ct_open_frac)
+                    & (fc >= min_ct_fold_change)
+                )
+                n_spec = int(np.sum(ct_specific))
+                if n_spec < min_ct_peaks or n_spec >= n_eval_ccres:
+                    continue
+
+                matched_metrics = _binary_recovery_metrics(
+                    delta_pred_by_ct[ct_idx],
+                    ct_specific,
+                    obs_open_by_ct[ct_idx],
+                )
+                mismatch_aurocs: list[float] = []
+                mismatch_auprcs: list[float] = []
+                for other_idx in range(n_cts):
+                    if other_idx == ct_idx:
+                        continue
+                    mm = _binary_recovery_metrics(delta_pred_by_ct[other_idx], ct_specific)
+                    mismatch_aurocs.append(mm["auroc"])
+                    mismatch_auprcs.append(mm["auprc"])
+
+                matched_auroc = matched_metrics["auroc"]
+                ct_rows.append(
+                    {
+                        "cell_type": ct_name,
+                        "n_eval_ccres": float(n_eval_ccres),
+                        "n_ct_specific_peaks": float(n_spec),
+                        "auprc_matched_ct": matched_metrics["auprc"],
+                        "auprc_mismatched_ct_mean": float(np.nanmean(mismatch_auprcs)),
+                        "auroc_matched_ct": matched_auroc,
+                        "auroc_mismatched_ct_mean": float(np.nanmean(mismatch_aurocs)),
+                        "precision_at_n": matched_metrics["precision_at_n"],
+                        "fold_enrichment_at_n": matched_metrics["fold_enrichment_at_n"],
+                        "odds_ratio_at_n": matched_metrics["odds_ratio_at_n"],
+                        "log10_p_at_n": matched_metrics["log10_p_at_n"],
+                        "is_best_matched_ct": bool(
+                            all(matched_auroc > other_auc for other_auc in mismatch_aurocs)
+                        ),
+                    }
+                )
+
+            if ct_rows:
+                per_ct_table = pd.DataFrame(ct_rows).set_index("cell_type")
+
+    return OpenCCRERecoveryResult(
+        overall_table=overall_table,
+        per_cell_type_table=per_ct_table,
+        ccre_scores_df=annotated,
+        metadata={
+            "min_overlap_bp": int(min_overlap_bp),
+            "score_agg": score_agg,
+            "group_key": active_group_key,
+            "cell_type_key": cell_type_key,
+            "cell_type_ccre_classes": (
+                list(cell_type_ccre_classes) if cell_type_ccre_classes is not None else None
+            ),
+            "min_ct_open_frac": float(min_ct_open_frac),
+            "min_ct_fold_change": float(min_ct_fold_change),
+        },
+    )

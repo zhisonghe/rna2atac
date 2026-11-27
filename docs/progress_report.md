@@ -1,6 +1,6 @@
 # Progress Report & Design Decision Log — `RNA2ATAC4integration`
 
-**Last updated:** 2026-11-26  
+**Last updated:** 2026-11-27  
 **Project goal:** Evaluate and build a reusable Python package supporting **AlphaGenome 2 (AG2)** and **Sequoia** (`quadbio/sequoia` Part 1 chromatin accessibility models) to predict single-cell chromatin accessibility (`scATAC-seq`) profiles from human `scRNA-seq` data, and use those sequence-grounded predictions as a complementary bridge for **unpaired scRNA-seq ↔ scATAC-seq cross-modal integration**.
 
 ---
@@ -125,6 +125,42 @@ With mid-rank tie correction and fixed `gmm`/`topk_rbf`, **all three soft-cluste
 
 #### Table 5 — Conditioning Sampling Ablation at `K = 15` (`core` vs `random`)
 `core` and `random` performed virtually identically (`raw_mc_r = 0.7324` vs `0.7322`; `den_fos_mnn = 0.0659` vs `0.0658`; `den_fos_hyb = 0.0534` vs `0.0533`).
+
+### 4.3 Unbiased Open-vs-Closed ENCODE4 cCRE Recovery Across Entire `chr22` (`42,946` cCREs, Zero ATAC Pre-Filtering)
+
+To complement active-enhancer correlation/integration benchmarks and directly measure **open-vs-closed chromatin specificity** (false-positive rate on inactive non-PBMC regulatory elements), we implemented `select_unbiased_ccres`, `annotate_ccre_peak_overlaps`, and `evaluate_open_ccre_recovery` (`src/rna2atac/ccres.py`, `src/rna2atac/evaluate.py`, `RNA2ATAC.evaluate_open_ccre_recovery`) and ran live AlphaGenome 2 across **all `42,946` ENCODE Registry V4 cCREs on `chr22`** (`40` 1-Mb windows × `10` Leiden metacells = `400` calls, `251.9s` at `max_workers=4`, cached in `cache/pbmc3k_chr22_all_ccres_v3`).
+
+#### Table 6 — Tissue-Level Open-vs-Closed Peak Overlap on Unbiased `chr22` (`10x_scatac`, `score_agg="max_group"`, `min_overlap_bp=50`)
+| cCRE Class | Total cCREs | Called Open (`%`) | AUPRC ↑ | AUROC ↑ | Prec@N (= Rec@N) ↑ | Fold Enr.@N ↑ | Odds Ratio@N ↑ | $\log_{10} p$ ↓ | Closed FPR @ Open Median ↓ | Spearman vs. ATAC Frac ↑ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`all`** | **42,946** | **4,933 (11.5%)** | **0.7023** | **0.9308** | **64.2%** | **5.59×** | **36.8** | **−2,151.9** | **2.28%** | **0.4805** |
+| **`dELS`** *(distal enhancers)* | **27,677** | **2,950 (10.7%)** | **0.6723** | **0.9287** | **62.8%** | **5.90×** | **36.5** | **−1,286.4** | **2.44%** | **0.4616** |
+| `pELS` *(proximal enhancers)* | 6,821 | 1,239 (18.2%) | 0.6567 | 0.8786 | 61.1% | 3.36× | 16.6 | −332.9 | 5.25% | 0.5208 |
+| `PLS` *(promoters)* | 1,113 | 599 (53.8%) | 0.9523 | 0.9460 | 88.3% | 1.64× | 47.9 | −151.9 | 1.56% | 0.8518 |
+| `CA-CTCF` | 1,290 | 51 (4.0%) | 0.5051 | 0.9332 | 51.0% | 12.90× | 50.5 | −25.6 | 1.94% | 0.2927 |
+| `CA-H3K4me3` | 1,082 | 29 (2.7%) | 0.3886 | 0.9199 | 44.8% | 16.73× | 52.7 | −14.1 | 3.23% | 0.2354 |
+| `CA-TF` | 376 | 5 (1.3%) | 0.2765 | 0.9402 | 20.0% | 15.04× | 22.9 | −1.2 | 1.89% | 0.1748 |
+| `CA` | 2,534 | 19 (0.7%) | 0.1885 | 0.8320 | 26.3% | 35.10× | 63.8 | −6.8 | 3.98% | 0.0995 |
+| `TF` | 2,053 | 41 (2.0%) | 0.1075 | 0.7955 | 12.2% | 6.11× | 7.6 | −3.0 | 12.33% | 0.1435 |
+
+*(Notes: `score_agg="mean"` on `dELS` yields slightly higher AUPRC `0.6909` / lower closed FPR `1.76%` while `max_group` achieves higher AUROC `0.9287` vs. `0.9163` and Spearman `0.4616` vs. `0.4505`. Across all 5 cached AG2 protocols, `10x_scatac` ranks highest on `all` AUPRC `0.7023` and `dELS` AUPRC `0.6723`, ahead of `share_seq` `0.6697`, `10x_scatac_bowtie2` `0.6691`, `easy_sci_atac` `0.6684`, and `sci_atac` `0.6639`.)*
+
+#### Table 7 — Cell-Type-Specific `dELS` Peak Recovery on Unbiased `chr22` (`27,677` `dELS`, Matched vs. Mismatched Cell-Type Control)
+Scoring each cell type's specific called `dELS` (`open_frac >= 0.05` and `FC >= 2.0` vs. other cell types) using cross-cell-type differential AG2 predictions ($\Delta \hat{A}_c = \bar{A}_c - \text{mean}_{c' \neq c}\bar{A}_{c'}$, stripping constitutive sequence-only openness):
+
+| PBMC Cell Type | CT-Specific `dELS` | Matched AUPRC ↑ | Mismatched AUPRC (Ctrl) | Matched AUROC ↑ | Mismatched AUROC (Ctrl) | Prec@N ↑ | Fold Enr.@N ↑ | Odds Ratio@N ↑ | Best Match? |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `B_cell` | 325 | **0.5330** | 0.0160 | **0.9775** | 0.2749 | 52.9% | **45.1×** | **199.8** | **Yes** |
+| `CD14_Mono` | 405 | **0.5036** | 0.0886 | **0.9815** | 0.3431 | 46.9% | **32.1×** | **111.2** | **Yes** |
+| `CD16_Mono` | 323 | **0.4194** | 0.0835 | **0.9767** | 0.3504 | 40.3% | **34.5×** | **94.8** | **Yes** |
+| `CD4_T` | 205 | **0.5393** | 0.0290 | **0.9911** | 0.2826 | 50.2% | **67.8×** | **271.0** | **Yes** |
+| `CD8_T` | 165 | **0.5122** | 0.0714 | **0.9871** | 0.2905 | 50.3% | **84.4×** | **338.6** | **Yes** |
+| `DC` | 541 | **0.4087** | 0.0782 | **0.9394** | 0.3588 | 41.8% | **21.4×** | **61.1** | **Yes** |
+| `NK_cell` | 192 | **0.4968** | 0.0536 | **0.9622** | 0.2788 | 48.4% | **69.8×** | **259.9** | **Yes** |
+
+*Key findings:*
+* **7/7 PBMC lineages** achieve `is_best_matched_ct = True` with matched `AUROC = 0.939–0.991` (vs. `0.275–0.359` mismatched controls) and `21×–84×` top-$N$ fold enrichment over random `dELS`, demonstrating genuine RNA-conditioned lineage specificity rather than constitutive sequence-only bias.
+* **Pure RNA-driven feature selection (zero ATAC peak calling):** Selecting the top `1,000` most variable `chr22` `dELS` purely from AG2 metacell predictions recovers **`799/1,000` (`79.9%`)** real called PBMC peaks (`7.5×` enrichment) and achieves **`95.7%` label transfer accuracy** (`AG2_MNN` chord distance `0.1868`, `FOSCTTM = 0.0800`; **`Hybrid` `FOSCTTM = 0.0555`, `LT = 95.2%`** vs. full-genome `GeneActivity_MNN` `0.0575`, `LT = 94.6%`).
 
 ---
 

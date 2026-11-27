@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 
 import rna2atac
 from rna2atac.ag2_client import MockAlphaGenome2Predictor
-from rna2atac.ccres import map_atac_to_ccres, select_genome_wide_ccres
+from rna2atac.ccres import (
+    annotate_ccre_peak_overlaps,
+    map_atac_to_ccres,
+    select_genome_wide_ccres,
+    select_unbiased_ccres,
+)
 from rna2atac.integrate import evaluate_cross_modal_embedding
 from rna2atac.mock_data import generate_mock_multiome
 
@@ -144,3 +150,93 @@ def test_wknn_denoise_gaussian_and_jaccard_improves_snr(tmp_path) -> None:
     m_raw = model.evaluate(mock.atac)
     m_den = model.evaluate(denoised_g)
     assert m_den["cell_peak_pearson_mean"] > m_raw["cell_peak_pearson_mean"]
+
+
+def test_unbiased_open_ccre_recovery_and_cell_type_specificity() -> None:
+    """Verify unbiased open-vs-closed ENCODE cCRE overlap & matched vs. mismatched CT specificity."""
+    mock = generate_mock_multiome(n_cells=300, n_genes=120, n_peaks=90, seed=21)
+
+    # Open ENCODE cCREs overlapping mock.atac peaks (90 open cCREs).
+    open_ccres = mock.peaks_df.copy()
+    open_ccres["peak_id"] = [f"EH38E_OPEN_{i:04d}" for i in range(len(open_ccres))]
+    open_ccres["ccre_primary"] = [
+        "PLS" if t == "promoter" else "dELS" for t in open_ccres["peak_type"]
+    ]
+
+    # Add 180 truly CLOSED non-overlapping cCREs on the same 3 chromosomes (zero ATAC signal).
+    closed_rows: list[dict[str, object]] = []
+    loci = [("chr1", 10_005_000), ("chr2", 85_005_000), ("chr6", 31_005_000)]
+    for i in range(180):
+        chrom, base = loci[i % 3]
+        start = base + (i // 3) * 16_000
+        end = start + 300
+        ccre_cls = "PLS" if i < 30 else "dELS"
+        closed_rows.append(
+            {
+                "peak_id": f"EH38E_CLOSED_{i:04d}",
+                "chrom": chrom,
+                "start": start,
+                "end": end,
+                "peak_type": "promoter" if ccre_cls == "PLS" else "distal",
+                "ccre_primary": ccre_cls,
+            }
+        )
+    all_ccres = pd.concat([open_ccres, pd.DataFrame(closed_rows)], ignore_index=True)
+
+    # Test unbiased selection by chromosome & window subsampling.
+    chr1_only = select_unbiased_ccres(all_ccres, chroms=("chr1",))
+    assert set(chr1_only["chrom"]) == {"chr1"}
+    sub_win = select_unbiased_ccres(
+        all_ccres, chroms=("chr1", "chr2", "chr6"), max_windows=2, sampling="evenly_spaced"
+    )
+    assert 0 < len(sub_win) < len(all_ccres)
+
+    # Test exact overlap annotation.
+    ov_df = annotate_ccre_peak_overlaps(all_ccres, mock.atac, min_overlap_bp=50)
+    assert int(ov_df["overlaps_called_peak"].sum()) == len(open_ccres)
+
+    # Build predictor covering all 270 cCREs (open + closed, where closed have near-zero weight).
+    n_closed = len(closed_rows)
+    full_tf_weights = np.hstack(
+        [mock.tf_to_peak_weights, np.zeros((mock.tf_to_peak_weights.shape[0], n_closed))]
+    )
+    full_baseline = np.concatenate(
+        [
+            mock.atac.var["constitutive_baseline"].to_numpy(),
+            np.full(n_closed, 0.05, dtype=np.float64),
+        ]
+    )
+    pred = MockAlphaGenome2Predictor(
+        peaks_df=all_ccres,
+        tf_to_peak_weights=full_tf_weights,
+        constitutive_baseline=full_baseline,
+        seed=21,
+    )
+    model = rna2atac.RNA2ATAC(mock.rna, all_ccres, predictor=pred, seed=21)
+    model.build_metacells(target_k=8, min_cells_per_metacell=10).pack_windows()
+    model.predict(show_progress=False)
+
+    res = model.evaluate_open_ccre_recovery(
+        mock.atac,
+        min_overlap_bp=50,
+        score_agg="max_group",
+        cell_type_ccre_classes=("dELS",),
+        min_ct_open_frac=0.05,
+        min_ct_fold_change=1.5,
+        min_ct_peaks=5,
+    )
+    assert {"all", "PLS", "dELS"}.issubset(set(res.overall_table.index))
+    assert res.overall_table.loc["all", "auroc"] > 0.95
+    assert res.overall_table.loc["dELS", "auprc"] > 0.90
+    assert res.overall_table.loc["dELS", "fold_enrichment_at_n"] > 2.0
+    assert res.overall_table.loc["dELS", "log10_p_at_n"] < -10.0
+    assert res.overall_table.loc["dELS", "closed_fpr_at_open_median"] < 0.05
+
+    assert res.per_cell_type_table is not None
+    assert len(res.per_cell_type_table) >= 3
+    assert (res.per_cell_type_table["auroc_matched_ct"] > 0.85).all()
+    assert (
+        res.per_cell_type_table["auroc_matched_ct"]
+        > res.per_cell_type_table["auroc_mismatched_ct_mean"] + 0.30
+    ).all()
+    assert bool(res.per_cell_type_table["is_best_matched_ct"].all())
