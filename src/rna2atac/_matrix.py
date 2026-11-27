@@ -103,3 +103,25 @@ def column_zscore(matrix: Float64Array, *, eps: float = 1e-6) -> Float64Array:
     col_std = matrix.std(axis=0, keepdims=True)
     safe_std = np.where(col_std < eps, 1.0, col_std)
     return np.asarray((matrix - col_mean) / safe_std, dtype=np.float64)
+
+
+_MISSING_LABEL_TOKENS: frozenset[str] = frozenset({"", "nan", "none", "<na>", "na", "null"})
+
+
+def valid_label_mask(raw_labels: np.ndarray | pd.Series) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(valid_mask, cleaned_str_labels)` excluding `NaN`/`None`/empty placeholders."""
+    arr = np.asarray(raw_labels, dtype=object)
+    valid = np.ones(len(arr), dtype=bool)
+    cleaned = np.empty(len(arr), dtype=object)
+    for i, val in enumerate(arr):
+        if pd.isna(val):
+            valid[i] = False
+            cleaned[i] = ""
+        else:
+            s = str(val).strip()
+            if s.lower() in _MISSING_LABEL_TOKENS:
+                valid[i] = False
+                cleaned[i] = ""
+            else:
+                cleaned[i] = s
+    return valid, cleaned.astype(str)

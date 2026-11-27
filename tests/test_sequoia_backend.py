@@ -475,10 +475,10 @@ def test_sequoia_cache_invalidates_on_weights_embeddings_and_rejects_pickle(tmp_
         ]
     ).astype(np.float32)
 
-    # Pickled object array in .npz must be rejected (allow_pickle=False).
+    # Pickled object array in .npz must be rejected (allow_pickle=False) with migration guidance.
     pickled_emb = tmp_path / "pickled_emb.npz"
     np.savez(pickled_emb, ids=coord_ids.astype(object), embeddings=raw_emb)
-    with pytest.raises(ValueError, match="Object arrays cannot be loaded"):
+    with pytest.raises(ValueError, match="astype\\(str\\)"):
         load_sequoia_peak_embeddings(pickled_emb, mock.peaks_df)
 
     # Safe Unicode .npz loads cleanly.
@@ -528,3 +528,33 @@ def test_sequoia_cache_invalidates_on_weights_embeddings_and_rejects_pickle(tmp_
     p3 = SequoiaATACPredictor(model=jm2, peak_embeddings=emb1, cache_dir=cache_dir)
     p3.predict_cells(mock.rna, mock.peaks_df, show_progress=False)
     assert p3.api_calls_made == 1 and p3.cache_hits == 0
+
+    # Manual SequoiaModelBundle auto-computes fingerprint and hashes norm stats into cache key.
+    acc_manual = MockSequoiaAccessibilityModel(
+        tf_to_program, n_peaks=n_peaks, has_backbone=False, needs_motifs=False, seed=7
+    )
+    b1 = SequoiaModelBundle(
+        accessibility_model=acc_manual,
+        tf_names=tuple(tf_names),
+        tf_mean=tf_train.mean(axis=0).astype(np.float32),
+        tf_std=np.clip(tf_train.std(axis=0), 1e-2, None).astype(np.float32),
+        acc_log_lib_reference=float(acc_manual.log_n_peaks),
+    )
+    b2 = SequoiaModelBundle(
+        accessibility_model=acc_manual,
+        tf_names=tuple(tf_names),
+        tf_mean=(tf_train.mean(axis=0) + 0.5).astype(np.float32),
+        tf_std=np.clip(tf_train.std(axis=0), 1e-2, None).astype(np.float32),
+        acc_log_lib_reference=float(acc_manual.log_n_peaks),
+    )
+    assert b1.model_fingerprint != "custom"
+    assert b1.model_fingerprint != b2.model_fingerprint
+
+    # Even if forced to share model_fingerprint, bundle_norm_digest isolates cache entries.
+    b1.model_fingerprint = "forced_same"
+    b2.model_fingerprint = "forced_same"
+    pm1 = SequoiaATACPredictor(model=b1, peak_embeddings=emb1, cache_dir=tmp_path / "manual_c")
+    pm2 = SequoiaATACPredictor(model=b2, peak_embeddings=emb1, cache_dir=tmp_path / "manual_c")
+    pm1.predict_cells(mock.rna, mock.peaks_df, show_progress=False)
+    pm2.predict_cells(mock.rna, mock.peaks_df, show_progress=False)
+    assert pm1.api_calls_made == 1 and pm2.api_calls_made == 1 and pm2.cache_hits == 0

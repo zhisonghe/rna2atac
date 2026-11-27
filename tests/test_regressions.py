@@ -378,3 +378,74 @@ def test_budget_summary_non_mutation_scalar_peaks_chrm_and_validation() -> None:
         ct = annotate_pbmc_cell_types(mock.rna, seed=22)
     assert any("Unknown" in str(w.message) for w in caught)
     assert set(ct.astype(str)) == {"Unknown"}
+
+
+def test_round2_hardening_protocol_contigs_weights_overflow_and_nan_labels() -> None:
+    """Round-2 regressions: predictor protocol, unknown contigs, weights, int32 overflow, NaN CT."""
+    mock = generate_mock_multiome(n_cells=120, n_genes=60, n_peaks=30, seed=29)
+
+    # 1. RNA2ATAC(protocol=None) honors predictor.protocol rather than predictor.default_protocol.
+    pred_share = MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        protocol="share_seq",
+        seed=29,
+    )
+    model = rna2atac.RNA2ATAC(mock.rna, mock.peaks_df, predictor=pred_share, seed=29)
+    assert model.protocol == "share_seq"
+
+    # 2. Unknown contigs are rejected by default and accepted only when allow_unknown_chroms=True.
+    unk_df = parse_peaks("chrUn_demo:100-500")
+    with pytest.raises(ValueError, match="Unsupported chromosome"):
+        pack_peaks_into_intervals(unk_df, window_length=dna_client.SEQUENCE_LENGTH_1MB)
+    wins_ok = pack_peaks_into_intervals(
+        unk_df, window_length=dna_client.SEQUENCE_LENGTH_1MB, allow_unknown_chroms=True
+    )
+    assert len(wins_ok) == 1
+
+    # 3. propagate_to_single_cells rejects negative weights and zero-sum rows.
+    from rna2atac.propagate import propagate_to_single_cells
+
+    mc_mat = np.ones((2, len(mock.peaks_df)), dtype=np.float32)
+    neg_w = np.full((mock.rna.n_obs, 2), 0.5, dtype=np.float32)
+    neg_w[0, 0] = -0.2
+    with pytest.raises(ValueError, match="negative"):
+        propagate_to_single_cells(mc_mat, neg_w, mock.peaks_df, mock.rna.obs, ["mc_0", "mc_1"])
+
+    zero_w = np.full((mock.rna.n_obs, 2), 0.5, dtype=np.float32)
+    zero_w[0, :] = 0.0
+    with pytest.raises(ValueError, match="zero-sum"):
+        propagate_to_single_cells(mc_mat, zero_w, mock.peaks_df, mock.rna.obs, ["mc_0", "mc_1"])
+
+    # 4. Duplicate gene summation checks int32 overflow safely in int64.
+    import scipy.sparse as sp
+
+    overflow_rna = mock.rna[:10, :10].copy()
+    x_ov = overflow_rna.X.toarray().astype(np.int64)
+    x_ov[0, 0] = 2_000_000_000
+    x_ov[0, 1] = 2_000_000_000
+    overflow_rna.X = sp.csr_matrix(x_ov)
+    vnames = list(overflow_rna.var_names)
+    vnames[1] = vnames[0] + ".2"
+    overflow_rna.var_names = vnames
+    with pytest.raises(ValueError, match="int32 maximum"):
+        prepare_rna_anndata(overflow_rna, n_pcs=3, n_neighbors=3)
+
+    # 5. Singleton batch in denoise_atac_wknn keeps identity transition with warning (no crash).
+    atac_sb = mock.atac[:21].copy()
+    atac_sb.obs["batch"] = ["B1"] * 20 + ["B_single"]
+    with warnings.catch_warnings(record=True) as caught_dn:
+        warnings.simplefilter("always")
+        dn = rna2atac.denoise_atac_wknn(atac_sb, batch_key="batch", k=5, n_steps=1, seed=29)
+    assert dn.shape == atac_sb.shape
+    assert any("singleton batch" in str(w.message) for w in caught_dn)
+
+    # 6. Partial NaN cell types are excluded from evaluate_cross_modal_embedding (no 'nan' class).
+    rng = np.random.default_rng(29)
+    emb = rng.normal(size=(40, 6))
+    ct_partial = np.array(["A"] * 18 + ["B"] * 18 + [np.nan] * 4, dtype=object)
+    res_cm = evaluate_cross_modal_embedding(emb, emb, cell_types=ct_partial)
+    assert res_cm.per_cell_type_metrics is not None
+    assert "nan" not in set(res_cm.per_cell_type_metrics.index.astype(str))
+    assert set(res_cm.per_cell_type_metrics.index.astype(str)) == {"A", "B"}

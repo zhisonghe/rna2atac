@@ -31,7 +31,7 @@ import numpy as np
 import pandas as pd
 import scanpy as sc
 
-from rna2atac._matrix import as_csr_matrix, as_dataframe, l2_normalize_rows
+from rna2atac._matrix import as_csr_matrix, as_dataframe, l2_normalize_rows, valid_label_mask
 from rna2atac.ag2_client import BaseATACPredictor
 from rna2atac.api import RNA2ATAC
 from rna2atac.ccres import (
@@ -481,8 +481,17 @@ def _ensure_atac_coordinates(atac: ad.AnnData) -> ad.AnnData:
         chrom_mask = atac_var["chrom"].astype(str).isin(GRCH38_CHROM_LENGTHS).to_numpy()
         if not np.all(chrom_mask):
             atac = atac[:, chrom_mask].copy()
+        var_names_arr = atac.var_names.astype(str).to_numpy()
         if "peak_id" not in atac.var.columns:
-            atac.var["peak_id"] = atac.var_names.astype(str)
+            atac.var["peak_id"] = var_names_arr
+        elif not np.array_equal(atac.var["peak_id"].astype(str).to_numpy(), var_names_arr):
+            warnings.warn(
+                "`atac.var['peak_id']` differed from `atac.var_names`; synchronizing `peak_id` "
+                "to `atac.var_names` so downstream peak indexing stays aligned.",
+                UserWarning,
+                stacklevel=2,
+            )
+            atac.var["peak_id"] = var_names_arr
         return atac
 
     # Attempt to parse coordinates from `atac.var["interval"]` or `atac.var_names`.
@@ -765,7 +774,14 @@ def predict_per_sample(
     t0 = time.perf_counter()
     obs_df = as_dataframe(rna_adata.obs)
     if sample_key is not None and sample_key in obs_df.columns:
-        sample_series = obs_df[sample_key].astype(str).to_numpy()
+        valid_s, clean_s = valid_label_mask(obs_df[sample_key])
+        if not np.all(valid_s):
+            n_bad = int((~valid_s).sum())
+            raise ValueError(
+                f"Sample column {sample_key!r} contains {n_bad} missing/NaN value(s); "
+                "fill or drop unlabeled sample rows before running per-sample prediction."
+            )
+        sample_series = clean_s
         unique_samples = list(dict.fromkeys(sample_series.tolist()))
     else:
         sample_series = np.full(rna_adata.n_obs, "all", dtype=object)
@@ -821,7 +837,10 @@ def predict_per_sample(
         cache_hits_s = 0
         if not dry_run:
             pred_s = model.predict(max_workers=max_workers, show_progress=show_progress)
-            assert model.metacell_predictions is not None
+            if model.metacell_predictions is None:
+                raise RuntimeError(
+                    "Metacell predictions unexpectedly missing after `model.predict()`."
+                )
             calls_made_s = int(model.metacell_predictions.api_calls_made)
             cache_hits_s = int(model.metacell_predictions.cache_hits)
             total_calls_made += calls_made_s
@@ -868,8 +887,18 @@ def predict_per_sample(
         combined = ad.concat(pred_chunks, axis=0, join="inner", merge="same")
         combined.var = ref_var.loc[combined.var_names].copy()
 
-    # Restore exact cell ordering of `rna_adata`.
-    combined = combined[rna_adata.obs_names].copy()
+    # Restore exact cell ordering of `rna_adata` (gracefully handling any 0-UMI cells dropped in prep).
+    combined_set = set(combined.obs_names.astype(str).tolist())
+    ordered_kept = [name for name in rna_adata.obs_names.astype(str) if name in combined_set]
+    n_dropped = rna_adata.n_obs - len(ordered_kept)
+    if n_dropped > 0:
+        warnings.warn(
+            f"{n_dropped} RNA cell(s) were filtered out during preprocessing (e.g. zero non-zero "
+            "Ensembl gene counts) and excluded from per-sample predicted ATAC output.",
+            UserWarning,
+            stacklevel=2,
+        )
+    combined = combined[ordered_kept].copy()
     return PerSamplePredictionResult(
         pred_atac=combined,
         budget_table=budget_df,
@@ -1024,6 +1053,7 @@ def run_multiome_benchmark(
     config: BenchmarkConfig | None = None,
     predictor: BaseATACPredictor | None = None,
     ccres_df: pd.DataFrame | None = None,
+    target_peaks_df: pd.DataFrame | None = None,
 ) -> MultiomeBenchmarkResult:
     """Run the generic single- or multi-sample disjoint 50/50 RNA-ATAC integration benchmark.
 
@@ -1079,7 +1109,14 @@ def run_multiome_benchmark(
                 f"`sample_key={cfg.sample_key!r}` not found in `.obs` "
                 f"(available: {list(obs_df.columns)})."
             )
-        sample_names = list(dict.fromkeys(obs_df[cfg.sample_key].astype(str).tolist()))
+        valid_s, clean_s = valid_label_mask(obs_df[cfg.sample_key])
+        if not np.all(valid_s):
+            n_bad = int((~valid_s).sum())
+            raise ValueError(
+                f"`sample_key={cfg.sample_key!r}` contains {n_bad} missing/NaN entry(ies); "
+                "drop or fill missing sample IDs before running the benchmark."
+            )
+        sample_names = list(dict.fromkeys(clean_s.tolist()))
         if len(sample_names) >= 2:
             active_sample_key = cfg.sample_key
     else:
@@ -1166,6 +1203,29 @@ def run_multiome_benchmark(
     run_setup1 = "per_sample" in cfg.setups
     run_setup2 = ("all_independent" in cfg.setups) and (active_sample_key is not None)
 
+    # Validate minimum cells per half upfront BEFORE paying any remote API calls.
+    if split_all.rna_half.n_obs < 10 or split_all.atac_half.n_obs < 10:
+        raise ValueError(
+            f"Disjoint split produced too few cells (RNA half={split_all.rna_half.n_obs}, "
+            f"ATAC half={split_all.atac_half.n_obs}; need >= 10 cells in each half)."
+        )
+    if run_setup1 and active_sample_key is not None:
+        rna_s_vals = as_dataframe(split_all.rna_half.obs)[active_sample_key].astype(str).to_numpy()
+        atac_s_vals = (
+            as_dataframe(split_all.atac_half.obs)[active_sample_key].astype(str).to_numpy()
+        )
+        too_small = [
+            f"{s_name} (RNA={int(np.sum(rna_s_vals == s_name))}, "
+            f"ATAC={int(np.sum(atac_s_vals == s_name))})"
+            for s_name in sample_names
+            if int(np.sum(rna_s_vals == s_name)) < 10 or int(np.sum(atac_s_vals == s_name)) < 10
+        ]
+        if too_small:
+            raise ValueError(
+                "Setup 1 requires >= 10 cells in each disjoint half per sample (typically >= 20 "
+                f"paired cells/sample at 50/50 split); undersized sample(s): {', '.join(too_small)}."
+            )
+
     budget_frames: list[pd.DataFrame] = []
     shared_atac_mapped: ad.AnnData | None = None
     shared_peaks_df: pd.DataFrame | None = None
@@ -1175,12 +1235,21 @@ def run_multiome_benchmark(
         run_setup2 or cfg.window_selection_mode == "shared_atac" or active_sample_key is None
     )
     if need_shared:
-        shared_atac_mapped, shared_peaks_df = _select_target_features_from_atac(
-            split_all.atac_half,
-            ccres_df=ccres_df,
-            config=cfg,
-            seed=cfg.seed,
-        )
+        if target_peaks_df is not None:
+            shared_peaks_df = parse_peaks(target_peaks_df)
+            shared_atac_mapped = map_atac_to_ccres(
+                split_all.atac_half,
+                shared_peaks_df,
+                min_overlap_bp=cfg.min_overlap_bp,
+                drop_empty_ccres=False,
+            )
+        else:
+            shared_atac_mapped, shared_peaks_df = _select_target_features_from_atac(
+                split_all.atac_half,
+                ccres_df=ccres_df,
+                config=cfg,
+                seed=cfg.seed,
+            )
         shared_pred_res = predict_per_sample(
             split_all.rna_half,
             shared_peaks_df,
@@ -1339,7 +1408,10 @@ def run_multiome_benchmark(
                 selected_ids = shared_peaks_df["peak_id"].tolist()
                 if active_sample_key is not None:
                     split_s = _slice_disjoint_split(split_all, active_sample_key, s_name)
-                    pred_s = shared_pred_res.pred_atac[split_s.rna_half.obs_names].copy()
+                    pred_keep = split_s.rna_half.obs_names.intersection(
+                        shared_pred_res.pred_atac.obs_names
+                    )
+                    pred_s = shared_pred_res.pred_atac[pred_keep].copy()
                     atac_ccre_raw_s = shared_atac_mapped[
                         split_s.atac_half.obs_names, selected_ids
                     ].copy()

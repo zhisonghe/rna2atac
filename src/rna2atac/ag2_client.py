@@ -414,10 +414,11 @@ class BaseWindowATACPredictor(BaseATACPredictor):
         if extra:
             key_payload["extra"] = extra
         digest = hashlib.sha256(json.dumps(key_payload, sort_keys=True).encode()).hexdigest()[:20]
-        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", metacell_name)
+        safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", metacell_name).strip("_") or "mc"
+        safe_chrom = re.sub(r"[^A-Za-z0-9_-]+", "_", str(interval.chromosome)).strip("_") or "chr"
         return (
             self.cache_dir
-            / f"{safe_name}__{interval.chromosome}_{interval.start}_{interval.end}__{digest}.npz"
+            / f"{safe_name}__{safe_chrom}_{int(interval.start)}_{int(interval.end)}__{digest}.npz"
         )
 
     def predict_metacell_peaks_all_channels(
@@ -486,6 +487,10 @@ class BaseWindowATACPredictor(BaseATACPredictor):
                     or arr.shape[1] < 1
                     or not np.all(np.isfinite(arr))
                 ):
+                    return None
+                with state_lock:
+                    meta_ref = self.last_track_metadata
+                if meta_ref is not None and len(meta_ref) > 0 and arr.shape[1] != len(meta_ref):
                     return None
                 return arr
             except Exception:
@@ -710,8 +715,9 @@ class AlphaGenome2Predictor(BaseWindowATACPredictor):
                 jitter_factor = random.uniform(0.5, 1.5)
                 time.sleep(self.base_backoff_s * (2**attempt) * jitter_factor)
 
-        assert last_error is not None
-        raise last_error
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError(f"AlphaGenome 2 prediction failed for {condition_name!r} on {interval}.")
 
 
 class MockAlphaGenome2Predictor(BaseWindowATACPredictor):

@@ -100,28 +100,36 @@ def _model_weights_digest(
     tf_mean: Float32Array,
     tf_std: Float32Array,
     acc_log_lib_reference: float,
+    n_covariates: int = 0,
 ) -> str:
-    """Compute a content digest covering model weights/parameters and normalization stats."""
+    """Compute a content digest covering model weights/parameters (full dtype) and norm stats."""
     hasher = hashlib.sha256()
     hasher.update(type(model).__name__.encode())
     hasher.update(json.dumps(list(tf_names)).encode())
     hasher.update(np.ascontiguousarray(tf_mean, dtype=np.float32).tobytes())
     hasher.update(np.ascontiguousarray(tf_std, dtype=np.float32).tobytes())
-    hasher.update(f"{float(acc_log_lib_reference):.8g}".encode())
+    hasher.update(f"{float(acc_log_lib_reference):.8g}|cov={int(n_covariates)}".encode())
 
     if hasattr(model, "state_dict") and callable(model.state_dict):
         state = model.state_dict()
         for key in sorted(state.keys()):
             hasher.update(str(key).encode())
-            val = _to_numpy_float32(state[key])
-            hasher.update(str(val.shape).encode())
-            hasher.update(np.ascontiguousarray(val).tobytes())
+            raw_val = state[key]
+            arr = (
+                raw_val.detach().cpu().numpy()
+                if hasattr(raw_val, "detach")
+                else np.asarray(raw_val)
+            )
+            hasher.update(arr.dtype.str.encode())
+            hasher.update(str(arr.shape).encode())
+            hasher.update(np.ascontiguousarray(arr).tobytes())
     else:
         # Duck-typed / NumPy models: hash all NumPy ndarray and scalar attributes deterministically.
         for attr_name in sorted(vars(model).keys()):
             val = getattr(model, attr_name)
             if isinstance(val, np.ndarray):
                 hasher.update(attr_name.encode())
+                hasher.update(val.dtype.str.encode())
                 hasher.update(str(val.shape).encode())
                 hasher.update(np.ascontiguousarray(val).tobytes())
             elif isinstance(val, (int, float, bool, str)):
@@ -138,14 +146,15 @@ class SequoiaModelBundle:
             module implementing `SequoiaAccessibilityProtocol`).
         tf_names: Ordered TF gene symbols expected along axis 1 of TF expression inputs.
         tf_mean: Training-set per-TF mean (`shape=(n_tfs,)`) for z-scoring cell tower inputs.
-        tf_std: Training-set per-TF standard deviation (`shape=(n_tfs,)`, floored at `1e-2`).
+        tf_std: Training-set per-TF standard deviation (`shape=(n_tfs,)`, floored at `1e-6`).
         acc_log_lib_reference: Scalar reference ATAC log-library offset used at inference time.
         seq_len: Window length in bp for on-the-fly sequence encoders (`2114` for CREsted,
             `5000` for AlphaGenomeEncoder), or `None` for precomputed peak embeddings.
         sequence_encoder: Optional Sequoia sequence encoder instance (`SequenceEmbeddings`,
             `CrestedEncoder`, `AlphaGenomeEncoder`).
         n_covariates: Number of one-hot cell covariate columns appended to the cell tower input.
-        model_fingerprint: Short deterministic hash used in disk cache keys.
+        model_fingerprint: Short deterministic hash used in disk cache keys (auto-computed from
+            weights & normalization stats when left at `"custom"`).
     """
 
     accessibility_model: Any
@@ -169,6 +178,15 @@ class SequoiaModelBundle:
             raise ValueError(
                 f"Shape mismatch: got {n_tfs} TF names, tf_mean={self.tf_mean.shape}, "
                 f"tf_std={self.tf_std.shape}."
+            )
+        if self.model_fingerprint == "custom":
+            self.model_fingerprint = _model_weights_digest(
+                self.accessibility_model,
+                tf_names=self.tf_names,
+                tf_mean=self.tf_mean,
+                tf_std=self.tf_std,
+                acc_log_lib_reference=self.acc_log_lib_reference,
+                n_covariates=self.n_covariates,
             )
 
     @classmethod
@@ -241,6 +259,10 @@ class SequoiaModelBundle:
     ) -> SequoiaModelBundle:
         """Load a pretrained Sequoia Part 1 accessibility model from a `JointModel.save()` checkpoint.
 
+        Security note:
+            Sequoia checkpoints are PyTorch pickle-backed archives; **only load checkpoint files
+            from trusted sources**.
+
         Loading strategy:
           1. If `data` is supplied or the training paths recorded in `ckpt["data"]` exist on disk,
              delegates directly to `sequoia.JointModel.load(checkpoint_path, data=data, device=device)`.
@@ -272,7 +294,10 @@ class SequoiaModelBundle:
                 str(ckpt_file), data=data, device=device
             )
             bundle = cls.from_joint_model(joint_model)
-            bundle.model_fingerprint = _checkpoint_fingerprint(ckpt_file, ckpt)
+            ckpt_fp = _checkpoint_fingerprint(ckpt_file, ckpt)
+            bundle.model_fingerprint = hashlib.sha256(
+                f"{ckpt_fp}:{bundle.model_fingerprint}".encode()
+            ).hexdigest()[:16]
             return bundle
 
         # Portable standalone reconstruction: load Part 1 AccessibilityModel without training data.
@@ -609,37 +634,47 @@ def load_sequoia_peak_embeddings(
         npz_path = Path(embeddings_source)
         if not npz_path.exists():
             raise FileNotFoundError(f"Peak embeddings file not found: {npz_path}")
-        with np.load(npz_path, allow_pickle=False) as npz_data:
-            id_key = "ids" if "ids" in npz_data.files else "peak_names"
-            if id_key not in npz_data.files or "embeddings" not in npz_data.files:
-                raise ValueError(
-                    f"Peak embeddings archive {npz_path} must contain 'embeddings' and "
-                    f"'ids' (or 'peak_names'); found keys: {npz_data.files}."
+        try:
+            with np.load(npz_path, allow_pickle=False) as npz_data:
+                id_key = "ids" if "ids" in npz_data.files else "peak_names"
+                if id_key not in npz_data.files or "embeddings" not in npz_data.files:
+                    raise ValueError(
+                        f"Peak embeddings archive {npz_path} must contain 'embeddings' and "
+                        f"'ids' (or 'peak_names'); found keys: {npz_data.files}."
+                    )
+                stored_ids = [str(x) for x in npz_data[id_key]]
+                id_to_row = {peak_id: idx for idx, peak_id in enumerate(stored_ids)}
+                coord_names = _canonical_peak_names(peaks_df)
+                alt_names = (
+                    peaks_df["peak_id"].astype(str).tolist()
+                    if "peak_id" in peaks_df.columns
+                    else coord_names
                 )
-            stored_ids = [str(x) for x in npz_data[id_key]]
-            id_to_row = {peak_id: idx for idx, peak_id in enumerate(stored_ids)}
-            coord_names = _canonical_peak_names(peaks_df)
-            alt_names = (
-                peaks_df["peak_id"].astype(str).tolist()
-                if "peak_id" in peaks_df.columns
-                else coord_names
-            )
-            matched_rows: list[int] = []
-            missing_names: list[str] = []
-            for coord_name, alt_name in zip(coord_names, alt_names, strict=True):
-                row_pos = id_to_row.get(coord_name)
-                if row_pos is None:
-                    row_pos = id_to_row.get(alt_name)
-                if row_pos is None:
-                    missing_names.append(coord_name)
-                else:
-                    matched_rows.append(row_pos)
-            if missing_names:
-                preview = ", ".join(missing_names[:5])
+                matched_rows: list[int] = []
+                missing_names: list[str] = []
+                for coord_name, alt_name in zip(coord_names, alt_names, strict=True):
+                    row_pos = id_to_row.get(coord_name)
+                    if row_pos is None:
+                        row_pos = id_to_row.get(alt_name)
+                    if row_pos is None:
+                        missing_names.append(coord_name)
+                    else:
+                        matched_rows.append(row_pos)
+                if missing_names:
+                    preview = ", ".join(missing_names[:5])
+                    raise ValueError(
+                        f"{len(missing_names)} target peak(s) missing from {npz_path} "
+                        f"(e.g. {preview})."
+                    )
+                emb = np.asarray(npz_data["embeddings"][matched_rows], dtype=np.float32)
+        except ValueError as exc:
+            if "allow_pickle=False" in str(exc) or "Object arrays cannot be loaded" in str(exc):
                 raise ValueError(
-                    f"{len(missing_names)} target peak(s) missing from {npz_path} (e.g. {preview})."
-                )
-            emb = np.asarray(npz_data["embeddings"][matched_rows], dtype=np.float32)
+                    f"Object arrays cannot be loaded safely from {npz_path} with "
+                    "`allow_pickle=False`. Re-save string ID arrays as fixed-width Unicode "
+                    "strings (`np.savez(path, ids=ids.astype(str), embeddings=embeddings)`)."
+                ) from exc
+            raise
 
     if standardize:
         axes = tuple(range(emb.ndim - 1))
@@ -672,36 +707,45 @@ def load_sequoia_motif_matrix(
     npz_path = Path(motifs_source)
     if not npz_path.exists():
         raise FileNotFoundError(f"Sequoia motif matrix file not found: {npz_path}")
-    with np.load(npz_path, allow_pickle=False) as mnpz:
-        if "peaks" not in mnpz.files or "M" not in mnpz.files:
-            raise ValueError(
-                f"Motif archive {npz_path} must contain 'peaks' and 'M'; found {mnpz.files}."
+    try:
+        with np.load(npz_path, allow_pickle=False) as mnpz:
+            if "peaks" not in mnpz.files or "M" not in mnpz.files:
+                raise ValueError(
+                    f"Motif archive {npz_path} must contain 'peaks' and 'M'; found {mnpz.files}."
+                )
+            stored_peaks = [str(x) for x in mnpz["peaks"]]
+            peak_to_row = {name: idx for idx, name in enumerate(stored_peaks)}
+            coord_names = _canonical_peak_names(peaks_df)
+            alt_names = (
+                peaks_df["peak_id"].astype(str).tolist()
+                if "peak_id" in peaks_df.columns
+                else coord_names
             )
-        stored_peaks = [str(x) for x in mnpz["peaks"]]
-        peak_to_row = {name: idx for idx, name in enumerate(stored_peaks)}
-        coord_names = _canonical_peak_names(peaks_df)
-        alt_names = (
-            peaks_df["peak_id"].astype(str).tolist()
-            if "peak_id" in peaks_df.columns
-            else coord_names
-        )
-        matched_rows: list[int] = []
-        missing_names: list[str] = []
-        for coord_name, alt_name in zip(coord_names, alt_names, strict=True):
-            pos = peak_to_row.get(coord_name)
-            if pos is None:
-                pos = peak_to_row.get(alt_name)
-            if pos is None:
-                missing_names.append(coord_name)
-            else:
-                matched_rows.append(pos)
-        if missing_names:
-            preview = ", ".join(missing_names[:5])
+            matched_rows: list[int] = []
+            missing_names: list[str] = []
+            for coord_name, alt_name in zip(coord_names, alt_names, strict=True):
+                pos = peak_to_row.get(coord_name)
+                if pos is None:
+                    pos = peak_to_row.get(alt_name)
+                if pos is None:
+                    missing_names.append(coord_name)
+                else:
+                    matched_rows.append(pos)
+            if missing_names:
+                preview = ", ".join(missing_names[:5])
+                raise ValueError(
+                    f"{len(missing_names)} peak(s) missing from motif archive {npz_path} "
+                    f"(e.g. {preview})."
+                )
+            return np.asarray(mnpz["M"][matched_rows], dtype=np.float32)
+    except ValueError as exc:
+        if "allow_pickle=False" in str(exc) or "Object arrays cannot be loaded" in str(exc):
             raise ValueError(
-                f"{len(missing_names)} peak(s) missing from motif archive {npz_path} "
-                f"(e.g. {preview})."
-            )
-        return np.asarray(mnpz["M"][matched_rows], dtype=np.float32)
+                f"Object arrays cannot be loaded safely from motif archive {npz_path} with "
+                "`allow_pickle=False`. Re-save `peaks` as fixed-width Unicode strings "
+                "(`np.savez(path, peaks=peaks.astype(str), M=M)`)."
+            ) from exc
+        raise
 
 
 def _resolve_rna_gene_symbol_map(
@@ -1377,12 +1421,20 @@ class SequoiaATACPredictor(BaseATACPredictor):
             (str(row["chrom"]), int(row["start"]), int(row["end"]))
             for _, row in peaks_df.iterrows()
         ]
+        norm_hasher = hashlib.sha256()
+        norm_hasher.update(json.dumps(list(bundle.tf_names)).encode())
+        norm_hasher.update(np.ascontiguousarray(bundle.tf_mean, dtype=np.float32).tobytes())
+        norm_hasher.update(np.ascontiguousarray(bundle.tf_std, dtype=np.float32).tobytes())
+        norm_hasher.update(
+            f"{float(bundle.acc_log_lib_reference):.8g}|cov={int(bundle.n_covariates)}".encode()
+        )
         key_payload = {
             "v": 4,
             "backend": "sequoia",
             "mode": mode,
             "predictor": self.predictor_id,
             "model_fingerprint": bundle.model_fingerprint,
+            "bundle_norm_digest": norm_hasher.hexdigest()[:16],
             "metacell_tf_agg": self.metacell_tf_agg,
             "tf_digest": _array_digest(tf_matrix),
             "peaks_digest": hashlib.sha256(json.dumps(peaks_payload).encode()).hexdigest()[:20],

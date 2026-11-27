@@ -289,8 +289,20 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
         print(report.setup2_summary[cols2].to_string(float_format=lambda v: f"{v:.4f}"))
 
     if args.html_report and not args.no_html_report:
-        html_path = report.generate_html_report(Path(args.html_report).expanduser())
-        print(f"\nSaved self-contained HTML web report to {html_path}")
+        try:
+            html_path = report.generate_html_report(Path(args.html_report).expanduser())
+            print(f"\nSaved self-contained HTML web report to {html_path}")
+            if args.output_dir:
+                meta_file = Path(args.output_dir).expanduser() / "metadata.json"
+                if meta_file.exists():
+                    meta_doc = json.loads(meta_file.read_text(encoding="utf-8"))
+                    meta_doc["html_report"] = str(html_path)
+                    meta_file.write_text(json.dumps(meta_doc, indent=2), encoding="utf-8")
+        except Exception as exc:
+            print(
+                f"\nWarning: HTML report generation failed ({type(exc).__name__}: {exc}); "
+                "benchmark CSV tables and embeddings were preserved."
+            )
     elif report.html_report_path is not None:
         print(f"\nSaved self-contained HTML web report to {report.html_report_path}")
 

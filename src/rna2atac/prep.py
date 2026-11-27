@@ -38,21 +38,32 @@ def _extract_raw_umi_csr(adata: ad.AnnData, counts_layer: str | None) -> sp.csr_
     raw_source = adata.layers[counts_layer] if counts_layer is not None else adata.X
     count_csr = as_csr_matrix(raw_source, copy=True)
 
+    int32_max = int(np.iinfo(np.int32).max)
     # Allow float matrices only if all stored values are whole numbers (common in .h5ad files).
     if not np.issubdtype(count_csr.dtype, np.integer):
-        if count_csr.nnz > 0 and not np.allclose(
-            count_csr.data, np.round(count_csr.data), atol=1e-4
-        ):
-            raise ValueError(
-                "AlphaGenome 2 cell_conditioning requires raw integer UMI counts, "
-                "but non-integer values were found. Pass `counts_layer` pointing to raw counts."
-            )
-        count_csr.data = np.round(count_csr.data).astype(np.int32)
+        if count_csr.nnz > 0:
+            if not np.all(np.isfinite(count_csr.data)):
+                raise ValueError("RNA count matrix contains NaN or infinite values.")
+            if not np.allclose(count_csr.data, np.round(count_csr.data), atol=1e-4):
+                raise ValueError(
+                    "AlphaGenome 2 cell_conditioning requires raw integer UMI counts, "
+                    "but non-integer values were found. Pass `counts_layer` pointing to raw counts."
+                )
+            rounded = np.round(count_csr.data)
+            if np.any(rounded < 0):
+                raise ValueError("Negative counts detected; raw UMI counts must be non-negative.")
+            if np.any(rounded > int32_max):
+                raise ValueError(f"RNA UMI counts exceed int32 maximum ({int32_max}).")
+            count_csr.data = rounded.astype(np.int32)
+        else:
+            count_csr.data = count_csr.data.astype(np.int32, copy=False)
     else:
+        if count_csr.nnz > 0:
+            if np.any(count_csr.data < 0):
+                raise ValueError("Negative counts detected; raw UMI counts must be non-negative.")
+            if np.any(count_csr.data > int32_max):
+                raise ValueError(f"RNA UMI counts exceed int32 maximum ({int32_max}).")
         count_csr.data = count_csr.data.astype(np.int32, copy=False)
-
-    if count_csr.nnz > 0 and np.any(count_csr.data < 0):
-        raise ValueError("Negative counts detected; raw UMI counts must be non-negative.")
 
     # AlphaGenome's proto serializer rejects explicit zeros stored in sparse `.data`.
     count_csr.eliminate_zeros()
@@ -140,9 +151,9 @@ def _resolve_unique_gene_ids(
     aggregator: sp.csr_matrix | None = None
     if n_duplicates > 0:
         aggregator = sp.csr_matrix(
-            (np.ones(len(src_cols), dtype=np.int32), (src_cols, dst_cols)),
+            (np.ones(len(src_cols), dtype=np.int64), (src_cols, dst_cols)),
             shape=(adata.n_vars, len(kept_ids)),
-            dtype=np.int32,
+            dtype=np.int64,
         )
 
     return kept_ids, np.asarray(kept_indices, dtype=np.int64), aggregator
@@ -192,7 +203,13 @@ def prepare_rna_anndata(
         require_ensembl_ids=require_ensembl_ids,
     )
     if dedup_aggregator is not None:
-        filtered_csr = (raw_csr @ dedup_aggregator).tocsr()
+        merged_i64 = (raw_csr.astype(np.int64) @ dedup_aggregator).tocsr()
+        int32_max = int(np.iinfo(np.int32).max)
+        if merged_i64.nnz > 0 and np.any(merged_i64.data > int32_max):
+            raise ValueError(
+                f"Summed counts across duplicate gene IDs exceed int32 maximum ({int32_max})."
+            )
+        filtered_csr = merged_i64.astype(np.int32)
     else:
         filtered_csr = raw_csr[:, kept_gene_idx].tocsr()
     filtered_csr.eliminate_zeros()

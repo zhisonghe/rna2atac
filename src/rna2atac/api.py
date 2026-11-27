@@ -83,7 +83,7 @@ class RNA2ATAC:
             random_state=seed,
         )
         default_proto: ProtocolChoice | str = (
-            predictor.default_protocol if predictor is not None else "10x_scatac"
+            predictor.protocol if predictor is not None else "10x_scatac"
         )
         self.protocol: ProtocolChoice | str = protocol if protocol is not None else default_proto
         self.peak_agg: PeakAggMethod = peak_agg

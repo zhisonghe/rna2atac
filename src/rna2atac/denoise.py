@@ -7,6 +7,7 @@ matrix `M` -> multi-step diffusion (`M^t @ X`) workflow used in `quadbio/cellmap
 
 from __future__ import annotations
 
+import warnings
 from typing import Any, Literal
 
 import anndata as ad
@@ -52,6 +53,7 @@ def compute_atac_lsi_embedding(
     """
     count_matrix = as_csr_matrix(atac.X, dtype=np.float64)
     n_cells = count_matrix.shape[0]
+    full_cell_depths = np.asarray(count_matrix.sum(axis=1)).ravel()
     cells_per_peak = np.asarray((count_matrix > 0).sum(axis=0)).ravel()
     kept_peaks = np.flatnonzero(cells_per_peak >= min(min_cells_per_peak, max(1, n_cells // 20)))
     if kept_peaks.size < 5:
@@ -85,9 +87,9 @@ def compute_atac_lsi_embedding(
     svd = TruncatedSVD(n_components=n_svd_components, random_state=seed)
     lsi_coords = np.asarray(svd.fit_transform(tfidf_matrix), dtype=np.float64)
 
-    # Remove sequencing-depth-driven LSI component 1 if strongly correlated with total counts.
-    if drop_first_component and lsi_coords.shape[1] > 2 and np.std(cell_depths) > 1e-8:
-        depth_corr = abs(float(np.corrcoef(lsi_coords[:, 0], np.log1p(cell_depths))[0, 1]))
+    # Remove sequencing-depth-driven LSI component 1 if strongly correlated with full-library depth.
+    if drop_first_component and lsi_coords.shape[1] > 2 and np.std(full_cell_depths) > 1e-8:
+        depth_corr = abs(float(np.corrcoef(lsi_coords[:, 0], np.log1p(full_cell_depths))[0, 1]))
         if depth_corr >= depth_corr_threshold:
             lsi_coords = lsi_coords[:, 1:]
 
@@ -128,6 +130,8 @@ def build_wknn_transition_matrix(
     """
     coords = np.asarray(embedding, dtype=np.float64)
     n_cells = coords.shape[0]
+    if n_cells < 2:
+        raise ValueError(f"Need at least 2 cells to build a kNN transition matrix, got {n_cells}.")
     effective_k = min(max(2, k), n_cells - 1)
 
     nn_model = NearestNeighbors(n_neighbors=effective_k + 1, metric=metric).fit(coords)
@@ -286,6 +290,24 @@ def denoise_atac_wknn(
 
             for batch_idx, batch_name in enumerate(unique_batches):
                 cell_idx = np.flatnonzero(batch_vals == batch_name)
+                if cell_idx.size < 2:
+                    warnings.warn(
+                        f"Batch {batch_name!r} has only {cell_idx.size} cell; keeping identity "
+                        "transition (no denoising) for this singleton batch.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    raw_sub = as_dense_float64(atac[cell_idx].X)
+                    if library_norm:
+                        tot_sub = float(as_csr_matrix(lsi_source[cell_idx].X).sum())
+                        if tot_sub > 0:
+                            raw_sub = (raw_sub / tot_sub) * target_sum
+                    denoised_all[cell_idx] = raw_sub.astype(np.float32)
+                    lsi_blocks.append((cell_idx, np.zeros((cell_idx.size, 1), dtype=np.float32)))
+                    row_parts.append(cell_idx.astype(np.int64))
+                    col_parts.append(cell_idx.astype(np.int64))
+                    data_parts.append(np.ones(cell_idx.size, dtype=np.float64))
+                    continue
                 sub_atac = atac[cell_idx].copy()
                 sub_lsi = lsi_source[cell_idx].copy()
                 sub_denoised = denoise_atac_wknn(

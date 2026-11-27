@@ -671,15 +671,27 @@ def _render_open_ccre_figure(mpl_tools: tuple[Any, Any, Any, Any], open_res: Any
     fig = figure_cls(figsize=(11.2, 4.2))
     canvas_cls(fig)
     ax_roc, ax_pr = fig.subplots(1, 2, gridspec_kw={"wspace": 0.25})
+    class_col = (
+        "ccre_primary"
+        if "ccre_primary" in df.columns
+        else ("peak_type" if "peak_type" in df.columns else None)
+    )
     class_palette = [
         ("all", "All cCREs", "#0f172a", 2.3, "-"),
         ("PLS", "PLS (Promoters)", "#059669", 1.9, "-"),
         ("dELS", "dELS (Distal Enh.)", "#2563eb", 2.1, "-"),
         ("pELS", "pELS (Proximal Enh.)", "#7c3aed", 1.7, "--"),
         ("CA-CTCF", "CA-CTCF", "#d97706", 1.6, "-."),
+        ("promoter", "Promoter", "#059669", 1.9, "-"),
+        ("distal", "Distal", "#2563eb", 2.1, "-"),
     ]
     for cls_key, lbl, color, lw, ls in class_palette:
-        sub = df if cls_key == "all" else df[df["ccre_primary"] == cls_key]
+        if cls_key == "all":
+            sub = df
+        elif class_col is not None:
+            sub = df[df[class_col].astype(str) == cls_key]
+        else:
+            continue
         if len(sub) < 10:
             continue
         y = sub["overlaps_called_peak"].to_numpy(dtype=np.int32)
@@ -891,62 +903,90 @@ def generate_benchmark_html_report(
         matplotlib_mod = mpl_tools[0]
         with matplotlib_mod.rc_context(_REPORT_RC_PARAMS):
             if report.setup1_summary is not None and report.setup1_per_sample is not None:
-                fig_s1_uri = _render_setup1_figure(
-                    mpl_tools, report.setup1_summary, report.setup1_per_sample, n_samples
-                )
+                try:
+                    fig_s1_uri = _render_setup1_figure(
+                        mpl_tools, report.setup1_summary, report.setup1_per_sample, n_samples
+                    )
+                except Exception as exc:
+                    warnings.warn(
+                        f"Skipping Setup 1 figure due to plotting error ({type(exc).__name__}: {exc}).",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             if report.setup2_summary is not None:
-                fig_s2_uri = _render_setup2_figure(
-                    mpl_tools, report.setup2_summary, report.setup1_summary
-                )
+                try:
+                    fig_s2_uri = _render_setup2_figure(
+                        mpl_tools, report.setup2_summary, report.setup1_summary
+                    )
+                except Exception as exc:
+                    warnings.warn(
+                        f"Skipping Setup 2 figure due to plotting error ({type(exc).__name__}: {exc}).",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             if include_umaps:
-                if report.setup2_results and report.setup2_summary is not None:
-                    fig_umap_uri = _render_umap_grid(
-                        mpl_tools,
-                        report.setup2_results,
-                        report.setup2_summary,
-                        rna_obs=report.rna_obs_eval,
-                        atac_obs=report.atac_obs_eval,
-                        sample_key=cfg.sample_key,
-                        cell_type_key=active_ct_key,
-                        max_cells=max_umap_cells,
-                        seed=seed,
-                    )
-                    umap_caption = (
-                        f"Joint UMAP embeddings across all {2 * n_samples} independent "
-                        "sample×modality batches (Setup 2), colored by modality, sample/donor, "
-                        "and cell type."
-                        if active_ct_key
-                        else f"Joint UMAP embeddings across all {2 * n_samples} independent "
-                        "sample×modality batches (Setup 2), colored by modality and sample/donor "
-                        "(label-free mode)."
-                    )
-                elif report.setup1_results and report.setup1_per_sample is not None:
-                    first_sample = report.samples[0]
-                    s_results = report.setup1_results.get(first_sample, {})
-                    s_table = report.setup1_per_sample[
-                        report.setup1_per_sample["sample"].astype(str) == first_sample
-                    ].set_index("method")
-                    if s_results:
+                try:
+                    if report.setup2_results and report.setup2_summary is not None:
                         fig_umap_uri = _render_umap_grid(
                             mpl_tools,
-                            s_results,
-                            s_table,
+                            report.setup2_results,
+                            report.setup2_summary,
                             rna_obs=report.rna_obs_eval,
                             atac_obs=report.atac_obs_eval,
-                            sample_key=None,
+                            sample_key=cfg.sample_key,
                             cell_type_key=active_ct_key,
                             max_cells=max_umap_cells,
                             seed=seed,
                         )
                         umap_caption = (
-                            f"Joint UMAP embeddings for sample `{first_sample}` (Setup 1), "
-                            "colored by modality and cell type."
+                            f"Joint UMAP embeddings across all {2 * n_samples} independent "
+                            "sample×modality batches (Setup 2), colored by modality, sample/donor, "
+                            "and cell type."
                             if active_ct_key
-                            else f"Joint UMAP embeddings for sample `{first_sample}` (Setup 1), "
-                            "colored by modality (label-free mode)."
+                            else f"Joint UMAP embeddings across all {2 * n_samples} independent "
+                            "sample×modality batches (Setup 2), colored by modality and "
+                            "sample/donor (label-free mode)."
                         )
+                    elif report.setup1_results and report.setup1_per_sample is not None:
+                        first_sample = report.samples[0]
+                        s_results = report.setup1_results.get(first_sample, {})
+                        s_table = report.setup1_per_sample[
+                            report.setup1_per_sample["sample"].astype(str) == first_sample
+                        ].set_index("method")
+                        if s_results:
+                            fig_umap_uri = _render_umap_grid(
+                                mpl_tools,
+                                s_results,
+                                s_table,
+                                rna_obs=report.rna_obs_eval,
+                                atac_obs=report.atac_obs_eval,
+                                sample_key=None,
+                                cell_type_key=active_ct_key,
+                                max_cells=max_umap_cells,
+                                seed=seed,
+                            )
+                            umap_caption = (
+                                f"Joint UMAP embeddings for sample `{first_sample}` (Setup 1), "
+                                "colored by modality and cell type."
+                                if active_ct_key
+                                else f"Joint UMAP embeddings for sample `{first_sample}` (Setup 1), "
+                                "colored by modality (label-free mode)."
+                            )
+                except Exception as exc:
+                    warnings.warn(
+                        f"Skipping UMAP figure due to plotting error ({type(exc).__name__}: {exc}).",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             if report.open_ccre_recovery is not None:
-                fig_open_uri = _render_open_ccre_figure(mpl_tools, report.open_ccre_recovery)
+                try:
+                    fig_open_uri = _render_open_ccre_figure(mpl_tools, report.open_ccre_recovery)
+                except Exception as exc:
+                    warnings.warn(
+                        f"Skipping open-cCRE figure due to plotting error ({type(exc).__name__}: {exc}).",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
     # Build HTML sections.
     toc_links = ['<a href="#sec-overview">1. Overview &amp; Budget</a>']
@@ -983,10 +1023,14 @@ def generate_benchmark_html_report(
         )
     elif ct_source == "auto_multiome_leiden":
         ct_notice_html = (
-            '<div class="callout amber"><strong>Auto-Clustered Multiome Proxy Labels (Single-Sample Mode):</strong> '
-            "No cell-type annotations were provided, so joint RNA PCA + ATAC LSI Leiden clustering "
-            f"(<code>resolution={cfg.auto_cluster_resolution}</code>) was run on the paired multiome "
-            "prior to the 50/50 split to compute cluster-level evaluation metrics.</div>"
+            '<div class="callout amber"><strong>Auto-Clustered Multiome Proxy Labels '
+            "(Exploratory Single-Sample Mode):</strong> "
+            "No external cell-type annotations were provided, so Leiden clustering "
+            f"(<code>modality={html.escape(cfg.auto_cluster_modality)}</code>, "
+            f"<code>resolution={cfg.auto_cluster_resolution}</code>) was run on the paired "
+            "multiome prior to the 50/50 split. Treat label-based scores as exploratory proxy "
+            "metrics and rely primarily on label-free withheld-modality imputation cosine and "
+            "iLISI mixing for independent evaluation.</div>"
         )
 
     sections_html.append(
@@ -994,7 +1038,7 @@ def generate_benchmark_html_report(
 <section class="card" id="sec-overview">
   <h2 class="section-title"><span class="sec-num">1</span>Dataset Overview &amp; Per-Sample Prediction Budget</h2>
   <p class="section-lead">
-    Strict leak-free disjoint 50/50 split with per-sample metacell construction and per-sample AG2/Sequoia inference.
+    Disjoint 50/50 cell split (zero cell overlap, zero RNA/label leakage) with transductive ATAC-only feature selection, per-sample metacell construction, and per-sample AG2/Sequoia inference.
   </p>
   <div class="callout">
     <strong>Run Configuration:</strong>

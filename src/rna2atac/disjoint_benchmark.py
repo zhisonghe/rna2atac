@@ -48,6 +48,7 @@ from rna2atac._matrix import (
     as_dense_float64,
     column_zscore,
     l2_normalize_rows,
+    valid_label_mask,
 )
 from rna2atac.denoise import compute_atac_lsi_embedding, diffuse_matrix
 from rna2atac.integrate import (
@@ -88,28 +89,6 @@ class DisjointIntegrationResult:
     metrics: dict[str, float]
 
 
-_MISSING_LABEL_TOKENS: frozenset[str] = frozenset({"", "nan", "none", "<na>", "na", "null"})
-
-
-def _valid_cell_type_mask(raw_labels: np.ndarray | pd.Series) -> tuple[np.ndarray, np.ndarray]:
-    """Return `(valid_mask, cleaned_str_labels)` excluding `NaN`/`None`/empty placeholders."""
-    arr = np.asarray(raw_labels, dtype=object)
-    valid = np.ones(len(arr), dtype=bool)
-    cleaned = np.empty(len(arr), dtype=object)
-    for i, val in enumerate(arr):
-        if pd.isna(val):
-            valid[i] = False
-            cleaned[i] = ""
-        else:
-            s = str(val).strip()
-            if s.lower() in _MISSING_LABEL_TOKENS:
-                valid[i] = False
-                cleaned[i] = ""
-            else:
-                cleaned[i] = s
-    return valid, cleaned.astype(str)
-
-
 def _split_indices_single_group(
     n_total: int,
     *,
@@ -120,7 +99,7 @@ def _split_indices_single_group(
     """Split indices `0..n_total-1` into `(rna_idx, atac_idx)` with partial-singleton stratification."""
     rng = np.random.default_rng(seed)
     if stratify_labels is not None:
-        valid_mask, clean_labels = _valid_cell_type_mask(stratify_labels)
+        valid_mask, clean_labels = valid_label_mask(stratify_labels)
         valid_pos = np.flatnonzero(valid_mask)
         if valid_pos.size >= 4:
             vals, counts = np.unique(clean_labels[valid_pos], return_counts=True)
@@ -131,28 +110,43 @@ def _split_indices_single_group(
                 strat_pos = np.flatnonzero(strat_mask)
                 rem_pos = np.flatnonzero(~strat_mask)
 
-                splitter = StratifiedShuffleSplit(
-                    n_splits=1, test_size=atac_fraction, random_state=seed
-                )
-                r_sub, a_sub = next(
-                    splitter.split(np.zeros(strat_pos.size), clean_labels[strat_pos])
-                )
-                rna_parts = [strat_pos[r_sub]]
-                atac_parts = [strat_pos[a_sub]]
+                n_test_est = int(np.ceil(strat_pos.size * atac_fraction))
+                n_train_est = strat_pos.size - n_test_est
+                if n_test_est >= len(multi_classes) and n_train_est >= len(multi_classes):
+                    try:
+                        splitter = StratifiedShuffleSplit(
+                            n_splits=1, test_size=atac_fraction, random_state=seed
+                        )
+                        r_sub, a_sub = next(
+                            splitter.split(np.zeros(strat_pos.size), clean_labels[strat_pos])
+                        )
+                        rna_parts = [strat_pos[r_sub]]
+                        atac_parts = [strat_pos[a_sub]]
 
-                if rem_pos.size > 0:
-                    warnings.warn(
-                        f"{rem_pos.size} cell(s) have singleton or missing stratification labels; "
-                        "assigning those randomly while keeping remaining classes stratified.",
-                        UserWarning,
-                        stacklevel=3,
-                    )
-                    rem_perm = rng.permutation(rem_pos)
-                    n_rem_atac = int(round(rem_pos.size * atac_fraction))
-                    atac_parts.append(rem_perm[:n_rem_atac])
-                    rna_parts.append(rem_perm[n_rem_atac:])
+                        if rem_pos.size > 0:
+                            warnings.warn(
+                                f"{rem_pos.size} cell(s) have singleton or missing stratification "
+                                "labels; assigning those randomly while keeping remaining classes "
+                                "stratified.",
+                                UserWarning,
+                                stacklevel=3,
+                            )
+                            rem_perm = rng.permutation(rem_pos)
+                            n_rem_atac = int(round(rem_pos.size * atac_fraction))
+                            atac_parts.append(rem_perm[:n_rem_atac])
+                            rna_parts.append(rem_perm[n_rem_atac:])
 
-                return np.sort(np.concatenate(rna_parts)), np.sort(np.concatenate(atac_parts))
+                        return np.sort(np.concatenate(rna_parts)), np.sort(
+                            np.concatenate(atac_parts)
+                        )
+                    except ValueError:
+                        pass
+                warnings.warn(
+                    f"Cannot stratify {strat_pos.size} cells across {len(multi_classes)} classes "
+                    f"at atac_fraction={atac_fraction:.2f}; falling back to uniform random split.",
+                    UserWarning,
+                    stacklevel=3,
+                )
 
     perm = rng.permutation(n_total)
     n_atac = max(2, min(n_total - 2, int(round(n_total * atac_fraction))))
@@ -190,6 +184,8 @@ def split_multiome_disjoint(
     Raises:
         ValueError: If fewer than 10 shared cells exist.
     """
+    if not (0.0 < atac_fraction < 1.0):
+        raise ValueError(f"`atac_fraction` must lie strictly in (0, 1), got {atac_fraction}.")
     common = rna.obs_names.intersection(atac.obs_names)
     if len(common) < 10:
         raise ValueError(f"Need at least 10 paired cells to split, found {len(common)}.")
@@ -532,8 +528,8 @@ def evaluate_disjoint_integration(
     )
 
     if rna_cell_types is not None and atac_cell_types is not None:
-        valid_r, ct_rna_clean = _valid_cell_type_mask(rna_cell_types)
-        valid_a, ct_atac_clean = _valid_cell_type_mask(atac_cell_types)
+        valid_r, ct_rna_clean = valid_label_mask(rna_cell_types)
+        valid_a, ct_atac_clean = valid_label_mask(atac_cell_types)
         ct_rna = ct_rna_clean[valid_r]
         ct_atac = ct_atac_clean[valid_a]
         valid_joint = np.concatenate([valid_r, valid_a])
@@ -1118,8 +1114,8 @@ def run_disjoint_vertical_benchmark(
         else None
     )
     if ct_rna is not None and ct_atac is not None:
-        valid_r, clean_r = _valid_cell_type_mask(ct_rna)
-        valid_a, clean_a = _valid_cell_type_mask(ct_atac)
+        valid_r, clean_r = valid_label_mask(ct_rna)
+        valid_a, clean_a = valid_label_mask(ct_atac)
         n_missing = int((~valid_r).sum() + (~valid_a).sum())
         valid_classes = np.unique(np.concatenate([clean_r[valid_r], clean_a[valid_a]]))
         if len(valid_classes) < 2 or int(valid_r.sum()) < 2 or int(valid_a.sum()) < 2:
@@ -1203,7 +1199,10 @@ def run_disjoint_vertical_benchmark(
     # =========================================================================
     # STRATEGY 1: Gene space (Half A RNA + Half B ATAC -> GeneActivity)
     # =========================================================================
-    has_gene_intervals = "interval" in as_dataframe(rna_a.var).columns
+    rna_a_var = as_dataframe(rna_a.var)
+    has_gene_intervals = "interval" in rna_a_var.columns and bool(
+        rna_a_var["interval"].astype(str).str.contains(r"^chr[^:]+:\d+-\d+$", regex=True).sum() >= 5
+    )
     ga_cca_r: Float64Array | None = None
     ga_cca_a: Float64Array | None = None
     ga_cca_harm_r: Float64Array | None = None

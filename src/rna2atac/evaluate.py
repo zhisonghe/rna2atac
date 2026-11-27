@@ -20,6 +20,7 @@ from rna2atac._matrix import (
     as_dense_float64,
     column_zscore,
     l2_normalize_rows,
+    valid_label_mask,
 )
 from rna2atac.ccres import annotate_ccre_peak_overlaps, map_atac_to_ccres
 
@@ -199,18 +200,22 @@ def evaluate_predictions(
             metrics["metacell_top1_retrieval_acc"] = _symmetric_top1_retrieval(pb_pred, pb_true)
 
     if cell_type_key in pred_obs.columns:
-        ct_labels = pred_obs[cell_type_key].astype(str).to_numpy()
-        ordered_cts = sorted(np.unique(ct_labels).tolist())
-        if len(ordered_cts) >= 2:
-            pb_pred_ct = np.vstack(
-                [np.log1p(pred_raw[ct_labels == ct].mean(axis=0)) for ct in ordered_cts]
-            )
-            pb_true_ct = _pseudobulk_log1p_cpm(
-                true_raw, ct_labels, ordered_cts, library_norm=apply_lib_norm
-            )
-            metrics["cell_type_top1_retrieval_acc"] = _symmetric_top1_retrieval(
-                pb_pred_ct, pb_true_ct
-            )
+        valid_ct, ct_labels_all = valid_label_mask(pred_obs[cell_type_key])
+        if int(valid_ct.sum()) >= 2:
+            ct_labels = ct_labels_all[valid_ct]
+            ordered_cts = sorted(np.unique(ct_labels).tolist())
+            if len(ordered_cts) >= 2:
+                pred_raw_ct = pred_raw[valid_ct]
+                true_raw_ct = true_raw[valid_ct]
+                pb_pred_ct = np.vstack(
+                    [np.log1p(pred_raw_ct[ct_labels == ct].mean(axis=0)) for ct in ordered_cts]
+                )
+                pb_true_ct = _pseudobulk_log1p_cpm(
+                    true_raw_ct, ct_labels, ordered_cts, library_norm=apply_lib_norm
+                )
+                metrics["cell_type_top1_retrieval_acc"] = _symmetric_top1_retrieval(
+                    pb_pred_ct, pb_true_ct
+                )
 
     return metrics
 
@@ -387,7 +392,8 @@ def evaluate_open_ccre_recovery(
         )
         pred_max_group = group_means.max(axis=0)
     else:
-        assert pred_p95 is not None
+        if pred_p95 is None:
+            pred_p95 = np.percentile(pred_log1p, 95, axis=0)
         pred_max_group = pred_p95
 
     if score_agg == "max_group":
@@ -395,7 +401,8 @@ def evaluate_open_ccre_recovery(
     elif score_agg == "mean":
         primary_score = pred_mean
     elif score_agg == "p95":
-        assert pred_p95 is not None
+        if pred_p95 is None:
+            pred_p95 = np.percentile(pred_log1p, 95, axis=0)
         primary_score = pred_p95
     else:
         raise ValueError(f"Unknown score_agg={score_agg!r}; use 'max_group', 'mean', or 'p95'.")
@@ -438,10 +445,12 @@ def evaluate_open_ccre_recovery(
                 }
             )
     overall_table = pd.DataFrame(overall_rows).set_index("ccre_class")
-    # Benjamini-Hochberg FDR across cCRE classes from exact hypergeometric log10(p).
+    # Benjamini-Hochberg FDR across disjoint per-class rows only (excluding aggregate "all").
     log10_ps = overall_table["log10_p_at_n"].to_numpy(dtype=np.float64)
     fdr_vals = np.full_like(log10_ps, np.nan)
-    finite_idx = np.flatnonzero(np.isfinite(log10_ps))
+    is_subclass = overall_table.index.astype(str).to_numpy() != "all"
+    target_mask = is_subclass if np.any(is_subclass) else np.ones(len(log10_ps), dtype=bool)
+    finite_idx = np.flatnonzero(target_mask & np.isfinite(log10_ps))
     if finite_idx.size > 0:
         pvals = np.power(10.0, np.clip(log10_ps[finite_idx], -300.0, 0.0))
         order = np.argsort(pvals)
@@ -461,11 +470,12 @@ def evaluate_open_ccre_recovery(
         and cell_type_key in as_dataframe(measured_atac.obs).columns
     ):
         pred_common = pred_atac[common_cells]
-        pred_common_log = np.log1p(np.maximum(as_dense_float64(pred_common.X), 0.0))
-        ct_labels = as_dataframe(pred_common.obs)[cell_type_key].astype(str).to_numpy()
+        valid_ct, ct_labels_all = valid_label_mask(as_dataframe(pred_common.obs)[cell_type_key])
+        ct_labels = ct_labels_all[valid_ct]
         ordered_cts = sorted(np.unique(ct_labels).tolist())
 
-        if len(ordered_cts) >= 2:
+        if int(valid_ct.sum()) >= 2 and len(ordered_cts) >= 2:
+            pred_common_log = np.log1p(np.maximum(as_dense_float64(pred_common[valid_ct].X), 0.0))
             if len(ordered_cts) == 2:
                 warnings.warn(
                     "Only 2 cell types are present; per-cell-type differential scores are exact "
@@ -483,7 +493,9 @@ def evaluate_open_ccre_recovery(
             else:
                 ct_eval_mask = np.ones(len(annotated), dtype=bool)
 
-            mapped_csr = as_csr_matrix(mapped_ccre_atac.X, dtype=np.float32)[:, ct_eval_mask]
+            mapped_csr = as_csr_matrix(mapped_ccre_atac.X, dtype=np.float32)[valid_ct][
+                :, ct_eval_mask
+            ]
             called_mask_sub = annotated["overlaps_called_peak"].to_numpy(dtype=bool)[ct_eval_mask]
             pred_log_sub = pred_common_log[:, ct_eval_mask]
 

@@ -605,3 +605,110 @@ def test_open_ccre_dry_run_budget_and_html_report_edge_cases(
     assert (save_dir / "setup1_summary.csv").exists()
     meta_loaded = json.loads((save_dir / "metadata.json").read_text(encoding="utf-8"))
     assert meta_loaded["html_report"] is None
+
+
+def test_round2_zero_umi_cell_small_sample_and_html_chart_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify 0-UMI cell handling, pre-API small-sample guard, stratification fallback, & chart isolation."""
+    import rna2atac.report_html as report_html_mod
+    from rna2atac.disjoint_benchmark import split_multiome_disjoint
+
+    rna, atac, mock = _make_three_sample_mock_multiome(seed=61)
+
+    # 1. predict_per_sample warns and succeeds if a cell has 0 RNA UMIs (dropped in prep).
+    rna_zero = rna[:120].copy()
+    x_mod = rna_zero.X.toarray()
+    x_mod[0, :] = 0
+    rna_zero.X = sp.csr_matrix(x_mod)
+    pred = rna2atac.MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        seed=61,
+    )
+    with warnings.catch_warnings(record=True) as caught_z:
+        warnings.simplefilter("always")
+        res_z = rna2atac.predict_per_sample(
+            rna_zero,
+            mock.peaks_df,
+            sample_key="sample",
+            target_k_per_sample=3,
+            min_cells_per_metacell=5,
+            predictor=pred,
+            seed=61,
+        )
+    assert res_z.pred_atac is not None
+    assert res_z.pred_atac.n_obs == 119
+    assert any("filtered out during preprocessing" in str(w.message) for w in caught_z)
+
+    # 2. Undersized sample (< 10 cells per half) fails upfront BEFORE paying any API calls.
+    s1_idx = np.flatnonzero(rna.obs["sample"].astype(str).to_numpy() == "S1")[:40]
+    s2_idx = np.flatnonzero(rna.obs["sample"].astype(str).to_numpy() == "S2")[:10]
+    keep_tiny = np.concatenate([s1_idx, s2_idx])
+    pred_fresh = rna2atac.MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        seed=61,
+    )
+    tiny_cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        setups=("per_sample",),
+        use_encode_ccres=False,
+        max_windows=2,
+        target_k_per_sample=3,
+        include_snapatac2=False,
+        include_ot=False,
+        seed=61,
+    )
+    with pytest.raises(ValueError, match="Setup 1 requires >= 10 cells"):
+        rna2atac.run_multiome_benchmark(
+            rna[keep_tiny].copy(), atac[keep_tiny].copy(), config=tiny_cfg, predictor=pred_fresh
+        )
+    assert pred_fresh.api_calls_made == 0
+
+    # 3. Extreme atac_fraction with n_test < n_classes falls back cleanly instead of crashing.
+    rna_str = rna[:20].copy()
+    atac_str = atac[:20].copy()
+    rna_str.obs["cell_type"] = np.repeat(["C0", "C1", "C2", "C3", "C4"], 4)
+    atac_str.obs["cell_type"] = rna_str.obs["cell_type"].to_numpy()
+    with warnings.catch_warnings(record=True) as caught_st:
+        warnings.simplefilter("always")
+        sp_out = split_multiome_disjoint(
+            rna_str, atac_str, atac_fraction=0.1, stratify_key="cell_type", seed=61
+        )
+    assert sp_out.rna_half.n_obs + sp_out.atac_half.n_obs == 20
+    assert any("falling back to uniform random split" in str(w.message) for w in caught_st)
+
+    # 4. Per-chart error isolation: one failing chart does not prevent writing the HTML report.
+    monkeypatch.setattr(
+        report_html_mod,
+        "_render_setup1_figure",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("s1 plot boom")),
+    )
+    minimal_s1 = pd.DataFrame(
+        {"strategy": ["1_GeneSpace"], "n_samples": [1], "withheld_atac_lsi_cos_mean": [0.5]},
+        index=pd.Index(["S1_GA_CCA_Harmony"], name="method"),
+    )
+    minimal_ps = pd.DataFrame(
+        {
+            "sample": ["S1"],
+            "method": ["S1_GA_CCA_Harmony"],
+            "strategy": ["1_GeneSpace"],
+            "withheld_atac_lsi_cos": [0.5],
+        }
+    )
+    rep_iso = rna2atac.MultiomeBenchmarkResult(
+        config=tiny_cfg,
+        samples=["S1"],
+        budget_table=pd.DataFrame(),
+        setup1_per_sample=minimal_ps,
+        setup1_summary=minimal_s1,
+        metadata={"dry_run": False, "n_cells_total": 40, "n_rna_half": 20, "n_atac_half": 20},
+    )
+    with warnings.catch_warnings(record=True) as caught_iso:
+        warnings.simplefilter("always")
+        iso_path = report_html_mod.generate_benchmark_html_report(rep_iso, tmp_path / "iso.html")
+    assert iso_path.exists()
+    assert any("Skipping Setup 1 figure" in str(w.message) for w in caught_iso)

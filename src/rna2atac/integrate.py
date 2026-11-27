@@ -22,6 +22,7 @@ from rna2atac._matrix import (
     as_dense_float64,
     column_zscore,
     l2_normalize_rows,
+    valid_label_mask,
 )
 from rna2atac.denoise import diffuse_matrix
 from rna2atac.intervals import GRCH38_CHROM_LENGTHS
@@ -383,56 +384,62 @@ def evaluate_cross_modal_embedding(
 
     per_cell_type_df: pd.DataFrame | None = None
     if cell_types is not None:
-        cell_type_labels = np.asarray(cell_types).astype(str)
-        effective_k = min(k_transfer, n_cells - 1)
+        valid_ct, ct_clean = valid_label_mask(cell_types)
+        valid_pos = np.flatnonzero(valid_ct)
+        if valid_pos.size >= 2 and len(np.unique(ct_clean[valid_pos])) >= 2:
+            cell_type_labels = ct_clean[valid_pos]
+            ref_ct = ref_unit[valid_pos]
+            qry_ct = qry_unit[valid_pos]
+            effective_k = min(k_transfer, valid_pos.size - 1)
 
-        clf_qry_to_ref = KNeighborsClassifier(n_neighbors=effective_k, metric="cosine").fit(
-            qry_unit, cell_type_labels
-        )
-        transferred_to_ref = clf_qry_to_ref.predict(ref_unit)
-
-        clf_ref_to_qry = KNeighborsClassifier(n_neighbors=effective_k, metric="cosine").fit(
-            ref_unit, cell_type_labels
-        )
-        transferred_to_qry = clf_ref_to_qry.predict(qry_unit)
-
-        metrics["label_transfer_acc_rna2atac"] = float(
-            accuracy_score(cell_type_labels, transferred_to_ref)
-        )
-        metrics["label_transfer_macro_f1_rna2atac"] = float(
-            f1_score(cell_type_labels, transferred_to_ref, average="macro", zero_division=0)
-        )
-        metrics["label_transfer_acc_atac2rna"] = float(
-            accuracy_score(cell_type_labels, transferred_to_qry)
-        )
-        metrics["label_transfer_macro_f1_atac2rna"] = float(
-            f1_score(cell_type_labels, transferred_to_qry, average="macro", zero_division=0)
-        )
-
-        within_ct_rel = np.full(n_cells, np.nan, dtype=np.float64)
-        cell_type_rows: list[dict[str, str | int | float]] = []
-        for label in sorted(np.unique(cell_type_labels)):
-            ct_indices = np.flatnonzero(cell_type_labels == label)
-            if ct_indices.size >= 2:
-                sub_chord = chord_dist_mat[np.ix_(ct_indices, ct_indices)]
-                sub_medians = _off_diagonal_row_medians(sub_chord)
-                within_ct_rel[ct_indices] = true_pair_chord[ct_indices] / np.maximum(
-                    sub_medians, 1e-9
-                )
-            cell_type_rows.append(
-                {
-                    "cell_type": str(label),
-                    "n_cells": int(ct_indices.size),
-                    "rel_pair_dist_median": float(np.median(rel_chord_dists[ct_indices])),
-                    "within_ct_rel_dist_median": float(np.nanmedian(within_ct_rel[ct_indices])),
-                    "foscttm": float(np.mean(foscttm_per_cell[ct_indices])),
-                    "label_transfer_acc_rna2atac": float(
-                        np.mean(transferred_to_ref[ct_indices] == label)
-                    ),
-                }
+            clf_qry_to_ref = KNeighborsClassifier(n_neighbors=effective_k, metric="cosine").fit(
+                qry_ct, cell_type_labels
             )
-        metrics["within_ct_rel_dist_median"] = float(np.nanmedian(within_ct_rel))
-        per_cell_type_df = pd.DataFrame(cell_type_rows).set_index("cell_type")
+            transferred_to_ref = clf_qry_to_ref.predict(ref_ct)
+
+            clf_ref_to_qry = KNeighborsClassifier(n_neighbors=effective_k, metric="cosine").fit(
+                ref_ct, cell_type_labels
+            )
+            transferred_to_qry = clf_ref_to_qry.predict(qry_ct)
+
+            metrics["label_transfer_acc_rna2atac"] = float(
+                accuracy_score(cell_type_labels, transferred_to_ref)
+            )
+            metrics["label_transfer_macro_f1_rna2atac"] = float(
+                f1_score(cell_type_labels, transferred_to_ref, average="macro", zero_division=0)
+            )
+            metrics["label_transfer_acc_atac2rna"] = float(
+                accuracy_score(cell_type_labels, transferred_to_qry)
+            )
+            metrics["label_transfer_macro_f1_atac2rna"] = float(
+                f1_score(cell_type_labels, transferred_to_qry, average="macro", zero_division=0)
+            )
+
+            within_ct_rel = np.full(n_cells, np.nan, dtype=np.float64)
+            cell_type_rows: list[dict[str, str | int | float]] = []
+            for label in sorted(np.unique(cell_type_labels)):
+                local_mask = cell_type_labels == label
+                ct_indices = valid_pos[local_mask]
+                if ct_indices.size >= 2:
+                    sub_chord = chord_dist_mat[np.ix_(ct_indices, ct_indices)]
+                    sub_medians = _off_diagonal_row_medians(sub_chord)
+                    within_ct_rel[ct_indices] = true_pair_chord[ct_indices] / np.maximum(
+                        sub_medians, 1e-9
+                    )
+                cell_type_rows.append(
+                    {
+                        "cell_type": str(label),
+                        "n_cells": int(ct_indices.size),
+                        "rel_pair_dist_median": float(np.median(rel_chord_dists[ct_indices])),
+                        "within_ct_rel_dist_median": float(np.nanmedian(within_ct_rel[ct_indices])),
+                        "foscttm": float(np.mean(foscttm_per_cell[ct_indices])),
+                        "label_transfer_acc_rna2atac": float(
+                            np.mean(transferred_to_ref[local_mask] == label)
+                        ),
+                    }
+                )
+            metrics["within_ct_rel_dist_median"] = float(np.nanmedian(within_ct_rel))
+            per_cell_type_df = pd.DataFrame(cell_type_rows).set_index("cell_type")
 
     return IntegrationResult(
         method_name=method_name,
@@ -531,7 +538,7 @@ def run_cross_modal_integration_benchmark(
     atac_predicted = pred_atac_ccre[common_cells, common_features].copy()
     rna_obs = as_dataframe(rna_sub.obs)
     cell_types = (
-        rna_obs[cell_type_key].astype(str).to_numpy() if cell_type_key in rna_obs.columns else None
+        rna_obs[cell_type_key].to_numpy(dtype=object) if cell_type_key in rna_obs.columns else None
     )
     cell_names = list(common_cells)
 

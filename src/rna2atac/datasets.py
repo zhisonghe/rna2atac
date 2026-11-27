@@ -72,6 +72,20 @@ class MultiomeDataset:
     h5_path: Path
 
 
+def _validate_10x_h5_integrity(path: Path) -> bool:
+    """Return `True` if `path` is a valid HDF5 file containing a 10x `/matrix` group."""
+    if not path.exists() or not h5py.is_hdf5(path):
+        return False
+    try:
+        with h5py.File(path, "r") as fh:
+            if "matrix" not in fh:
+                return False
+            grp = fh["matrix"]
+            return all(k in grp for k in ("barcodes", "data", "indices", "indptr", "shape"))
+    except Exception:
+        return False
+
+
 def download_10x_pbmc_h5(
     variant: PBMCVariant = "pbmc_3k",
     data_dir: str | Path = "data/pbmc_multiome",
@@ -86,7 +100,13 @@ def download_10x_pbmc_h5(
     url = PBMC_MULTIOME_URLS[variant]
     dest_path = output_dir / Path(url).name
     if dest_path.exists() and not force:
-        return dest_path
+        if _validate_10x_h5_integrity(dest_path):
+            return dest_path
+        warnings.warn(
+            f"Cached 10x H5 file {dest_path} failed HDF5 integrity validation; re-downloading.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     tmp_path = dest_path.with_name(f"{dest_path.name}.{os.getpid()}.part")
     request = urllib.request.Request(
@@ -100,6 +120,8 @@ def download_10x_pbmc_h5(
                 if not chunk:
                     break
                 fout.write(chunk)
+        if not _validate_10x_h5_integrity(tmp_path):
+            raise RuntimeError(f"Downloaded file from {url} failed 10x HDF5 integrity validation.")
         tmp_path.replace(dest_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)

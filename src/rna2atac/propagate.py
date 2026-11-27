@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Literal
 
 import anndata as ad
@@ -62,6 +63,21 @@ def propagate_to_single_cells(
         raise ValueError("`metacell_atac` contains NaN or infinite values.")
     if weight_matrix.nnz > 0 and not np.all(np.isfinite(weight_matrix.data)):
         raise ValueError("`weights` contains NaN or infinite values.")
+    if weight_matrix.nnz > 0 and np.any(weight_matrix.data < -1e-6):
+        raise ValueError("`weights` contains negative membership weights.")
+    row_sums = np.asarray(weight_matrix.sum(axis=1)).ravel().astype(np.float64)
+    if np.any(row_sums <= 0.0):
+        raise ValueError(
+            "`weights` contains zero-sum row(s); every cell must have positive weight."
+        )
+    if float(np.max(np.abs(row_sums - 1.0))) > 1e-2:
+        warnings.warn(
+            "`weights` rows do not sum to 1.0 (max deviation > 1e-2); row-normalizing weights "
+            "before propagation.",
+            UserWarning,
+            stacklevel=2,
+        )
+        weight_matrix = (sp.diags(1.0 / row_sums) @ weight_matrix).tocsr()
     if weight_matrix.shape[0] != len(cell_obs):
         raise ValueError(
             f"Shape mismatch: weights has N={weight_matrix.shape[0]} cells, "

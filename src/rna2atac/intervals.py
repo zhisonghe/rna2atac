@@ -259,6 +259,7 @@ def pack_peaks_into_intervals(
     *,
     window_length: int = dna_client.SEQUENCE_LENGTH_1MB,
     edge_margin: int = 32_768,
+    allow_unknown_chroms: bool = False,
 ) -> list[PackedWindow]:
     """Greedily cover all target peaks using the minimum number of AG2 sequence windows.
 
@@ -297,6 +298,12 @@ def pack_peaks_into_intervals(
     for chrom_name, chrom_group in working_df.groupby("chrom", sort=False):
         chrom_str = str(chrom_name)
         chrom_len = GRCH38_CHROM_LENGTHS.get(chrom_str, _GRCH38_MITO_LENGTHS.get(chrom_str))
+        if chrom_len is None and not allow_unknown_chroms:
+            raise ValueError(
+                f"Unsupported chromosome {chrom_str!r} outside GRCh38 primary chromosomes "
+                "(chr1-chr22, chrX, chrY). Filter non-primary contigs or pass "
+                "`allow_unknown_chroms=True`."
+            )
         if chrom_len is not None and int(chrom_group["end"].max()) > chrom_len:
             raise ValueError(
                 f"Peak on {chrom_name!r} has end={int(chrom_group['end'].max())} "
