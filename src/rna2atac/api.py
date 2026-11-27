@@ -194,6 +194,7 @@ class RNA2ATAC:
         *,
         window_length: int = dna_client.SEQUENCE_LENGTH_1MB,
         edge_margin: int = 32_768,
+        allow_unknown_chroms: bool = False,
     ) -> RNA2ATAC:
         """Greedily pack target peaks into the minimal set of AlphaGenome 2 intervals.
 
@@ -204,6 +205,7 @@ class RNA2ATAC:
             self.peaks_df,
             window_length=window_length,
             edge_margin=edge_margin,
+            allow_unknown_chroms=allow_unknown_chroms,
         )
         self.metacell_predictions = None
         self.pred_atac = None

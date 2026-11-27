@@ -712,3 +712,42 @@ def test_round2_zero_umi_cell_small_sample_and_html_chart_isolation(
         iso_path = report_html_mod.generate_benchmark_html_report(rep_iso, tmp_path / "iso.html")
     assert iso_path.exists()
     assert any("Skipping Setup 1 figure" in str(w.message) for w in caught_iso)
+
+    # 5. Direct predict_per_sample raises KeyError on missing/misspelled sample_key.
+    with pytest.raises(KeyError, match="nonexistent_sample_col"):
+        rna2atac.predict_per_sample(
+            rna[:40].copy(),
+            mock.peaks_df,
+            sample_key="nonexistent_sample_col",
+            predictor=pred_fresh,
+            dry_run=True,
+        )
+
+    # 6. Whitespace-padded sample IDs & external target_peaks_df work even in per_sample_for_setup1.
+    rna_pad = rna.copy()
+    atac_pad = atac.copy()
+    rna_pad.obs["sample"] = [f" {s} " for s in rna_pad.obs["sample"].astype(str)]
+    atac_pad.obs["sample"] = [f" {s} " for s in atac_pad.obs["sample"].astype(str)]
+    ext_cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        setups=("per_sample",),
+        window_selection_mode="per_sample_for_setup1",
+        use_encode_ccres=False,
+        max_windows=2,
+        target_k_per_sample=3,
+        min_cells_per_metacell=8,
+        include_snapatac2=False,
+        include_ot=False,
+        dry_run=True,
+        seed=61,
+    )
+    ext_res = rna2atac.run_multiome_benchmark(
+        rna_pad,
+        atac_pad,
+        config=ext_cfg,
+        predictor=pred_fresh,
+        target_peaks_df=mock.peaks_df.iloc[:20].copy(),
+    )
+    assert ext_res.samples == ["S1", "S2", "S3"]
+    assert set(ext_res.budget_table["scope"].tolist()) == {"shared_windows"}
+    assert set(ext_res.budget_table["n_peaks"].tolist()) == {20}

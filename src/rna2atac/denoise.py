@@ -303,7 +303,6 @@ def denoise_atac_wknn(
                         if tot_sub > 0:
                             raw_sub = (raw_sub / tot_sub) * target_sum
                     denoised_all[cell_idx] = raw_sub.astype(np.float32)
-                    lsi_blocks.append((cell_idx, np.zeros((cell_idx.size, 1), dtype=np.float32)))
                     row_parts.append(cell_idx.astype(np.int64))
                     col_parts.append(cell_idx.astype(np.int64))
                     data_parts.append(np.ones(cell_idx.size, dtype=np.float64))
@@ -333,7 +332,7 @@ def denoise_atac_wknn(
                 col_parts.append(cell_idx[sub_trans.col])
                 data_parts.append(sub_trans.data.astype(np.float32))
 
-            min_lsi_dim = min(block.shape[1] for _, block in lsi_blocks)
+            min_lsi_dim = min(block.shape[1] for _, block in lsi_blocks) if lsi_blocks else 1
             lsi_all = np.zeros((n_cells, min_lsi_dim), dtype=np.float32)
             for cell_idx, block in lsi_blocks:
                 lsi_all[cell_idx] = block[:, :min_lsi_dim]

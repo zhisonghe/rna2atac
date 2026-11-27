@@ -432,14 +432,26 @@ def test_round2_hardening_protocol_contigs_weights_overflow_and_nan_labels() -> 
     with pytest.raises(ValueError, match="int32 maximum"):
         prepare_rna_anndata(overflow_rna, n_pcs=3, n_neighbors=3)
 
-    # 5. Singleton batch in denoise_atac_wknn keeps identity transition with warning (no crash).
+    # 5. Singleton batch in denoise_atac_wknn keeps identity transition AND full multi-dim LSI.
     atac_sb = mock.atac[:21].copy()
     atac_sb.obs["batch"] = ["B1"] * 20 + ["B_single"]
     with warnings.catch_warnings(record=True) as caught_dn:
         warnings.simplefilter("always")
         dn = rna2atac.denoise_atac_wknn(atac_sb, batch_key="batch", k=5, n_steps=1, seed=29)
     assert dn.shape == atac_sb.shape
+    assert dn.obsm["X_atac_lsi"].shape[1] > 1
+    assert np.all(dn.obsm["X_atac_lsi"][-1] == 0.0)
     assert any("singleton batch" in str(w.message) for w in caught_dn)
+
+    # 5b. propagate_to_single_cells cleanly rejects empty 0-cell input.
+    with pytest.raises(ValueError, match="at least 1 cell"):
+        propagate_to_single_cells(
+            mc_mat,
+            np.zeros((0, 2), dtype=np.float32),
+            mock.peaks_df,
+            mock.rna.obs.iloc[:0],
+            ["mc_0", "mc_1"],
+        )
 
     # 6. Partial NaN cell types are excluded from evaluate_cross_modal_embedding (no 'nan' class).
     rng = np.random.default_rng(29)

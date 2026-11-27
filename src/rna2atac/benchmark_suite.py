@@ -773,7 +773,12 @@ def predict_per_sample(
     """
     t0 = time.perf_counter()
     obs_df = as_dataframe(rna_adata.obs)
-    if sample_key is not None and sample_key in obs_df.columns:
+    if sample_key is not None:
+        if sample_key not in obs_df.columns:
+            raise KeyError(
+                f"`sample_key={sample_key!r}` not found in `rna_adata.obs` "
+                f"(available: {list(obs_df.columns)})."
+            )
         valid_s, clean_s = valid_label_mask(obs_df[sample_key])
         if not np.all(valid_s):
             n_bad = int((~valid_s).sum())
@@ -1116,6 +1121,8 @@ def run_multiome_benchmark(
                 f"`sample_key={cfg.sample_key!r}` contains {n_bad} missing/NaN entry(ies); "
                 "drop or fill missing sample IDs before running the benchmark."
             )
+        rna_full.obs[cfg.sample_key] = clean_s
+        atac_full.obs[cfg.sample_key] = clean_s
         sample_names = list(dict.fromkeys(clean_s.tolist()))
         if len(sample_names) >= 2:
             active_sample_key = cfg.sample_key
@@ -1232,11 +1239,27 @@ def run_multiome_benchmark(
     shared_pred_res: PerSamplePredictionResult | None = None
 
     need_shared = (
-        run_setup2 or cfg.window_selection_mode == "shared_atac" or active_sample_key is None
+        target_peaks_df is not None
+        or run_setup2
+        or cfg.window_selection_mode == "shared_atac"
+        or active_sample_key is None
     )
     if need_shared:
         if target_peaks_df is not None:
-            shared_peaks_df = parse_peaks(target_peaks_df)
+            parsed_targets = parse_peaks(target_peaks_df)
+            primary_t = parsed_targets["chrom"].isin(GRCH38_CHROM_LENGTHS).to_numpy()
+            if not np.any(primary_t):
+                raise ValueError(
+                    "`target_peaks_df` contains no peaks on primary GRCh38 chromosomes."
+                )
+            if not np.all(primary_t):
+                n_drop_t = int((~primary_t).sum())
+                warnings.warn(
+                    f"Dropped {n_drop_t} non-primary-contig peak(s) from `target_peaks_df`.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            shared_peaks_df = parsed_targets.loc[primary_t].reset_index(drop=True)
             shared_atac_mapped = map_atac_to_ccres(
                 split_all.atac_half,
                 shared_peaks_df,
@@ -1274,10 +1297,11 @@ def run_multiome_benchmark(
         b_shared.insert(0, "scope", "shared_windows")
         budget_frames.append(b_shared)
 
-    # Optional per-sample window selection for Setup 1 when explicitly requested.
+    # Optional per-sample window selection for Setup 1 (skipped when external target_peaks_df is given).
     per_sample_setup1_inputs: dict[str, tuple[DisjointMultiomeSplit, ad.AnnData, ad.AnnData]] = {}
     if (
-        run_setup1
+        target_peaks_df is None
+        and run_setup1
         and active_sample_key is not None
         and cfg.window_selection_mode == "per_sample_for_setup1"
     ):

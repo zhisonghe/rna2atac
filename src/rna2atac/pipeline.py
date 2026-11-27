@@ -67,6 +67,7 @@ def run_rna2atac_pipeline(
     propagation_scale: PropagationScale = "linear",
     window_length: int = dna_client.SEQUENCE_LENGTH_1MB,
     edge_margin: int = 32_768,
+    allow_unknown_chroms: bool = False,
     cache_dir: str | Path | None = None,
     max_workers: int = 1,
     show_progress: bool = True,
@@ -78,7 +79,7 @@ def run_rna2atac_pipeline(
     active_protocol: ProtocolChoice | str = (
         protocol
         if protocol is not None
-        else (predictor.default_protocol if predictor is not None else "10x_scatac")
+        else (predictor.protocol if predictor is not None else "10x_scatac")
     )
     require_ensembl = predictor.requires_ensembl_ids if predictor is not None else True
     requires_windows = predictor.requires_windows if predictor is not None else True
@@ -118,6 +119,7 @@ def run_rna2atac_pipeline(
             peaks_df,
             window_length=window_length,
             edge_margin=edge_margin,
+            allow_unknown_chroms=allow_unknown_chroms,
         )
         budget = estimate_api_budget(len(metacells.metacell_names), windows)
     else:

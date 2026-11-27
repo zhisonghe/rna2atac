@@ -385,12 +385,17 @@ def evaluate_open_ccre_recovery(
         pred_p95 = np.percentile(pred_log1p, 95, axis=0)
 
     if active_group_key is not None:
-        group_vals = pred_obs[active_group_key].astype(str).to_numpy()
-        unique_groups = sorted(np.unique(group_vals).tolist())
-        group_means = np.vstack(
-            [pred_log1p[group_vals == grp].mean(axis=0) for grp in unique_groups]
-        )
-        pred_max_group = group_means.max(axis=0)
+        valid_grp, grp_clean = valid_label_mask(pred_obs[active_group_key])
+        unique_groups = sorted(np.unique(grp_clean[valid_grp]).tolist())
+        if unique_groups:
+            group_means = np.vstack(
+                [pred_log1p[valid_grp & (grp_clean == grp)].mean(axis=0) for grp in unique_groups]
+            )
+            pred_max_group = group_means.max(axis=0)
+        else:
+            if pred_p95 is None:
+                pred_p95 = np.percentile(pred_log1p, 95, axis=0)
+            pred_max_group = pred_p95
     else:
         if pred_p95 is None:
             pred_p95 = np.percentile(pred_log1p, 95, axis=0)

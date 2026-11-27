@@ -61,6 +61,8 @@ def propagate_to_single_cells(
         raise ValueError(f"`metacell_atac` must be 2D (K, P), got shape {metacell_matrix.shape}.")
     if not np.all(np.isfinite(metacell_matrix)):
         raise ValueError("`metacell_atac` contains NaN or infinite values.")
+    if weight_matrix.shape[0] == 0:
+        raise ValueError("`weights` and `cell_obs` must contain at least 1 cell.")
     if weight_matrix.nnz > 0 and not np.all(np.isfinite(weight_matrix.data)):
         raise ValueError("`weights` contains NaN or infinite values.")
     if weight_matrix.nnz > 0 and np.any(weight_matrix.data < -1e-6):

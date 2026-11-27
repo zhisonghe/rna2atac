@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import anndata as ad
@@ -297,7 +298,13 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
                 if meta_file.exists():
                     meta_doc = json.loads(meta_file.read_text(encoding="utf-8"))
                     meta_doc["html_report"] = str(html_path)
-                    meta_file.write_text(json.dumps(meta_doc, indent=2), encoding="utf-8")
+                    tmp_meta = meta_file.with_name(f"{meta_file.name}.{os.getpid()}.tmp")
+                    try:
+                        tmp_meta.write_text(json.dumps(meta_doc, indent=2), encoding="utf-8")
+                        tmp_meta.replace(meta_file)
+                    except Exception:
+                        tmp_meta.unlink(missing_ok=True)
+                        raise
         except Exception as exc:
             print(
                 f"\nWarning: HTML report generation failed ({type(exc).__name__}: {exc}); "
