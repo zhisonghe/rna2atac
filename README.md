@@ -6,7 +6,7 @@ A notebook-first Python package for predicting single-cell chromatin accessibili
 
 paired with universal **ENCODE Registry V4 GRCh38 cCRE** feature mapping, **ATAC-only weighted-kNN diffusion denoising**, and **unpaired cross-modal integration benchmarking**.
 
-For full experimental history, design decisions, code-review hardening log, and PBMC 3k benchmark tables, see [`docs/progress_report.md`](docs/progress_report.md).
+For full experimental history, design decisions, code-review hardening log, and PBMC 3k benchmark tables, see [`docs/progress_report.md`](docs/progress_report.md) and the self-contained visual HTML report [`docs/benchmark_report.html`](docs/benchmark_report.html).
 
 ---
 
@@ -316,7 +316,8 @@ RNA2ATAC4integration/
 ├── pyproject.toml
 ├── uv.lock
 ├── docs/
-│   └── progress_report.md                 # Decisions, review log, and benchmark tables
+│   ├── progress_report.md                 # Decisions, review log, and benchmark tables
+│   └── benchmark_report.html              # Self-contained HTML report with embedded PBMC 3k figures
 ├── notebooks/
 │   ├── 01_mock_quickstart.ipynb           # Offline quickstart on synthetic multiome
 │   ├── 02_pbmc_multiome_pilot.ipynb       # Live PBMC 3k pilot across 10 immune loci
