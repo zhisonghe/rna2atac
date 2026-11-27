@@ -17,11 +17,12 @@ Implements four strategy families:
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import tempfile
 import warnings
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import anndata as ad
 import numpy as np
@@ -87,15 +88,43 @@ class DisjointIntegrationResult:
     metrics: dict[str, float]
 
 
+def _split_indices_single_group(
+    n_total: int,
+    *,
+    atac_fraction: float,
+    stratify_labels: np.ndarray | None,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Split indices `0..n_total-1` into `(rna_idx, atac_idx)` with optional stratification."""
+    if stratify_labels is not None:
+        _, counts = np.unique(stratify_labels, return_counts=True)
+        if len(counts) >= 2 and np.all(counts >= 2):
+            splitter = StratifiedShuffleSplit(
+                n_splits=1, test_size=atac_fraction, random_state=seed
+            )
+            rna_idx, atac_idx = next(splitter.split(np.zeros(n_total), stratify_labels))
+            return np.sort(rna_idx), np.sort(atac_idx)
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(n_total)
+    n_atac = max(2, min(n_total - 2, int(round(n_total * atac_fraction))))
+    return np.sort(perm[n_atac:]), np.sort(perm[:n_atac])
+
+
 def split_multiome_disjoint(
     rna: ad.AnnData,
     atac: ad.AnnData,
     *,
     atac_fraction: float = 0.5,
     stratify_key: str | None = "cell_type",
+    sample_key: str | None = None,
     seed: int = 42,
 ) -> DisjointMultiomeSplit:
     """Split paired multiome cells into two strictly disjoint halves (RNA-only vs. ATAC-only).
+
+    When `sample_key` is provided and contains multiple samples, each sample is split
+    independently (stratified by `stratify_key` within that sample) so every sample appears in
+    both halves and per-sample (Setup 1) and pooled (Setup 2) benchmarks share identical cell
+    partitions.
 
     Args:
         rna: Paired scRNA-seq `AnnData`.
@@ -103,6 +132,7 @@ def split_multiome_disjoint(
         atac_fraction: Fraction of cells assigned to the ATAC-only half (default `0.5`).
         stratify_key: Optional `.obs` column used to stratify the split so cell-type proportions
             match across halves (`None` performs uniform random splitting).
+        sample_key: Optional `.obs` column identifying samples/donors to split per sample.
         seed: Random seed for reproducibility.
 
     Returns:
@@ -119,27 +149,45 @@ def split_multiome_disjoint(
     n_total = len(common)
 
     obs_df = as_dataframe(rna_aligned.obs)
-    if stratify_key is not None and stratify_key in obs_df.columns:
-        labels = obs_df[stratify_key].astype(str).to_numpy()
-        _, counts = np.unique(labels, return_counts=True)
-        if np.all(counts >= 2):
-            splitter = StratifiedShuffleSplit(
-                n_splits=1, test_size=atac_fraction, random_state=seed
-            )
-            rna_idx, atac_idx = next(splitter.split(np.zeros(n_total), labels))
-        else:
-            rng = np.random.default_rng(seed)
-            perm = rng.permutation(n_total)
-            n_atac = max(2, int(round(n_total * atac_fraction)))
-            atac_idx, rna_idx = np.sort(perm[:n_atac]), np.sort(perm[n_atac:])
-    else:
-        rng = np.random.default_rng(seed)
-        perm = rng.permutation(n_total)
-        n_atac = max(2, int(round(n_total * atac_fraction)))
-        atac_idx, rna_idx = np.sort(perm[:n_atac]), np.sort(perm[n_atac:])
+    strat_all = (
+        obs_df[stratify_key].astype(str).to_numpy()
+        if stratify_key is not None and stratify_key in obs_df.columns
+        else None
+    )
 
-    rna_idx = np.sort(rna_idx)
-    atac_idx = np.sort(atac_idx)
+    if sample_key is not None and sample_key in obs_df.columns:
+        sample_vals = obs_df[sample_key].astype(str).to_numpy()
+        unique_samples = list(dict.fromkeys(sample_vals.tolist()))
+        if len(unique_samples) >= 2:
+            rna_parts: list[np.ndarray] = []
+            atac_parts: list[np.ndarray] = []
+            for s_idx, sample_name in enumerate(unique_samples):
+                local_pos = np.flatnonzero(sample_vals == sample_name)
+                if local_pos.size < 4:
+                    raise ValueError(
+                        f"Sample {sample_name!r} has only {local_pos.size} paired cells "
+                        "(need >= 4 to split into disjoint RNA and ATAC halves)."
+                    )
+                local_strat = strat_all[local_pos] if strat_all is not None else None
+                loc_r, loc_a = _split_indices_single_group(
+                    local_pos.size,
+                    atac_fraction=atac_fraction,
+                    stratify_labels=local_strat,
+                    seed=seed + s_idx,
+                )
+                rna_parts.append(local_pos[loc_r])
+                atac_parts.append(local_pos[loc_a])
+            rna_idx = np.sort(np.concatenate(rna_parts))
+            atac_idx = np.sort(np.concatenate(atac_parts))
+        else:
+            rna_idx, atac_idx = _split_indices_single_group(
+                n_total, atac_fraction=atac_fraction, stratify_labels=strat_all, seed=seed
+            )
+    else:
+        rna_idx, atac_idx = _split_indices_single_group(
+            n_total, atac_fraction=atac_fraction, stratify_labels=strat_all, seed=seed
+        )
+
     return DisjointMultiomeSplit(
         rna_half=rna_aligned[rna_idx].copy(),
         atac_half=atac_aligned[atac_idx].copy(),
@@ -223,16 +271,57 @@ def _compute_batch_asw_per_cell_type(
     return float(np.mean(per_ct_scores)) if per_ct_scores else float("nan")
 
 
+def _harmonize_embedding_across_batches(
+    embedding: Float64Array,
+    batch_labels: np.ndarray,
+    *,
+    theta: float = 2.0,
+    max_iter: int = 20,
+    seed: int = 42,
+) -> Float64Array:
+    """Run Harmony over an arbitrary 1D batch vector, returning L2-normalized coordinates."""
+    try:
+        harmonypy = importlib.import_module("harmonypy")
+    except ImportError as exc:
+        raise ImportError(
+            "harmonypy is required for Harmony integration. Install with `uv sync --extra integration`."
+        ) from exc
+
+    n_cells, n_dims = embedding.shape
+    normed = l2_normalize_rows(embedding)
+    meta = pd.DataFrame({"batch": pd.Categorical(batch_labels.astype(str))})
+    if meta["batch"].nunique() < 2:
+        return normed
+    ho = harmonypy.run_harmony(
+        normed,
+        meta,
+        "batch",
+        theta=theta,
+        max_iter_harmony=max_iter,
+        random_state=seed,
+        verbose=False,
+    )
+    z_corr = np.asarray(ho.Z_corr, dtype=np.float64)
+    # harmonypy 0.x returns (D, N); harmonypy 2.x returns (N, D).
+    if z_corr.shape == (n_dims, n_cells) and n_dims != n_cells:
+        z_corr = z_corr.T
+    return l2_normalize_rows(z_corr)
+
+
 def _build_ground_truth_eval_spaces(
     split: DisjointMultiomeSplit,
     *,
     n_pcs: int = 20,
+    sample_key: str | None = None,
     seed: int = 42,
 ) -> tuple[Float64Array, Float64Array, Float64Array, Float64Array]:
     """Compute shared ground-truth RNA PCA & ATAC LSI spaces strictly for label-free scoring.
 
     Never exposed to any integration method; used solely to check whether cross-modal kNN
     neighbors in the integrated space match each cell's withheld sister modality profile.
+    When `sample_key` spans multiple samples, harmonizes the ground-truth PCA/LSI across
+    samples so cross-sample biological matches are evaluated on cell state rather than donor
+    batch offset.
     """
     full_rna = ad.concat([split.rna_half, split.atac_half_heldout_rna], join="inner")
     rna_tmp = full_rna.copy()
@@ -245,9 +334,6 @@ def _build_ground_truth_eval_spaces(
     n_comp_rna = max(2, min(n_pcs, rna_tmp.n_obs - 2, rna_tmp.n_vars - 2))
     sc.tl.pca(rna_tmp, n_comps=n_comp_rna, random_state=seed)
     rna_pca_all = l2_normalize_rows(np.asarray(rna_tmp.obsm["X_pca"], dtype=np.float64))
-    n_rna = split.rna_half.n_obs
-    gt_rna_a = rna_pca_all[:n_rna]
-    gt_rna_b = rna_pca_all[n_rna:]
 
     full_atac = ad.concat([split.rna_half_heldout_atac, split.atac_half], join="inner")
     atac_lsi_all = l2_normalize_rows(
@@ -258,6 +344,30 @@ def _build_ground_truth_eval_spaces(
             seed=seed,
         )
     )
+
+    if sample_key is not None:
+        rna_obs = as_dataframe(full_rna.obs)
+        atac_obs = as_dataframe(full_atac.obs)
+        if sample_key in rna_obs.columns and rna_obs[sample_key].astype(str).nunique() >= 2:
+            with contextlib.suppress(ImportError):
+                rna_pca_all = _harmonize_embedding_across_batches(
+                    rna_pca_all,
+                    rna_obs[sample_key].astype(str).to_numpy(),
+                    theta=2.0,
+                    seed=seed,
+                )
+        if sample_key in atac_obs.columns and atac_obs[sample_key].astype(str).nunique() >= 2:
+            with contextlib.suppress(ImportError):
+                atac_lsi_all = _harmonize_embedding_across_batches(
+                    atac_lsi_all,
+                    atac_obs[sample_key].astype(str).to_numpy(),
+                    theta=2.0,
+                    seed=seed,
+                )
+
+    n_rna = split.rna_half.n_obs
+    gt_rna_a = rna_pca_all[:n_rna]
+    gt_rna_b = rna_pca_all[n_rna:]
     gt_atac_a = atac_lsi_all[:n_rna]
     gt_atac_b = atac_lsi_all[n_rna:]
     return gt_rna_a, gt_rna_b, gt_atac_a, gt_atac_b
@@ -269,6 +379,8 @@ def evaluate_disjoint_integration(
     *,
     rna_cell_types: np.ndarray | None = None,
     atac_cell_types: np.ndarray | None = None,
+    rna_samples: np.ndarray | None = None,
+    atac_samples: np.ndarray | None = None,
     gt_rna_a: Float64Array | None = None,
     gt_rna_b: Float64Array | None = None,
     gt_atac_a: Float64Array | None = None,
@@ -280,7 +392,13 @@ def evaluate_disjoint_integration(
     atac_cell_names: list[str] | None = None,
     seed: int = 42,
 ) -> DisjointIntegrationResult:
-    """Score a disjoint RNA + ATAC embedding with scIB bio/mixing and withheld-modality metrics."""
+    """Score a disjoint RNA + ATAC embedding with scIB bio/mixing and withheld-modality metrics.
+
+    When `rna_samples` and `atac_samples` span multiple samples (`>= 3` total `sample__modality`
+    batches), also computes full multi-batch mixing metrics (`ilisi_batch_norm`, `asw_batch`,
+    `cross_batch_knn_frac`, `cross_sample_knn_frac`, `batch_mixing_score`, and
+    `scib_overall_batch`) alongside standard 2-modality mixing metrics.
+    """
     z_rna = l2_normalize_rows(np.asarray(emb_rna, dtype=np.float64))
     z_atac = l2_normalize_rows(np.asarray(emb_atac, dtype=np.float64))
     n_rna, n_atac = z_rna.shape[0], z_atac.shape[0]
@@ -301,9 +419,35 @@ def evaluate_disjoint_integration(
     k_mix = min(30, n_rna + n_atac - 1)
     nn_joint = NearestNeighbors(n_neighbors=k_mix + 1, metric="cosine").fit(joint_emb)
     _, joint_nbrs = nn_joint.kneighbors(joint_emb)
-    nbr_is_atac = joint_nbrs[:, 1:] >= n_rna
+    nbr_indices = joint_nbrs[:, 1:]
+    nbr_is_atac = nbr_indices >= n_rna
     self_is_atac = np.arange(n_rna + n_atac)[:, None] >= n_rna
     metrics["cross_modal_knn_frac"] = float(np.mean(nbr_is_atac != self_is_atac))
+
+    # Optional multi-sample (2S independent batch) mixing metrics.
+    batch_labels: np.ndarray | None = None
+    n_batches = 2
+    if rna_samples is not None and atac_samples is not None:
+        s_rna = np.asarray(rna_samples, dtype=str)
+        s_atac = np.asarray(atac_samples, dtype=str)
+        all_samples = np.concatenate([s_rna, s_atac])
+        cand_batches = np.concatenate(
+            [np.array([f"{s}__RNA" for s in s_rna]), np.array([f"{s}__ATAC" for s in s_atac])]
+        )
+        n_batches = len(np.unique(cand_batches))
+        if n_batches >= 3:
+            batch_labels = cand_batches
+            ilisi_batch = _compute_lisi_scores(joint_emb, batch_labels, perplexity=perplexity)
+            metrics["ilisi_batch_norm"] = float(
+                np.clip((np.median(ilisi_batch) - 1.0) / max(n_batches - 1, 1), 0.0, 1.0)
+            )
+            metrics["cross_batch_knn_frac"] = float(
+                np.mean(batch_labels[nbr_indices] != batch_labels[:, None])
+            )
+            metrics["cross_sample_knn_frac"] = float(
+                np.mean(all_samples[nbr_indices] != all_samples[:, None])
+            )
+            metrics["n_batches"] = float(n_batches)
 
     # Label-free withheld-modality imputation accuracy (zero circularity with cell-type labels).
     k_imp = min(k_transfer, n_rna, n_atac)
@@ -320,6 +464,9 @@ def evaluate_disjoint_integration(
 
     bio_components: list[float] = []
     mix_components: list[float] = [metrics["ilisi_norm"]]
+    batch_mix_components: list[float] = (
+        [metrics["ilisi_batch_norm"]] if "ilisi_batch_norm" in metrics else []
+    )
 
     if rna_cell_types is not None and atac_cell_types is not None:
         ct_rna = np.asarray(rna_cell_types, dtype=str)
@@ -387,10 +534,23 @@ def evaluate_disjoint_integration(
             if np.isfinite(asw_mod):
                 mix_components.append(asw_mod)
 
+            if batch_labels is not None:
+                asw_batch = _compute_batch_asw_per_cell_type(joint_emb, batch_labels, all_cts)
+                metrics["asw_batch"] = asw_batch
+                if np.isfinite(asw_batch):
+                    batch_mix_components.append(asw_batch)
+
     if bio_components:
         metrics["bio_score"] = float(np.mean(bio_components))
         metrics["mixing_score"] = float(np.mean(mix_components))
         metrics["scib_overall"] = 0.6 * metrics["bio_score"] + 0.4 * metrics["mixing_score"]
+        if batch_mix_components:
+            metrics["batch_mixing_score"] = float(np.mean(batch_mix_components))
+            metrics["scib_overall_batch"] = (
+                0.6 * metrics["bio_score"] + 0.4 * metrics["batch_mixing_score"]
+            )
+    elif batch_mix_components:
+        metrics["batch_mixing_score"] = float(np.mean(batch_mix_components))
 
     return DisjointIntegrationResult(
         method_name=method_name,
@@ -407,36 +567,33 @@ def _run_harmony(
     emb_rna: Float64Array,
     emb_atac: Float64Array,
     *,
+    rna_batches: np.ndarray | None = None,
+    atac_batches: np.ndarray | None = None,
     theta: float = 2.0,
     max_iter: int = 20,
     seed: int = 42,
 ) -> tuple[Float64Array, Float64Array]:
-    """Run Harmony (`harmonypy`) across RNA and ATAC modalities, handling both 0.x and 2.x layouts."""
-    try:
-        harmonypy = importlib.import_module("harmonypy")
-    except ImportError as exc:
-        raise ImportError(
-            "harmonypy is required for Harmony integration. Install with `uv sync --extra integration`."
-        ) from exc
-
-    n_rna, n_dims = emb_rna.shape
+    """Run Harmony (`harmonypy`) across modalities or across all `2S` `sample__modality` batches."""
+    n_rna = emb_rna.shape[0]
     n_atac = emb_atac.shape[0]
     stacked = np.vstack([l2_normalize_rows(emb_rna), l2_normalize_rows(emb_atac)])
-    meta = pd.DataFrame({"modality": ["RNA"] * n_rna + ["ATAC"] * n_atac})
-    ho = harmonypy.run_harmony(
+    if rna_batches is not None and atac_batches is not None:
+        batch_labels = np.concatenate(
+            [
+                np.array([f"{b}__RNA" for b in np.asarray(rna_batches, dtype=str)]),
+                np.array([f"{b}__ATAC" for b in np.asarray(atac_batches, dtype=str)]),
+            ]
+        )
+    else:
+        batch_labels = np.array(["RNA"] * n_rna + ["ATAC"] * n_atac)
+
+    z_corr = _harmonize_embedding_across_batches(
         stacked,
-        meta,
-        "modality",
+        batch_labels,
         theta=theta,
-        max_iter_harmony=max_iter,
-        random_state=seed,
-        verbose=False,
+        max_iter=max_iter,
+        seed=seed,
     )
-    z_corr = np.asarray(ho.Z_corr, dtype=np.float64)
-    # harmonypy 0.x returns (D, N); harmonypy 2.x returns (N, D).
-    if z_corr.shape == (n_dims, n_rna + n_atac) and n_dims != (n_rna + n_atac):
-        z_corr = z_corr.T
-    z_corr = l2_normalize_rows(z_corr)
     return z_corr[:n_rna], z_corr[n_rna:]
 
 
@@ -462,6 +619,25 @@ def _compute_seurat_cca(
     return l2_normalize_rows(u_vec * sqrt_s), l2_normalize_rows(v_vec * sqrt_s)
 
 
+def _dense_cosine_spectral_fallback(
+    joint_nonneg: Float64Array,
+    n_comps: int,
+) -> Float64Array:
+    """Exact dense cosine-Laplacian spectral embedding fallback when ARPACK does not converge."""
+    u = l2_normalize_rows(joint_nonneg)
+    sim = np.clip(u @ u.T, 0.0, 1.0)
+    np.fill_diagonal(sim, 0.0)
+    deg = np.maximum(sim.sum(axis=1), 1e-12)
+    inv_sqrt_d = 1.0 / np.sqrt(deg)
+    norm_adj = (inv_sqrt_d[:, None] * sim) * inv_sqrt_d[None, :]
+    evals, evecs = np.linalg.eigh(norm_adj)
+    # Top eigenvalues (excluding trivial largest ~1.0 eigenvector) match normalized Laplacian bottom.
+    order = np.argsort(-evals)
+    start_idx = 1 if len(order) > n_comps + 1 else 0
+    chosen = order[start_idx : start_idx + n_comps]
+    return l2_normalize_rows(evecs[:, chosen].astype(np.float64))
+
+
 def _compute_snapatac2_spectral(
     x_rna_std: Float64Array,
     x_atac_std: Float64Array,
@@ -474,7 +650,8 @@ def _compute_snapatac2_spectral(
     Rectifies each modality's per-peak z-scored matrix (`clip(z, 0, 6)`) so both AG2-predicted
     and measured scATAC remain sparse, strictly non-negative, and zero-centered at peak baseline
     — ensuring SnapATAC2's cosine similarity measures shared open enhancers without DC-offset
-    or modality-scale distortion.
+    or modality-scale distortion. Falls back gracefully if ARPACK fails to converge on small or
+    low-rank per-sample datasets.
     """
     try:
         snap = importlib.import_module("snapatac2")
@@ -490,26 +667,35 @@ def _compute_snapatac2_spectral(
 
     joint_ad = ad.AnnData(X=sp.csr_matrix(joint_x))
     n_comps = max(2, min(n_components, joint_ad.n_obs - 2, joint_ad.n_vars - 2))
-    snap.tl.spectral(
-        joint_ad,
-        n_comps=n_comps,
-        features=None,
-        distance_metric="cosine",
-        weighted_by_sd=True,
-        random_state=seed,
-    )
-    emb: Float64Array = np.asarray(joint_ad.obsm["X_spectral"], dtype=np.float64)
-    if emb.shape[1] < 2:
-        snap.tl.spectral(
-            joint_ad,
-            n_comps=n_comps,
-            features=None,
-            distance_metric="cosine",
-            weighted_by_sd=False,
-            random_state=seed,
-        )
-        emb = np.asarray(joint_ad.obsm["X_spectral"], dtype=np.float64)
-    emb = l2_normalize_rows(emb)
+    emb: Float64Array | None = None
+    for try_comps in (n_comps, max(2, n_comps // 2)):
+        try:
+            snap.tl.spectral(
+                joint_ad,
+                n_comps=try_comps,
+                features=None,
+                distance_metric="cosine",
+                weighted_by_sd=True,
+                random_state=seed,
+            )
+            cand: Float64Array = np.asarray(joint_ad.obsm["X_spectral"], dtype=np.float64)
+            if cand.shape[1] < 2:
+                snap.tl.spectral(
+                    joint_ad,
+                    n_comps=try_comps,
+                    features=None,
+                    distance_metric="cosine",
+                    weighted_by_sd=False,
+                    random_state=seed,
+                )
+                cand = np.asarray(joint_ad.obsm["X_spectral"], dtype=np.float64)
+            emb = l2_normalize_rows(cand)
+            break
+        except Exception:
+            continue
+
+    if emb is None:
+        emb = _dense_cosine_spectral_fallback(joint_x.astype(np.float64), n_comps=n_comps)
     return emb[:n_rna], emb[n_rna:]
 
 
@@ -621,10 +807,26 @@ def _build_glue_guidance_graph(
     return graph
 
 
+def _zscore_per_batch(matrix: Float64Array, batches: np.ndarray | None) -> Float64Array:
+    """Column-zscore `matrix` either globally or independently within each batch."""
+    if batches is None:
+        return column_zscore(matrix)
+    batch_strs = np.asarray(batches, dtype=str)
+    unique_batches = np.unique(batch_strs)
+    if len(unique_batches) < 2:
+        return column_zscore(matrix)
+    out = np.zeros_like(matrix, dtype=np.float64)
+    for b in unique_batches:
+        idx = np.flatnonzero(batch_strs == b)
+        out[idx] = column_zscore(matrix[idx])
+    return out
+
+
 def _run_scglue(
     rna_half: ad.AnnData,
     atac_half: ad.AnnData,
     *,
+    sample_key: str | None = None,
     n_hvg: int = 2000,
     max_atac_peaks: int = 12000,
     latent_dim: int = 30,
@@ -644,9 +846,28 @@ def _run_scglue(
     rna_g.layers["counts"] = rna_csr_raw.copy()
     sc.pp.normalize_total(rna_g, target_sum=1e4)
     sc.pp.log1p(rna_g)
-    sc.pp.highly_variable_genes(
-        rna_g, n_top_genes=min(n_hvg, rna_g.n_vars), flavor="seurat", subset=False
-    )
+
+    rna_use_batch: str | None = None
+    if sample_key is not None and sample_key in as_dataframe(rna_g.obs).columns:
+        rna_g.obs[sample_key] = rna_g.obs[sample_key].astype(str)
+        if rna_g.obs[sample_key].nunique() >= 2:
+            rna_use_batch = sample_key
+
+    try:
+        sc.pp.highly_variable_genes(
+            rna_g,
+            n_top_genes=min(n_hvg, rna_g.n_vars),
+            flavor="seurat",
+            batch_key=rna_use_batch,
+            subset=False,
+        )
+    except Exception:
+        sc.pp.highly_variable_genes(
+            rna_g,
+            n_top_genes=min(n_hvg, rna_g.n_vars),
+            flavor="seurat",
+            subset=False,
+        )
     sc.pp.scale(rna_g, max_value=10.0)
     sc.tl.pca(
         rna_g,
@@ -670,6 +891,12 @@ def _run_scglue(
         atac_g, n_components=min(50, atac_g.n_obs - 2, atac_g.n_vars - 2), seed=seed
     ).astype(np.float32)
 
+    atac_use_batch: str | None = None
+    if sample_key is not None and sample_key in as_dataframe(atac_g.obs).columns:
+        atac_g.obs[sample_key] = atac_g.obs[sample_key].astype(str)
+        if atac_g.obs[sample_key].nunique() >= 2:
+            atac_use_batch = sample_key
+
     # Ensure disjoint feature namespaces (ENSG vs peak coords).
     guidance = _build_glue_guidance_graph(rna_g, atac_g, extend_bp=150_000)
 
@@ -682,9 +909,20 @@ def _run_scglue(
     ).copy()
 
     scglue.models.configure_dataset(
-        rna_g, "NB", use_highly_variable=True, use_layer="counts", use_rep="X_pca"
+        rna_g,
+        "NB",
+        use_highly_variable=True,
+        use_layer="counts",
+        use_rep="X_pca",
+        use_batch=rna_use_batch,
     )
-    scglue.models.configure_dataset(atac_g, "NB", use_highly_variable=True, use_rep="X_lsi")
+    scglue.models.configure_dataset(
+        atac_g,
+        "NB",
+        use_highly_variable=True,
+        use_rep="X_lsi",
+        use_batch=atac_use_batch,
+    )
 
     # Suppress verbose GLUE training progress logs and isolate checkpoint artifacts in a temp dir.
     with (
@@ -713,7 +951,9 @@ def run_disjoint_vertical_benchmark(
     pred_atac_half_a: ad.AnnData,
     measured_atac_ccre_half_b: ad.AnnData,
     *,
-    cell_type_key: str = "cell_type",
+    cell_type_key: str | None = "cell_type",
+    sample_key: str | None = None,
+    feature_scaling: Literal["per_modality", "per_batch"] = "per_modality",
     n_components: int = 25,
     k_mnn: int = 20,
     k_anchor: int = 30,
@@ -731,7 +971,7 @@ def run_disjoint_vertical_benchmark(
       - **Strategy 1 (Gene space — RNA + ATAC→GeneActivity):**
         `S1_GA_CCA`, `S1_GA_CCA_Harmony`, `S1_GA_PCA_Harmony`
       - **Strategy 2 (cCRE space — RNA→AG2 ATAC + Measured ATAC):**
-        `S2_AG2_SVD`, `S2_AG2_SVD_Harmony`, `S2_AG2_SVD_MNN`,
+        `S2_AG2_SVD_Direct`, `S2_AG2_SVD_Harmony`, `S2_AG2_SVD_MNN`,
         `S2_AG2_Spectral_SnapATAC2`, `S2_AG2_Spectral_Harmony`
       - **Strategy 3 (Hybrid concatenated embeddings + Harmony):**
         `S3_Hybrid_CCA_SVD_Harmony`, `S3_Hybrid_CCA_Spectral_Harmony`,
@@ -740,12 +980,22 @@ def run_disjoint_vertical_benchmark(
         `S4_GA_CCA_MNN`, `S4_AG2_Sinkhorn_OT`, `S4_Hybrid_Sinkhorn_OT`,
         and optionally `S4_GLUE` (`scglue`).
 
+    When `sample_key` spans multiple samples (`>= 2` samples in Half A / Half B), treats every
+    `(sample, modality)` as an independent batch (`2S` batches total): Harmony aligns across all
+    `2S` batches, GLUE receives `use_batch=sample_key`, HVG selection is batch-aware, and
+    evaluation reports both modality-level and full `2S`-batch mixing metrics.
+
     Args:
         split: `DisjointMultiomeSplit` produced by `split_multiome_disjoint`.
         pred_atac_half_a: AG2/Sequoia predicted ATAC on Half A's RNA cells over target cCREs.
         measured_atac_ccre_half_b: Measured (optionally ATAC-only denoised) Half B ATAC over the
             same target cCREs.
-        cell_type_key: `.obs` column holding cell-type labels for evaluation.
+        cell_type_key: Optional `.obs` column holding cell-type labels for evaluation (`None` runs
+            unsupervised / label-free metrics only).
+        sample_key: Optional `.obs` column identifying independent samples/donors (Setup 2 mode).
+        feature_scaling: `"per_modality"` (default; preserves cross-sample composition differences
+            while letting `2S`-batch Harmony align batches) or `"per_batch"` (z-score each
+            `(sample, modality)` independently).
         n_components: Latent dimensionality for CCA / PCA / SVD / Spectral embeddings.
         k_mnn: Number of mutual nearest neighbors for MNN methods.
         k_anchor: Number of unique anchors for MNN kernel smoothing.
@@ -778,14 +1028,30 @@ def run_disjoint_vertical_benchmark(
     atac_obs_df = as_dataframe(atac_b_full.obs)
     ct_rna = (
         rna_obs_df[cell_type_key].astype(str).to_numpy()
-        if cell_type_key in rna_obs_df.columns
+        if cell_type_key is not None and cell_type_key in rna_obs_df.columns
         else None
     )
     ct_atac = (
         atac_obs_df[cell_type_key].astype(str).to_numpy()
-        if cell_type_key in atac_obs_df.columns
+        if cell_type_key is not None and cell_type_key in atac_obs_df.columns
         else None
     )
+
+    # Detect multi-sample mode (Setup 2: >= 2 distinct samples).
+    rna_samples: np.ndarray | None = None
+    atac_samples: np.ndarray | None = None
+    active_sample_key: str | None = None
+    if (
+        sample_key is not None
+        and sample_key in rna_obs_df.columns
+        and sample_key in atac_obs_df.columns
+    ):
+        cand_r = rna_obs_df[sample_key].astype(str).to_numpy()
+        cand_a = atac_obs_df[sample_key].astype(str).to_numpy()
+        if len(np.unique(np.concatenate([cand_r, cand_a]))) >= 2:
+            rna_samples = cand_r
+            atac_samples = cand_a
+            active_sample_key = sample_key
 
     # Precompute strictly withheld ground-truth sister-modality spaces for label-free scoring.
     aligned_split = DisjointMultiomeSplit(
@@ -795,7 +1061,7 @@ def run_disjoint_vertical_benchmark(
         atac_half_heldout_rna=split.atac_half_heldout_rna[atac_cells],
     )
     gt_rna_a, gt_rna_b, gt_atac_a, gt_atac_b = _build_ground_truth_eval_spaces(
-        aligned_split, n_pcs=min(20, n_components), seed=seed
+        aligned_split, n_pcs=min(20, n_components), sample_key=active_sample_key, seed=seed
     )
 
     results: dict[str, DisjointIntegrationResult] = {}
@@ -808,6 +1074,8 @@ def run_disjoint_vertical_benchmark(
             z_a,
             rna_cell_types=ct_rna,
             atac_cell_types=ct_atac,
+            rna_samples=rna_samples,
+            atac_samples=atac_samples,
             gt_rna_a=gt_rna_a,
             gt_rna_b=gt_rna_b,
             gt_atac_a=gt_atac_a,
@@ -832,16 +1100,30 @@ def run_disjoint_vertical_benchmark(
 
     if has_gene_intervals:
         ga_b = compute_gene_activity(atac_b_full, rna_a, length_normalize=True)
-        # Select HVGs on full-library Half A RNA (unsupervised, zero Half B leakage).
+        # Select HVGs on full-library Half A RNA (unsupervised, batch-aware when multi-sample).
         rna_hvg_ad = rna_a.copy()
         rna_hvg_ad.X = as_csr_matrix(rna_hvg_ad.X, dtype=np.float32)
         sc.pp.normalize_total(rna_hvg_ad, target_sum=1e4)
         sc.pp.log1p(rna_hvg_ad)
         target_hvgs = min(2000, rna_hvg_ad.n_vars)
         if target_hvgs < rna_hvg_ad.n_vars and rna_hvg_ad.n_obs >= 20:
-            sc.pp.highly_variable_genes(
-                rna_hvg_ad, n_top_genes=target_hvgs, flavor="seurat", subset=False
-            )
+            hvg_batch_key: str | None = None
+            if active_sample_key is not None and rna_samples is not None:
+                rna_hvg_ad.obs[active_sample_key] = rna_samples
+                if len(np.unique(rna_samples)) >= 2:
+                    hvg_batch_key = active_sample_key
+            try:
+                sc.pp.highly_variable_genes(
+                    rna_hvg_ad,
+                    n_top_genes=target_hvgs,
+                    flavor="seurat",
+                    batch_key=hvg_batch_key,
+                    subset=False,
+                )
+            except Exception:
+                sc.pp.highly_variable_genes(
+                    rna_hvg_ad, n_top_genes=target_hvgs, flavor="seurat", subset=False
+                )
             hvg_mask = as_dataframe(rna_hvg_ad.var)["highly_variable"].to_numpy(dtype=bool)
         else:
             hvg_mask = np.ones(rna_hvg_ad.n_vars, dtype=bool)
@@ -857,8 +1139,12 @@ def run_disjoint_vertical_benchmark(
         if shared_idx.size >= 5:
             rna_tot = np.asarray(rna_csr.sum(axis=1)).ravel().astype(np.float64)
             ga_tot = np.asarray(ga_csr.sum(axis=1)).ravel().astype(np.float64)
-            x_rna_genes = _preprocess_shared_matrix(
-                rna_csr[:, shared_idx], library_norm=True, total_counts=rna_tot
+            rna_safe = np.where(rna_tot > 0, rna_tot, 1.0)[:, None]
+            rna_log = np.log1p((as_dense_float64(rna_csr[:, shared_idx]) / rna_safe) * 1e4)
+            x_rna_genes = (
+                _zscore_per_batch(rna_log, rna_samples)
+                if feature_scaling == "per_batch"
+                else column_zscore(rna_log)
             )
             ga_raw_sub = as_dense_float64(ga_csr[:, shared_idx])
             if (
@@ -872,11 +1158,15 @@ def run_disjoint_vertical_benchmark(
                 ga_diffused = diffuse_matrix(
                     atac_b_ccre.obsp["wknn_transition"], ga_cpm, n_steps=n_steps
                 )
-                x_ga_genes = column_zscore(np.log1p(np.maximum(ga_diffused, 0.0)))
+                ga_log = np.log1p(np.maximum(ga_diffused.astype(np.float64), 0.0))
             else:
-                x_ga_genes = _preprocess_shared_matrix(
-                    ga_raw_sub, library_norm=True, total_counts=ga_tot
-                )
+                safe_tot = np.where(ga_tot > 0, ga_tot, 1.0)[:, None]
+                ga_log = np.log1p(np.maximum((ga_raw_sub / safe_tot) * 1e4, 0.0))
+            x_ga_genes = (
+                _zscore_per_batch(ga_log, atac_samples)
+                if feature_scaling == "per_batch"
+                else column_zscore(ga_log)
+            )
 
             k_g = max(
                 2, min(n_components, len(rna_cells) - 1, len(atac_cells) - 1, shared_idx.size - 1)
@@ -887,7 +1177,12 @@ def run_disjoint_vertical_benchmark(
             _record("S1_GA_CCA", "1_GeneSpace", ga_cca_r, ga_cca_a)
 
             ga_cca_harm_r, ga_cca_harm_a = _run_harmony(
-                ga_cca_r, ga_cca_a, theta=harmony_theta, seed=seed
+                ga_cca_r,
+                ga_cca_a,
+                rna_batches=rna_samples,
+                atac_batches=atac_samples,
+                theta=harmony_theta,
+                seed=seed,
             )
             _record("S1_GA_CCA_Harmony", "1_GeneSpace", ga_cca_harm_r, ga_cca_harm_a)
 
@@ -895,7 +1190,12 @@ def run_disjoint_vertical_benchmark(
             svd_g = TruncatedSVD(n_components=k_g, random_state=seed)
             joint_g = svd_g.fit_transform(np.vstack([x_rna_genes, x_ga_genes]))
             pca_g_r, pca_g_a = _run_harmony(
-                joint_g[: len(rna_cells)], joint_g[len(rna_cells) :], theta=harmony_theta, seed=seed
+                joint_g[: len(rna_cells)],
+                joint_g[len(rna_cells) :],
+                rna_batches=rna_samples,
+                atac_batches=atac_samples,
+                theta=harmony_theta,
+                seed=seed,
             )
             _record("S1_GA_PCA_Harmony", "1_GeneSpace", pca_g_r, pca_g_a)
 
@@ -913,8 +1213,17 @@ def run_disjoint_vertical_benchmark(
     x_atac_ccre_raw = np.maximum(as_dense_float64(atac_b_ccre.X), 0.0)
     x_pred_ccre_raw = np.maximum(as_dense_float64(pred_a.X), 0.0)
 
-    x_atac_std = _preprocess_shared_matrix(x_atac_ccre_raw, library_norm=not already_normed)
-    x_pred_std = _preprocess_shared_matrix(x_pred_ccre_raw, library_norm=False)
+    if feature_scaling == "per_batch" and rna_samples is not None and atac_samples is not None:
+        if not already_normed:
+            atac_tot_c = np.maximum(x_atac_ccre_raw.sum(axis=1, keepdims=True), 1.0)
+            atac_log_c = np.log1p((x_atac_ccre_raw / atac_tot_c) * 1e4)
+        else:
+            atac_log_c = np.log1p(x_atac_ccre_raw)
+        x_atac_std = _zscore_per_batch(atac_log_c, atac_samples)
+        x_pred_std = _zscore_per_batch(np.log1p(x_pred_ccre_raw), rna_samples)
+    else:
+        x_atac_std = _preprocess_shared_matrix(x_atac_ccre_raw, library_norm=not already_normed)
+        x_pred_std = _preprocess_shared_matrix(x_pred_ccre_raw, library_norm=False)
 
     k_c = max(2, min(n_components, len(rna_cells) - 1, len(atac_cells) - 1, len(common_ccres) - 1))
     svd_c = TruncatedSVD(n_components=k_c, random_state=seed)
@@ -923,7 +1232,12 @@ def run_disjoint_vertical_benchmark(
     _record("S2_AG2_SVD_Direct", "2_ATACSpace", ag2_svd_r, ag2_svd_a)
 
     ag2_svd_harm_r, ag2_svd_harm_a = _run_harmony(
-        ag2_svd_r, ag2_svd_a, theta=harmony_theta, seed=seed
+        ag2_svd_r,
+        ag2_svd_a,
+        rna_batches=rna_samples,
+        atac_batches=atac_samples,
+        theta=harmony_theta,
+        seed=seed,
     )
     _record("S2_AG2_SVD_Harmony", "2_ATACSpace", ag2_svd_harm_r, ag2_svd_harm_a)
 
@@ -941,7 +1255,12 @@ def run_disjoint_vertical_benchmark(
         _record("S2_AG2_Spectral_SnapATAC2", "2_ATACSpace", ag2_spec_r, ag2_spec_a)
 
         ag2_spec_harm_r, ag2_spec_harm_a = _run_harmony(
-            ag2_spec_r, ag2_spec_a, theta=harmony_theta, seed=seed
+            ag2_spec_r,
+            ag2_spec_a,
+            rna_batches=rna_samples,
+            atac_batches=atac_samples,
+            theta=harmony_theta,
+            seed=seed,
         )
         _record("S2_AG2_Spectral_Harmony", "2_ATACSpace", ag2_spec_harm_r, ag2_spec_harm_a)
 
@@ -954,7 +1273,14 @@ def run_disjoint_vertical_benchmark(
         # 3A: Concatenate raw CCA (Gene space) + SVD (AG2 cCRE space) -> Harmony.
         hyb_pre_r = l2_normalize_rows(np.hstack([ga_cca_r, ag2_svd_r]))
         hyb_pre_a = l2_normalize_rows(np.hstack([ga_cca_a, ag2_svd_a]))
-        hyb_svd_r, hyb_svd_a = _run_harmony(hyb_pre_r, hyb_pre_a, theta=harmony_theta, seed=seed)
+        hyb_svd_r, hyb_svd_a = _run_harmony(
+            hyb_pre_r,
+            hyb_pre_a,
+            rna_batches=rna_samples,
+            atac_batches=atac_samples,
+            theta=harmony_theta,
+            seed=seed,
+        )
         _record("S3_Hybrid_CCA_SVD_Harmony", "3_Hybrid", hyb_svd_r, hyb_svd_a)
 
         # 3B: Concatenate raw CCA (Gene space) + SnapATAC2 Spectral (AG2 cCRE space) -> Harmony.
@@ -962,6 +1288,8 @@ def run_disjoint_vertical_benchmark(
             hyb_sp_r, hyb_sp_a = _run_harmony(
                 l2_normalize_rows(np.hstack([ga_cca_r, ag2_spec_r])),
                 l2_normalize_rows(np.hstack([ga_cca_a, ag2_spec_a])),
+                rna_batches=rna_samples,
+                atac_batches=atac_samples,
                 theta=harmony_theta,
                 seed=seed,
             )
@@ -994,6 +1322,7 @@ def run_disjoint_vertical_benchmark(
         glue_r, glue_a = _run_scglue(
             rna_a,
             atac_b_full,
+            sample_key=active_sample_key,
             latent_dim=min(30, n_components + 5),
             max_epochs=glue_max_epochs,
             seed=seed,

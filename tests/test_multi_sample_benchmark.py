@@ -1,0 +1,334 @@
+"""Tests for generic single-/multi-sample multiome benchmarking (MuData + dual AnnData)."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import anndata as ad
+import mudata as md
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+
+import rna2atac
+
+
+def _make_three_sample_mock_multiome(
+    seed: int = 42,
+) -> tuple[ad.AnnData, ad.AnnData, rna2atac.MockMultiomeData]:
+    """Build a 3-sample synthetic human multiome with realistic donor batch shifts."""
+    mock = rna2atac.generate_mock_multiome(n_cells=540, n_genes=180, n_peaks=90, seed=seed)
+    rng = np.random.default_rng(seed + 100)
+
+    # Assign 3 balanced samples across cell types.
+    sample_names = np.array(["S1", "S2", "S3"])
+    samples = np.empty(mock.rna.n_obs, dtype=object)
+    cts = mock.rna.obs["cell_type"].astype(str).to_numpy()
+    for ct in np.unique(cts):
+        idx = np.flatnonzero(cts == ct)
+        samples[idx] = sample_names[np.arange(len(idx)) % 3]
+
+    rna = mock.rna.copy()
+    atac = mock.atac.copy()
+    rna.obs["sample"] = samples
+    atac.obs["sample"] = samples
+
+    # Attach synthetic gene intervals overlapping the mock peaks so GeneActivity & Hybrid run.
+    peak_starts = mock.peaks_df["start"].to_numpy(dtype=np.int64)
+    peak_ends = mock.peaks_df["end"].to_numpy(dtype=np.int64)
+    peak_chroms = mock.peaks_df["chrom"].astype(str).to_numpy()
+    gene_intervals = []
+    for g_idx in range(rna.n_vars):
+        p_idx = g_idx % len(mock.peaks_df)
+        g_start = max(0, int(peak_starts[p_idx]) - 1_500)
+        g_end = int(peak_ends[p_idx]) + 1_500
+        gene_intervals.append(f"{peak_chroms[p_idx]}:{g_start}-{g_end}")
+    rna.var["interval"] = gene_intervals
+
+    # Inject mild sample-specific multiplicative shifts (integer counts preserved).
+    rna_dense = rna.X.toarray().astype(np.float64)
+    atac_dense = atac.X.toarray().astype(np.float64)
+    for s_idx, s_name in enumerate(sample_names):
+        mask = samples == s_name
+        gene_shift = rng.lognormal(mean=0.0, sigma=0.22, size=(1, rna.n_vars))
+        peak_shift = rng.lognormal(mean=0.0, sigma=0.22, size=(1, atac.n_vars))
+        if s_idx > 0:
+            rna_dense[mask] = np.round(rna_dense[mask] * gene_shift)
+            atac_dense[mask] = np.round(atac_dense[mask] * peak_shift)
+    rna.X = sp.csr_matrix(rna_dense.astype(np.int32))
+    atac.X = sp.csr_matrix(atac_dense.astype(np.int32))
+    return rna, atac, mock
+
+
+def test_load_multiome_input_mudata_h5mu_and_two_anndatas(tmp_path: Path) -> None:
+    """Verify both MuData/.h5mu and two AnnData/.h5ad inputs linked via .obs_names."""
+    rna, atac, _ = _make_three_sample_mock_multiome(seed=7)
+
+    # Strip chrom/start/end from atac.var (keeping only chr:start-end in var_names)
+    # and stash raw counts into `.layers["counts"]` while putting dummy log values in `.X`.
+    atac_minimal = ad.AnnData(
+        X=sp.csr_matrix(np.log1p(atac.X.toarray()), dtype=np.float32),
+        obs=pd.DataFrame(index=atac.obs_names.copy()),
+        var=pd.DataFrame(index=atac.var_names.copy()),
+    )
+    atac_minimal.layers["counts"] = atac.X.copy()
+
+    rna_minimal = ad.AnnData(
+        X=sp.csr_matrix(np.log1p(rna.X.toarray()), dtype=np.float32),
+        obs=pd.DataFrame(index=rna.obs_names.copy()),
+        var=rna.var.drop(columns=["interval"]).copy(),
+    )
+    rna_minimal.layers["counts"] = rna.X.copy()
+
+    # Format 1A: In-memory MuData with metadata stored on mdata.obs (common muon pattern).
+    mdata = md.MuData({"GEX": rna_minimal, "ATAC": atac_minimal})
+    mdata.obs["sample"] = rna.obs["sample"].to_numpy()
+    mdata.obs["cell_type"] = rna.obs["cell_type"].to_numpy()
+
+    # Write a gene annotation TSV to test automatic `rna.var["interval"]` recovery.
+    annot_rows = []
+    for gid, raw_iv in zip(rna.var_names, rna.var["interval"], strict=True):
+        chrom, span = str(raw_iv).split(":")
+        s_str, e_str = span.split("-")
+        annot_rows.append(
+            {"ensembl_id": gid, "chrom": chrom, "start": int(s_str), "end": int(e_str)}
+        )
+    annot_path = tmp_path / "genes.tsv"
+    pd.DataFrame(annot_rows).to_csv(annot_path, sep="\t", index=False)
+
+    r1, a1 = rna2atac.load_multiome_input(
+        mdata,
+        rna_counts_layer="counts",
+        atac_counts_layer="counts",
+        sample_key="sample",
+        cell_type_key="cell_type",
+        gene_annotation_path=annot_path,
+    )
+    assert np.array_equal(r1.obs_names.to_numpy(), a1.obs_names.to_numpy())
+    assert "sample" in r1.obs.columns and "sample" in a1.obs.columns
+    assert "cell_type" in r1.obs.columns and "cell_type" in a1.obs.columns
+    assert {"chrom", "start", "end"}.issubset(a1.var.columns)
+    assert "interval" in r1.var.columns
+    assert np.allclose(r1.X.toarray(), rna.X.toarray())
+    assert np.allclose(a1.X.toarray(), atac.X.toarray())
+
+    # Format 1B: On-disk .h5mu file.
+    h5mu_path = tmp_path / "mock_multiome.h5mu"
+    mdata.write_h5mu(h5mu_path)
+    r_mu, a_mu = rna2atac.load_multiome_input(
+        h5mu_path,
+        rna_counts_layer="counts",
+        atac_counts_layer="counts",
+        sample_key="sample",
+        cell_type_key="cell_type",
+    )
+    assert r_mu.n_obs == rna.n_obs
+    assert np.array_equal(r_mu.obs_names.to_numpy(), a_mu.obs_names.to_numpy())
+
+    # Format 2: Two separate .h5ad files with reversed ATAC cell order, linked via .obs_names.
+    rna_h5ad = tmp_path / "rna.h5ad"
+    atac_h5ad = tmp_path / "atac.h5ad"
+    rna.write_h5ad(rna_h5ad)
+    atac[::-1].copy().write_h5ad(atac_h5ad)
+    r2, a2 = rna2atac.load_multiome_input(
+        rna_h5ad, atac_h5ad, sample_key="sample", cell_type_key="cell_type"
+    )
+    assert np.array_equal(r2.obs_names.to_numpy(), a2.obs_names.to_numpy())
+    assert np.array_equal(r2.obs["sample"].to_numpy(), a2.obs["sample"].to_numpy())
+
+
+def test_per_sample_denoise_transition_is_strictly_block_diagonal() -> None:
+    """Verify `denoise_atac_wknn(..., batch_key=...)` has zero cross-sample diffusion edges."""
+    _, atac, _ = _make_three_sample_mock_multiome(seed=11)
+    denoised = rna2atac.denoise_atac_wknn(
+        atac, batch_key="sample", k=12, n_steps=2, kernel="gaussian", seed=11
+    )
+    assert denoised.uns["wknn_denoise"]["batch_key"] == "sample"
+    assert denoised.uns["wknn_denoise"]["n_batches"] == 3
+
+    trans = denoised.obsp["wknn_transition"].tocoo()
+    samples = atac.obs["sample"].astype(str).to_numpy()
+    assert np.all(samples[trans.row] == samples[trans.col]), (
+        "Found non-zero transition edge crossing sample boundaries!"
+    )
+
+
+def test_multi_sample_setup1_and_setup2_end_to_end_with_mudata(tmp_path: Path) -> None:
+    """Verify per-sample AG2 isolation, Setup 1, Setup 2 (2S batches), cache reuse, and saving."""
+    rna, atac, mock = _make_three_sample_mock_multiome(seed=42)
+    mdata = md.MuData({"rna": rna, "atac": atac})
+    mdata.obs["sample"] = rna.obs["sample"].to_numpy()
+    mdata.obs["cell_type"] = rna.obs["cell_type"].to_numpy()
+
+    # Spy subclass to prove every AG2 request contains cells from strictly ONE sample.
+    observed_request_samples: list[set[str]] = []
+
+    class SampleIsolationMockPredictor(rna2atac.MockAlphaGenome2Predictor):
+        def _predict_window_track(self, interval, conditioning_adata, condition_name):
+            req_samples = set(conditioning_adata.obs["sample"].astype(str).unique().tolist())
+            observed_request_samples.append(req_samples)
+            assert len(req_samples) == 1, f"Cross-sample conditioning leakage: {req_samples}"
+            return super()._predict_window_track(interval, conditioning_adata, condition_name)
+
+    cache_dir = tmp_path / "cache_v3"
+    out_dir = tmp_path / "results"
+    predictor = SampleIsolationMockPredictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        cache_dir=cache_dir,
+        seed=42,
+    )
+
+    # 1. Dry-run first: zero API calls made, per-sample budget populated.
+    dry_cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        setups=("per_sample", "all_independent"),
+        use_encode_ccres=False,
+        max_windows=4,
+        target_k_per_sample=4,
+        min_cells_per_metacell=8,
+        include_snapatac2=True,
+        include_ot=True,
+        include_glue=False,
+        cache_dir=cache_dir,
+        dry_run=True,
+        seed=42,
+    )
+    dry_report = rna2atac.run_multiome_benchmark(mdata, config=dry_cfg, predictor=predictor)
+    assert dry_report.metadata["dry_run"] is True
+    assert len(dry_report.budget_table) == 3
+    assert len(observed_request_samples) == 0
+    assert dry_report.metadata["planned_api_calls_total"] > 0
+
+    # 2. Full Setup 1 + Setup 2 run (shared_atac reuses AG2 calls 100% across both setups).
+    full_cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        setups=("per_sample", "all_independent"),
+        window_selection_mode="shared_atac",
+        use_encode_ccres=False,
+        max_windows=4,
+        target_k_per_sample=4,
+        min_cells_per_metacell=8,
+        denoise_atac=True,
+        denoise_k=10,
+        n_components=12,
+        include_snapatac2=True,
+        include_ot=True,
+        include_glue=False,
+        cache_dir=cache_dir,
+        output_dir=out_dir,
+        max_workers=2,
+        seed=42,
+    )
+    report = rna2atac.run_multiome_benchmark(mdata, config=full_cfg, predictor=predictor)
+
+    assert report.samples == ["S1", "S2", "S3"]
+    assert len(observed_request_samples) == report.metadata["total_api_calls_made"]
+    assert len(observed_request_samples) > 0
+
+    # Setup 1 assertions.
+    assert report.setup1_per_sample is not None
+    assert report.setup1_summary is not None
+    assert set(report.setup1_per_sample["sample"].unique()) == {"S1", "S2", "S3"}
+    assert "S3_Hybrid_CCA_SVD_Harmony" in report.setup1_summary.index
+    assert "S2_AG2_Spectral_Harmony" in report.setup1_summary.index
+    assert int(report.setup1_summary.loc["S3_Hybrid_CCA_SVD_Harmony", "n_samples"]) == 3
+
+    # Setup 2 (2S = 6 independent batches) assertions.
+    assert report.setup2_summary is not None
+    assert "S3_Hybrid_CCA_SVD_Harmony" in report.setup2_summary.index
+    for col in ("ilisi_batch_norm", "asw_batch", "batch_mixing_score", "scib_overall_batch"):
+        assert col in report.setup2_summary.columns
+    assert float(report.setup2_summary.loc["S3_Hybrid_CCA_SVD_Harmony", "n_batches"]) == 6.0
+    assert float(report.setup2_summary.loc["S3_Hybrid_CCA_SVD_Harmony", "lt_acc_rna2atac"]) > 0.70
+
+    # Saved files check.
+    for fname in (
+        "budget_summary.csv",
+        "setup1_per_sample.csv",
+        "setup1_summary.csv",
+        "setup2_all_independent.csv",
+        "setup2_embeddings.npz",
+        "metadata.json",
+    ):
+        assert (out_dir / fname).exists(), f"Missing output file {fname}"
+
+    # 3. Replay on the same cache_dir -> 0 new API calls!
+    observed_request_samples.clear()
+    replay = rna2atac.run_multiome_benchmark(mdata, config=full_cfg, predictor=predictor)
+    assert replay.metadata["total_api_calls_made"] == 0
+    assert replay.metadata["total_cache_hits"] == report.metadata["total_api_calls_made"]
+    assert len(observed_request_samples) == 0
+
+
+def test_per_sample_windows_label_free_and_cli_dry_run(tmp_path: Path) -> None:
+    """Verify per_sample_for_setup1 mode, label-free execution, and CLI --h5mu --dry-run."""
+    rna, atac, mock = _make_three_sample_mock_multiome(seed=99)
+    predictor = rna2atac.MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        cache_dir=tmp_path / "cache_ps",
+        seed=99,
+    )
+    cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key=None,  # Label-free mode
+        setups=("per_sample",),
+        window_selection_mode="per_sample_for_setup1",
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=3,
+        min_cells_per_metacell=8,
+        denoise_k=10,
+        n_components=10,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=False,
+        cache_dir=tmp_path / "cache_ps",
+        seed=99,
+    )
+    report = rna2atac.run_multiome_benchmark(rna, atac, config=cfg, predictor=predictor)
+    assert report.setup1_summary is not None
+    assert "withheld_atac_lsi_cos_mean" in report.setup1_summary.columns
+    assert "withheld_rna_pca_cos_mean" in report.setup1_summary.columns
+
+    # CLI dry-run smoke test with .h5mu input.
+    h5mu_path = tmp_path / "cli_multiome.h5mu"
+    mdata = md.MuData({"rna": rna, "atac": atac})
+    mdata.obs["sample"] = rna.obs["sample"].to_numpy()
+    mdata.write_h5mu(h5mu_path)
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "rna2atac.cli",
+            "benchmark",
+            "--h5mu",
+            str(h5mu_path),
+            "--sample-key",
+            "sample",
+            "--cell-type-key",
+            "none",
+            "--no-encode-ccres",
+            "--max-windows",
+            "3",
+            "--target-k-per-sample",
+            "3",
+            "--min-cells-per-metacell",
+            "8",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"CLI failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "Dry run complete" in proc.stdout
+    assert "S1" in proc.stdout and "S2" in proc.stdout and "S3" in proc.stdout

@@ -220,6 +220,7 @@ def denoise_atac_wknn(
     atac: ad.AnnData,
     *,
     lsi_source_atac: ad.AnnData | None = None,
+    batch_key: str | None = None,
     k: int = 30,
     n_steps: int = 2,
     kernel: KernelType = "gaussian",
@@ -235,10 +236,16 @@ def denoise_atac_wknn(
     Library-size normalizes counts prior to diffusion (`library_norm=True`) so sequencing
     depth does not bias neighbor averages. Strictly uses measured ATAC alone (zero RNA leakage).
 
+    When `batch_key` is provided and contains multiple batches/samples, builds an independent
+    LSI neighborhood graph and transition matrix strictly **within each sample**, assembling a
+    block-diagonal `wknn_transition` matrix so zero cross-sample smoothing occurs before
+    downstream integration.
+
     Args:
         atac: Target scATAC `AnnData` (e.g., ENCODE cCRE counts) to denoise.
         lsi_source_atac: Optional broader scATAC `AnnData` (e.g., full genome-wide peak matrix)
             used to build a higher-SNR ATAC LSI neighborhood graph and library totals.
+        batch_key: Optional `.obs` column identifying independent ATAC samples/batches.
         k: Number of nearest neighbors in the ATAC LSI graph.
         n_steps: Number of diffusion steps `t` in `M^t @ X`.
         kernel: `"gaussian"` or `"jaccard"`.
@@ -259,6 +266,79 @@ def denoise_atac_wknn(
         lsi_source.obs_names.to_numpy(), atac.obs_names.to_numpy()
     ):
         lsi_source = lsi_source[atac.obs_names].copy()
+
+    obs_df = as_dataframe(atac.obs)
+    if batch_key is not None and batch_key in obs_df.columns:
+        batch_vals = obs_df[batch_key].astype(str).to_numpy()
+        unique_batches = list(dict.fromkeys(batch_vals.tolist()))
+        if len(unique_batches) >= 2:
+            n_cells, n_feats = atac.shape
+            denoised_all = np.zeros((n_cells, n_feats), dtype=np.float32)
+            lsi_blocks: list[tuple[np.ndarray, np.ndarray]] = []
+            row_parts: list[np.ndarray] = []
+            col_parts: list[np.ndarray] = []
+            data_parts: list[np.ndarray] = []
+
+            for batch_idx, batch_name in enumerate(unique_batches):
+                cell_idx = np.flatnonzero(batch_vals == batch_name)
+                sub_atac = atac[cell_idx].copy()
+                sub_lsi = lsi_source[cell_idx].copy()
+                sub_denoised = denoise_atac_wknn(
+                    sub_atac,
+                    lsi_source_atac=sub_lsi,
+                    batch_key=None,
+                    k=k,
+                    n_steps=n_steps,
+                    kernel=kernel,
+                    ka=ka,
+                    n_lsi=n_lsi,
+                    drop_first_lsi=drop_first_lsi,
+                    library_norm=library_norm,
+                    target_sum=target_sum,
+                    seed=seed + batch_idx,
+                )
+                denoised_all[cell_idx] = np.asarray(sub_denoised.X, dtype=np.float32)
+                lsi_blocks.append(
+                    (cell_idx, np.asarray(sub_denoised.obsm["X_atac_lsi"], dtype=np.float32))
+                )
+                sub_trans = as_csr_matrix(sub_denoised.obsp["wknn_transition"]).tocoo()
+                row_parts.append(cell_idx[sub_trans.row])
+                col_parts.append(cell_idx[sub_trans.col])
+                data_parts.append(sub_trans.data.astype(np.float32))
+
+            min_lsi_dim = min(block.shape[1] for _, block in lsi_blocks)
+            lsi_all = np.zeros((n_cells, min_lsi_dim), dtype=np.float32)
+            for cell_idx, block in lsi_blocks:
+                lsi_all[cell_idx] = block[:, :min_lsi_dim]
+
+            block_transition = sp.csr_matrix(
+                (
+                    np.concatenate(data_parts),
+                    (np.concatenate(row_parts), np.concatenate(col_parts)),
+                ),
+                shape=(n_cells, n_cells),
+                dtype=np.float32,
+            )
+            denoised_adata = ad.AnnData(
+                X=denoised_all,
+                obs=obs_df.copy(),
+                var=as_dataframe(atac.var).copy(),
+            )
+            denoised_adata.layers["raw"] = as_csr_matrix(atac.X, copy=True)
+            denoised_adata.obsm["X_atac_lsi"] = lsi_all
+            denoised_adata.obsp["wknn_transition"] = block_transition
+            denoised_adata.uns["wknn_denoise"] = {
+                "k": int(k),
+                "n_steps": int(n_steps),
+                "kernel": str(kernel),
+                "ka": ka,
+                "n_lsi": int(min_lsi_dim),
+                "library_norm": bool(library_norm),
+                "used_external_lsi_source": lsi_source_atac is not None,
+                "batch_key": str(batch_key),
+                "n_batches": int(len(unique_batches)),
+            }
+            return denoised_adata
 
     atac_lsi = compute_atac_lsi_embedding(
         lsi_source,

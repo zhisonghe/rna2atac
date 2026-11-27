@@ -192,7 +192,37 @@ pred_sc = model.predict(direct_single_cell=True, smooth_tf_knn=True)
 # pred_atac = model.predict(direct_single_cell=True, smooth_tf_knn=True)
 ```
 
-### Bonus: CLI Usage
+### Example 4: Generic & Multi-Sample Multiome Benchmark (MuData / Two AnnData Objects)
+
+Supports both a single **`MuData` / `muon`** object (in-memory or `.h5mu`) and **two `AnnData` objects** (in-memory or `.h5ad`) linked by `.obs_names`. For multi-sample datasets (`sample_key`), metacells and AG2 requests run strictly **per sample**, benchmarking both:
+* **Setup 1 (`"per_sample"`):** Each sample benchmarked independently (50/50 RNA vs. ATAC split per sample), reporting per-sample metrics + cross-sample mean ± std.
+* **Setup 2 (`"all_independent"`):** All `S` RNA halves and all `S` ATAC halves treated as `2S` independent batches (per-sample ATAC denoising, `2S`-batch Harmony, batch-aware `GLUE`, and both modality-level + `2S`-batch scIB metrics).
+
+```python
+import rna2atac
+
+cfg = rna2atac.BenchmarkConfig(
+    sample_key="sample",                 # None for single-sample datasets
+    cell_type_key="cell_type",           # None for label-free evaluation
+    setups=("per_sample", "all_independent"),
+    window_selection_mode="shared_atac", # Reuses per-sample AG2 calls across Setup 1 & 2
+    max_windows=6,
+    cells_per_metacell=80,               # Adaptive K per sample (or set target_k_per_sample)
+    include_glue=True,
+    cache_dir="cache/my_multiome_v3",
+    output_dir="results/my_multiome",
+    max_workers=4,
+    dry_run=False,                       # Set True first to preview exact AG2 API budget
+)
+
+# Pass EITHER a MuData/muon object (.h5mu or in-memory) OR two AnnData objects (.h5ad or in-memory):
+report = rna2atac.run_multiome_benchmark("data/my_multiome.h5mu", config=cfg)
+# report = rna2atac.run_multiome_benchmark(rna_adata, atac_adata, config=cfg)
+print(report.setup1_summary)
+print(report.setup2_summary)
+```
+
+### Bonus: CLI & Standalone Script Usage
 
 ```bash
 # Offline mock benchmark (AlphaGenome 2 or Sequoia backend)
@@ -201,6 +231,15 @@ pred_sc = model.predict(direct_single_cell=True, smooth_tf_knn=True)
 
 # Estimate live AG2 budget without making API calls (--output is optional with --dry-run)
 .venv/bin/rna2atac predict --rna-h5ad my_rna.h5ad --peaks-bed peaks.bed --dry-run
+
+# Generic single- or multi-sample benchmark (CLI or scripts/run_multiome_benchmark.py)
+# 1) Preview exact per-sample metacells & AG2 API calls (0 live API calls):
+.venv/bin/rna2atac benchmark --h5mu data/my_multiome.h5mu --sample-key donor --setups both --dry-run
+# 2) Run Setup 1 + Setup 2 on two .h5ad files linked via .obs_names:
+.venv/bin/python scripts/run_multiome_benchmark.py \
+  --rna-h5ad data/my_rna.h5ad --atac-h5ad data/my_atac.h5ad \
+  --sample-key donor --cell-type-key cell_type --setups both --include-glue \
+  --cache-dir cache/my_multiome_v3 --output-dir results/my_multiome --max-workers 4
 ```
 
 ---
@@ -297,14 +336,17 @@ All types below are exported directly from `rna2atac`:
 * `diffuse_matrix(transition, x, *, n_steps=2) -> ndarray`
 * `denoise_atac_wknn(atac, *, lsi_source_atac=None, k=30, n_steps=2, kernel="gaussian", ka=None, n_lsi=30, drop_first_lsi=True, library_norm=True, target_sum=1e4, seed=42) -> AnnData`
 
-#### Cross-Modal Integration, Disjoint Vertical Benchmark & Evaluation (`integrate`, `disjoint_benchmark`, `evaluate`)
+#### Cross-Modal Integration, Generic Multi-Sample Benchmark & Evaluation (`integrate`, `disjoint_benchmark`, `benchmark_suite`, `evaluate`)
 * `compute_gene_activity(atac, rna, *, upstream_bp=2_000, length_normalize=True) -> AnnData`
 * `evaluate_cross_modal_embedding(ref_emb, qry_emb, *, cell_types=None, k_transfer=15, method_name="integration", cell_names=None) -> IntegrationResult`
   * Key metrics: `rel_pair_dist_median` (linear Euclidean chord distance ratio, `j != i`), `cos_rel_pair_dist_median`, `within_ct_rel_dist_median`, `foscttm` (symmetric mid-rank tie-corrected), `median_rank_pct`, `top5pct_recall`, `label_transfer_acc_rna2atac`, `label_transfer_macro_f1_rna2atac`, `label_transfer_acc_atac2rna`, `modality_mixing`, plus `per_cell_type_metrics`.
 * `run_cross_modal_integration_benchmark(rna, measured_atac_ccre, pred_atac_ccre, *, measured_atac_full=None, cell_type_key="cell_type", n_components=25, k_mnn=20, k_anchor=30, hybrid_ag2_weight=0.5, denoise_gene_activity=False, seed=42) -> tuple[DataFrame, dict[str, IntegrationResult]]`
-* `split_multiome_disjoint(rna, atac, *, rna_frac=0.5, stratify_key="cell_type", seed=42) -> DisjointMultiomeSplit` — stratified 50/50 split into disjoint RNA-only and ATAC-only cells with withheld-modality ground truth preserved strictly for post-hoc evaluation.
-* `evaluate_disjoint_integration(rna_emb, atac_emb, *, rna_cell_types=None, atac_cell_types=None, rna_withheld_atac_lsi=None, atac_withheld_rna_pca=None, method_name="integration", strategy="", k_transfer=15, k_lisi=90, seed=42) -> DisjointIntegrationResult` — scIB-style bio conservation (`lt_acc`/`lt_f1`, `asw_cell_type`, `clisi_norm`, Leiden `ARI`/`NMI`, label-free withheld-modality imputation cosine) + modality mixing (`ilisi_norm`, `asw_modality`) → `scib_overall`.
-* `run_disjoint_vertical_benchmark(rna_a, atac_b_ccre, pred_atac_a_ccre, *, atac_b_full=None, rna_withheld_atac_lsi=None, atac_withheld_rna_pca=None, cell_type_key="cell_type", n_components=20, denoise_gene_activity=False, include_harmony=True, include_snapatac2=True, include_ot=True, include_glue=False, ...) -> tuple[DataFrame, dict[str, DisjointIntegrationResult]]` — compares up to 15 integration pipelines across all 4 strategy families (`1_GeneSpace`, `2_ATACSpace`, `3_Hybrid`, `4_Other` incl. Sinkhorn OT & optional `scglue`).
+* `split_multiome_disjoint(rna, atac, *, atac_fraction=0.5, stratify_key="cell_type", sample_key=None, seed=42) -> DisjointMultiomeSplit` — stratified 50/50 split (per sample when `sample_key` is set) into disjoint RNA-only and ATAC-only cells with withheld-modality ground truth preserved strictly for post-hoc evaluation.
+* `evaluate_disjoint_integration(emb_rna, emb_atac, *, rna_cell_types=None, atac_cell_types=None, rna_samples=None, atac_samples=None, gt_rna_a=None, gt_rna_b=None, gt_atac_a=None, gt_atac_b=None, ...) -> DisjointIntegrationResult` — scIB-style bio conservation + modality mixing (`ilisi_norm`, `asw_modality`, `scib_overall`) + multi-sample `2S`-batch mixing (`ilisi_batch_norm`, `asw_batch`, `scib_overall_batch`).
+* `run_disjoint_vertical_benchmark(split, pred_atac_half_a, measured_atac_ccre_half_b, *, cell_type_key="cell_type", sample_key=None, feature_scaling="per_modality", n_components=25, denoise_gene_activity=True, include_snapatac2=True, include_ot=True, include_glue=False, ...) -> tuple[DataFrame, dict[str, DisjointIntegrationResult]]` — compares up to 15 integration pipelines across all 4 strategy families (`1_GeneSpace`, `2_ATACSpace`, `3_Hybrid`, `4_Other` incl. Sinkhorn OT & optional `scglue`, with `2S`-batch Harmony and `use_batch` GLUE when `sample_key` has `>= 2` samples).
+* `load_multiome_input(data, atac=None, *, rna_mod_key=None, atac_mod_key=None, rna_counts_layer=None, atac_counts_layer=None, gene_id_col=None, gene_annotation_path=None, sample_key=None, cell_type_key="cell_type") -> tuple[AnnData, AnnData]` — loads paired RNA+ATAC from either a `MuData`/`.h5mu` object or two `AnnData`/`.h5ad` objects linked via `.obs_names`.
+* `predict_per_sample(rna_adata, peaks_df, *, sample_key=None, target_k_per_sample=None, cells_per_metacell=80, ...) -> PerSamplePredictionResult` — builds metacells and runs AG2/Sequoia predictions strictly per sample with shared collision-proof v3 caching.
+* `run_multiome_benchmark(data, atac=None, *, config=BenchmarkConfig(...), predictor=None, ccres_df=None) -> MultiomeBenchmarkResult` — end-to-end generic single- or multi-sample benchmark running Setup 1 (`per_sample`), Setup 2 (`all_independent`), and optional open-cCRE recovery, saving CSVs, embeddings `.npz`, and `metadata.json`.
 * `evaluate_predictions(pred_atac, true_atac, *, metacell_key="metacell_id", cell_type_key="cell_type", library_norm_true=True) -> dict[str, float]`
 * `evaluate_open_ccre_recovery(pred_atac, measured_atac, *, min_overlap_bp=50, score_agg="max_group", group_key="metacell_id", cell_type_key="cell_type", cell_type_ccre_classes=("dELS",), min_ct_open_frac=0.05, min_ct_fold_change=2.0, min_ct_peaks=10) -> OpenCCRERecoveryResult`
 
@@ -333,9 +375,12 @@ RNA2ATAC4integration/
 │   ├── 02_pbmc_multiome_pilot.ipynb       # Live PBMC 3k pilot across 10 immune loci
 │   ├── 03_pbmc_ccre_integration.ipynb     # ENCODE4 cCRE unpaired integration benchmark
 │   └── 04_pbmc_denoise_and_k_sweep.ipynb  # wKNN ATAC denoising + metacell-K & sampling sweeps
+├── scripts/
+│   └── run_multiome_benchmark.py          # Standalone runner for generic single-/multi-sample benchmarks
 ├── src/rna2atac/
 │   ├── _matrix.py                         # Shared typed sparse/dense matrix & normalization helpers
 │   ├── api.py                             # Primary notebook-first RNA2ATAC class (AG2 + Sequoia)
+│   ├── benchmark_suite.py                 # Generic single-/multi-sample benchmark API (MuData + AnnData)
 │   ├── prep.py / metacells.py / propagate.py
 │   ├── intervals.py / ag2_client.py       # Window packing + AlphaGenome 2 predictor & mock
 │   ├── sequoia_client.py                  # Sequoia Part 1 accessibility predictor, loader & mock
@@ -347,6 +392,7 @@ RNA2ATAC4integration/
     ├── test_prototype.py
     ├── test_integration_and_ccres.py
     ├── test_disjoint_benchmark.py         # 4-strategy disjoint split integration & metric tests
+    ├── test_multi_sample_benchmark.py     # Multi-sample Setup 1/2, MuData/.h5mu, isolation & CLI tests
     ├── test_regressions.py
     └── test_sequoia_backend.py            # Sequoia adapter, FASTA, motifs, cache & direct-SC tests
 ```

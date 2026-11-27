@@ -1,0 +1,1232 @@
+"""Generic & multi-sample single-cell multiome benchmark API.
+
+Supports both:
+  1. A single `MuData` / `muon` object (in-memory or `.h5mu` file), and
+  2. Two `AnnData` objects (in-memory or `.h5ad` files) linked by `.obs_names`.
+
+For multi-sample datasets (`sample_key` with `>= 2` samples), generates metacells and sends
+AlphaGenome 2 / Sequoia predictions **strictly per sample**, and benchmarks two complementary
+setups:
+  - **Setup 1 (`per_sample`):** Benchmarks every sample independently (50/50 disjoint RNA vs. ATAC
+    split per sample, simulating matched-sample / split-suspension profiling), then aggregates
+    mean +/- std across samples.
+  - **Setup 2 (`all_independent`):** Treats all `S` RNA halves and all `S` ATAC halves as `2S`
+    independent samples/batches, jointly testing cross-modality alignment and inter-sample batch
+    integration.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import time
+import warnings
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+
+from rna2atac._matrix import as_csr_matrix, as_dataframe
+from rna2atac.ag2_client import BaseATACPredictor
+from rna2atac.api import RNA2ATAC
+from rna2atac.ccres import (
+    CCREVersion,
+    load_encode_ccres,
+    map_atac_to_ccres,
+    select_da_ccre_windows,
+    select_unbiased_ccres,
+)
+from rna2atac.denoise import KernelType, denoise_atac_wknn
+from rna2atac.disjoint_benchmark import (
+    DisjointIntegrationResult,
+    DisjointMultiomeSplit,
+    run_disjoint_vertical_benchmark,
+    split_multiome_disjoint,
+)
+from rna2atac.evaluate import OpenCCRERecoveryResult, evaluate_open_ccre_recovery
+from rna2atac.intervals import GRCH38_CHROM_LENGTHS, parse_peaks
+from rna2atac.metacells import SamplingMethod, WeightMethod
+
+BenchmarkSetup = Literal["per_sample", "all_independent"]
+WindowSelectionMode = Literal["shared_atac", "per_sample_for_setup1"]
+
+_RNA_MOD_CANDIDATES: tuple[str, ...] = (
+    "rna",
+    "RNA",
+    "gex",
+    "GEX",
+    "gene_expression",
+    "Gene Expression",
+)
+_ATAC_MOD_CANDIDATES: tuple[str, ...] = (
+    "atac",
+    "ATAC",
+    "peaks",
+    "Peaks",
+    "chromatin",
+)
+
+
+@dataclass
+class BenchmarkConfig:
+    """Configuration for running the generic single- or multi-sample multiome benchmark."""
+
+    sample_key: str | None = None
+    cell_type_key: str | None = "cell_type"
+    rna_mod_key: str | None = None
+    atac_mod_key: str | None = None
+    rna_counts_layer: str | None = None
+    atac_counts_layer: str | None = None
+    gene_id_col: str | None = None
+    gene_annotation_path: str | Path | None = None
+    setups: tuple[BenchmarkSetup, ...] = ("per_sample", "all_independent")
+    atac_fraction: float = 0.5
+    window_selection_mode: WindowSelectionMode = "shared_atac"
+    use_encode_ccres: bool = True
+    encode_ccre_version: CCREVersion = "v4"
+    encode_ccre_dir: str | Path = "data/encode_ccres"
+    ccre_classes: tuple[str, ...] = ("dELS",)
+    max_windows: int = 6
+    max_ccres_per_window: int | None = 150
+    min_ccres_per_window: int = 15
+    min_overlap_bp: int = 50
+    target_k_per_sample: int | None = None
+    cells_per_metacell: int = 80
+    min_k_per_sample: int = 8
+    max_k_per_sample: int = 30
+    min_cells_per_metacell: int = 15
+    sampling: SamplingMethod = "core"
+    weight_method: WeightMethod = "knn_diffusion"
+    top_m: int | None = 4
+    protocol: str | None = None
+    denoise_atac: bool = True
+    include_raw_atac: bool = False
+    denoise_k: int = 30
+    denoise_steps: int = 2
+    denoise_kernel: KernelType = "gaussian"
+    feature_scaling: Literal["per_modality", "per_batch"] = "per_modality"
+    n_components: int = 20
+    harmony_theta: float = 2.0
+    include_snapatac2: bool = True
+    include_ot: bool = True
+    include_glue: bool = False
+    glue_max_epochs: int = 80
+    run_open_ccre_recovery: bool = False
+    open_ccre_chroms: tuple[str, ...] = ("chr22",)
+    open_ccre_max_windows: int | None = None
+    cache_dir: str | Path | None = None
+    output_dir: str | Path | None = None
+    max_workers: int = 4
+    dry_run: bool = False
+    seed: int = 42
+
+
+@dataclass
+class PerSamplePredictionResult:
+    """Concatenated single-cell predictions and budget accounting from per-sample inference."""
+
+    pred_atac: ad.AnnData | None
+    budget_table: pd.DataFrame
+    total_api_calls: int
+    api_calls_made: int
+    cache_hits: int
+    elapsed_s: float
+
+
+@dataclass
+class MultiomeBenchmarkResult:
+    """Structured results from `run_multiome_benchmark` across Setup 1 and Setup 2."""
+
+    config: BenchmarkConfig
+    samples: list[str]
+    budget_table: pd.DataFrame
+    setup1_per_sample: pd.DataFrame | None = None
+    setup1_summary: pd.DataFrame | None = None
+    setup1_results: dict[str, dict[str, DisjointIntegrationResult]] = field(default_factory=dict)
+    setup1_raw_per_sample: pd.DataFrame | None = None
+    setup1_raw_summary: pd.DataFrame | None = None
+    setup2_summary: pd.DataFrame | None = None
+    setup2_results: dict[str, DisjointIntegrationResult] = field(default_factory=dict)
+    setup2_raw_summary: pd.DataFrame | None = None
+    open_ccre_recovery: OpenCCRERecoveryResult | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def save(self, output_dir: str | Path, *, save_embeddings: bool = True) -> Path:
+        """Persist benchmark tables, metadata JSON, and optional joint embeddings to disk."""
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+
+        self.budget_table.to_csv(out / "budget_summary.csv", index=False)
+        if self.setup1_per_sample is not None:
+            self.setup1_per_sample.to_csv(out / "setup1_per_sample.csv", index=False)
+        if self.setup1_summary is not None:
+            self.setup1_summary.to_csv(out / "setup1_summary.csv")
+        if self.setup1_raw_per_sample is not None:
+            self.setup1_raw_per_sample.to_csv(out / "setup1_raw_per_sample.csv", index=False)
+        if self.setup1_raw_summary is not None:
+            self.setup1_raw_summary.to_csv(out / "setup1_raw_summary.csv")
+        if self.setup2_summary is not None:
+            self.setup2_summary.to_csv(out / "setup2_all_independent.csv")
+        if self.setup2_raw_summary is not None:
+            self.setup2_raw_summary.to_csv(out / "setup2_raw_all_independent.csv")
+        if self.open_ccre_recovery is not None:
+            self.open_ccre_recovery.overall_table.to_csv(out / "open_ccre_overall.csv")
+            if self.open_ccre_recovery.per_cell_type_table is not None:
+                self.open_ccre_recovery.per_cell_type_table.to_csv(
+                    out / "open_ccre_per_cell_type.csv"
+                )
+
+        if save_embeddings and self.setup2_results:
+            emb_payload: dict[str, Any] = {}
+            for method_name, res in self.setup2_results.items():
+                emb_payload[f"{method_name}__rna"] = res.emb_rna.astype(np.float32)
+                emb_payload[f"{method_name}__atac"] = res.emb_atac.astype(np.float32)
+            first_res = next(iter(self.setup2_results.values()))
+            emb_payload["rna_cell_names"] = np.asarray(first_res.rna_cell_names, dtype=object)
+            emb_payload["atac_cell_names"] = np.asarray(first_res.atac_cell_names, dtype=object)
+            np.savez_compressed(out / "setup2_embeddings.npz", **emb_payload)
+
+        meta_out = {
+            "samples": self.samples,
+            "metadata": self.metadata,
+            "config": {
+                k: str(v) if isinstance(v, Path) else v for k, v in asdict(self.config).items()
+            },
+        }
+        (out / "metadata.json").write_text(json.dumps(meta_out, indent=2), encoding="utf-8")
+        return out
+
+
+def _resolve_mudata_mod_key(
+    mod_dict: Any,
+    requested: str | None,
+    candidates: Sequence[str],
+    modality_label: str,
+) -> str:
+    """Resolve an RNA or ATAC modality key inside a `MuData.mod` mapping."""
+    available = list(mod_dict.keys())
+    if requested is not None:
+        if requested not in mod_dict:
+            raise KeyError(
+                f"Requested {modality_label} modality {requested!r} not found in MuData.mod "
+                f"(available: {available})."
+            )
+        return requested
+    for cand in candidates:
+        if cand in mod_dict:
+            return cand
+    lower_map = {str(k).lower(): str(k) for k in available}
+    for cand in candidates:
+        if cand.lower() in lower_map:
+            return lower_map[cand.lower()]
+    raise KeyError(
+        f"Could not auto-detect {modality_label} modality in MuData.mod (available: {available}). "
+        f"Pass `{modality_label.lower()}_mod_key` explicitly."
+    )
+
+
+def _propagate_mudata_obs_column(
+    mdata: Any,
+    rna: ad.AnnData,
+    atac: ad.AnnData,
+    col: str | None,
+    rna_mod_key: str,
+    atac_mod_key: str,
+) -> None:
+    """Ensure `col` is available on both `rna.obs` and `atac.obs` from MuData `.obs` or modality obs."""
+    if col is None:
+        return
+    mdata_obs = as_dataframe(mdata.obs)
+    rna_obs = as_dataframe(rna.obs)
+    atac_obs = as_dataframe(atac.obs)
+
+    source_series: pd.Series | None = None
+    if col in mdata_obs.columns:
+        source_series = mdata_obs.loc[rna.obs_names, col]
+    elif col in rna_obs.columns:
+        source_series = rna_obs[col]
+    elif col in atac_obs.columns:
+        source_series = atac_obs.loc[rna.obs_names, col]
+    elif f"{rna_mod_key}:{col}" in mdata_obs.columns:
+        source_series = mdata_obs.loc[rna.obs_names, f"{rna_mod_key}:{col}"]
+    elif f"{atac_mod_key}:{col}" in mdata_obs.columns:
+        source_series = mdata_obs.loc[rna.obs_names, f"{atac_mod_key}:{col}"]
+
+    if source_series is not None:
+        values = source_series.to_numpy()
+        if col not in rna.obs.columns:
+            rna.obs[col] = values
+        if col not in atac.obs.columns:
+            atac.obs[col] = values
+
+
+def _load_gene_intervals_from_annotation(
+    annotation_path: Path,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Parse gene intervals from a BED/TSV or GTF/GFF file into `(ensembl_map, symbol_map)`."""
+    ensembl_map: dict[str, str] = {}
+    symbol_map: dict[str, str] = {}
+    suffix = annotation_path.suffix.lower()
+
+    if suffix in {".gtf", ".gff", ".gff3"}:
+        with annotation_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 9 or parts[2] != "gene":
+                    continue
+                chrom = parts[0]
+                if chrom not in GRCH38_CHROM_LENGTHS:
+                    continue
+                start_0 = max(0, int(parts[3]) - 1)
+                end_0 = int(parts[4])
+                interval_str = f"{chrom}:{start_0}-{end_0}"
+                attrs = parts[8]
+                for field_item in attrs.split(";"):
+                    item = field_item.strip()
+                    if item.startswith("gene_id"):
+                        gid = item.split('"')[1] if '"' in item else item.split("=")[-1]
+                        ensembl_map[gid.split(".")[0]] = interval_str
+                    elif item.startswith("gene_name"):
+                        gname = item.split('"')[1] if '"' in item else item.split("=")[-1]
+                        symbol_map[gname.upper()] = interval_str
+        return ensembl_map, symbol_map
+
+    # Generic TSV/CSV/BED with columns chrom/start/end and gene_id/ensembl_id/gene_symbol.
+    sep = "," if suffix == ".csv" else "\t"
+    df = pd.read_csv(annotation_path, sep=sep)
+    lower_cols = {c.lower(): c for c in df.columns}
+    chrom_c = lower_cols.get("chrom") or lower_cols.get("chr") or lower_cols.get("chromosome")
+    start_c = lower_cols.get("start")
+    end_c = lower_cols.get("end")
+    if chrom_c is None or start_c is None or end_c is None:
+        raise ValueError(
+            f"Gene annotation file {annotation_path} must contain chrom/start/end columns or be GTF/GFF."
+        )
+    ens_c = lower_cols.get("ensembl_id") or lower_cols.get("gene_id")
+    sym_c = lower_cols.get("gene_symbol") or lower_cols.get("gene_name") or lower_cols.get("symbol")
+
+    for _, row in df.iterrows():
+        chrom = str(row[chrom_c])
+        if chrom not in GRCH38_CHROM_LENGTHS:
+            continue
+        iv = f"{chrom}:{int(row[start_c])}-{int(row[end_c])}"
+        if ens_c is not None and pd.notna(row[ens_c]):
+            ensembl_map[str(row[ens_c]).split(".")[0]] = iv
+        if sym_c is not None and pd.notna(row[sym_c]):
+            symbol_map[str(row[sym_c]).upper()] = iv
+    return ensembl_map, symbol_map
+
+
+def _ensure_atac_coordinates(atac: ad.AnnData) -> ad.AnnData:
+    """Ensure `atac.var` carries `chrom`, `start`, `end`, `peak_id` on GRCh38 primary chroms."""
+    atac_var = as_dataframe(atac.var)
+    if {"chrom", "start", "end"}.issubset(atac_var.columns):
+        chrom_mask = atac_var["chrom"].astype(str).isin(GRCH38_CHROM_LENGTHS).to_numpy()
+        if not np.all(chrom_mask):
+            atac = atac[:, chrom_mask].copy()
+        if "peak_id" not in atac.var.columns:
+            atac.var["peak_id"] = atac.var_names.astype(str)
+        return atac
+
+    # Attempt to parse coordinates from `atac.var["interval"]` or `atac.var_names`.
+    coord_source = (
+        atac_var["interval"].astype(str).tolist()
+        if "interval" in atac_var.columns
+        else atac.var_names.astype(str).tolist()
+    )
+    parsed = parse_peaks(coord_source)
+    primary_mask = parsed["chrom"].isin(GRCH38_CHROM_LENGTHS).to_numpy()
+    if not np.any(primary_mask):
+        raise ValueError(
+            "Could not find any primary GRCh38 ATAC peaks after parsing peak coordinates."
+        )
+    if not np.all(primary_mask):
+        n_dropped = int((~primary_mask).sum())
+        warnings.warn(
+            f"Dropped {n_dropped} non-primary-contig ATAC peaks outside GRCh38 primary chromosomes.",
+            UserWarning,
+            stacklevel=2,
+        )
+    atac_sub = atac[:, primary_mask].copy()
+    parsed_sub = parsed.loc[primary_mask].reset_index(drop=True)
+    atac_sub.var["chrom"] = parsed_sub["chrom"].to_numpy()
+    atac_sub.var["start"] = parsed_sub["start"].to_numpy(dtype=np.int64)
+    atac_sub.var["end"] = parsed_sub["end"].to_numpy(dtype=np.int64)
+    atac_sub.var["peak_id"] = atac_sub.var_names.astype(str).to_numpy()
+    return atac_sub
+
+
+def _ensure_rna_gene_intervals(
+    rna: ad.AnnData,
+    *,
+    gene_id_col: str | None = None,
+    gene_annotation_path: str | Path | None = None,
+) -> ad.AnnData:
+    """Populate `rna.var['interval']` if derivable from `.var` columns or an annotation file."""
+    rna_var = as_dataframe(rna.var)
+    if "interval" in rna_var.columns and bool(
+        rna_var["interval"].astype(str).str.contains(":").any()
+    ):
+        return rna
+
+    lower_cols = {c.lower(): c for c in rna_var.columns}
+    chrom_c = lower_cols.get("chrom") or lower_cols.get("chr") or lower_cols.get("chromosome")
+    start_c = lower_cols.get("start")
+    end_c = lower_cols.get("end")
+    if chrom_c is not None and start_c is not None and end_c is not None:
+        intervals = [
+            f"{c}:{int(s)}-{int(e)}" if pd.notna(c) and pd.notna(s) and pd.notna(e) else ""
+            for c, s, e in zip(rna_var[chrom_c], rna_var[start_c], rna_var[end_c], strict=True)
+        ]
+        rna.var["interval"] = intervals
+        return rna
+
+    if gene_annotation_path is not None:
+        ens_map, sym_map = _load_gene_intervals_from_annotation(Path(gene_annotation_path))
+        ids_series = (
+            rna_var[gene_id_col].astype(str)
+            if gene_id_col is not None and gene_id_col in rna_var.columns
+            else rna.var_names.astype(str)
+        )
+        sym_series = (
+            rna_var["gene_symbol"].astype(str)
+            if "gene_symbol" in rna_var.columns
+            else rna.var_names.astype(str)
+        )
+        intervals_out = []
+        for gid, sym in zip(ids_series, sym_series, strict=True):
+            iv = ens_map.get(gid.split(".")[0], "") or sym_map.get(sym.upper(), "")
+            intervals_out.append(iv)
+        if any(intervals_out):
+            rna.var["interval"] = intervals_out
+    return rna
+
+
+def load_multiome_input(
+    data: Any,
+    atac: ad.AnnData | str | Path | None = None,
+    *,
+    rna_mod_key: str | None = None,
+    atac_mod_key: str | None = None,
+    rna_counts_layer: str | None = None,
+    atac_counts_layer: str | None = None,
+    gene_id_col: str | None = None,
+    gene_annotation_path: str | Path | None = None,
+    sample_key: str | None = None,
+    cell_type_key: str | None = "cell_type",
+) -> tuple[ad.AnnData, ad.AnnData]:
+    """Load and align paired RNA + ATAC from either a MuData/muon object or two AnnData objects.
+
+    Supported input formats:
+      1. **MuData / muon:** An in-memory `mudata.MuData` object OR a path to an `.h5mu` file
+         (pass as `data`, leave `atac=None`).
+      2. **Two AnnData objects linked by `.obs_names`:** Either `(rna, atac)` passed as two
+         arguments (`AnnData` objects or `.h5ad` file paths) OR as a 2-tuple `(rna, atac)` in
+         `data`.
+
+    Automatically intersects `.obs_names`, propagates shared `sample_key` / `cell_type_key`
+    metadata onto both modalities, extracts specified raw count layers, ensures GRCh38 peak
+    coordinates on `atac.var`, and populates `rna.var['interval']` when available.
+    """
+    mdata_obj: Any = None
+    resolved_rna_key: str | None = None
+    resolved_atac_key: str | None = None
+
+    if atac is None and isinstance(data, tuple) and len(data) == 2:
+        data, atac = data[0], data[1]
+
+    # Case 1: Path to .h5mu file.
+    if atac is None and isinstance(data, (str, Path)):
+        path = Path(data)
+        if path.suffix.lower() == ".h5mu":
+            try:
+                mudata = importlib.import_module("mudata")
+            except ImportError as exc:
+                raise ImportError(
+                    "Reading .h5mu files requires `mudata`. Install with `uv sync --extra integration`."
+                ) from exc
+            mdata_obj = mudata.read_h5mu(path)
+        else:
+            raise ValueError(
+                f"Single path input {path} must be an `.h5mu` file; for `.h5ad`, pass both "
+                "`rna` and `atac` paths."
+            )
+    elif atac is None and hasattr(data, "mod"):
+        # Case 1B: In-memory MuData / muon object.
+        mdata_obj = data
+
+    if mdata_obj is not None:
+        resolved_rna_key = _resolve_mudata_mod_key(
+            mdata_obj.mod, rna_mod_key, _RNA_MOD_CANDIDATES, "RNA"
+        )
+        resolved_atac_key = _resolve_mudata_mod_key(
+            mdata_obj.mod, atac_mod_key, _ATAC_MOD_CANDIDATES, "ATAC"
+        )
+        rna_raw: ad.AnnData = mdata_obj.mod[resolved_rna_key]
+        atac_raw: ad.AnnData = mdata_obj.mod[resolved_atac_key]
+    else:
+        # Case 2: Two AnnData objects or .h5ad file paths linked via `.obs_names`.
+        if atac is None:
+            raise ValueError(
+                "Pass either a MuData/.h5mu object in `data`, or both `rna` (`data`) and `atac` "
+                "(AnnData objects or `.h5ad` paths)."
+            )
+        rna_raw = ad.read_h5ad(data) if isinstance(data, (str, Path)) else data
+        atac_raw = ad.read_h5ad(atac) if isinstance(atac, (str, Path)) else atac
+        if not isinstance(rna_raw, ad.AnnData) or not isinstance(atac_raw, ad.AnnData):
+            raise TypeError(
+                "Expected AnnData objects (or paths to .h5ad files) for `rna` and `atac`."
+            )
+
+    common_cells = rna_raw.obs_names.intersection(atac_raw.obs_names)
+    if len(common_cells) < 10:
+        raise ValueError(
+            f"Need at least 10 shared cell barcodes across RNA and ATAC `.obs_names`, "
+            f"found {len(common_cells)}."
+        )
+    rna_out = rna_raw[common_cells].copy()
+    atac_out = atac_raw[common_cells].copy()
+
+    # Copy requested raw count layers into `.X` on the aligned copies.
+    if rna_counts_layer is not None:
+        if rna_counts_layer not in rna_out.layers:
+            raise KeyError(
+                f"Layer {rna_counts_layer!r} not found in RNA `.layers` "
+                f"(available: {list(rna_out.layers.keys())})."
+            )
+        rna_out.X = as_csr_matrix(rna_out.layers[rna_counts_layer], copy=True)
+    if atac_counts_layer is not None:
+        if atac_counts_layer not in atac_out.layers:
+            raise KeyError(
+                f"Layer {atac_counts_layer!r} not found in ATAC `.layers` "
+                f"(available: {list(atac_out.layers.keys())})."
+            )
+        atac_out.X = as_csr_matrix(atac_out.layers[atac_counts_layer], copy=True)
+
+    # Propagate sample_key & cell_type_key from MuData.obs or across modalities.
+    if mdata_obj is not None and resolved_rna_key is not None and resolved_atac_key is not None:
+        for col in (sample_key, cell_type_key):
+            _propagate_mudata_obs_column(
+                mdata_obj, rna_out, atac_out, col, resolved_rna_key, resolved_atac_key
+            )
+    else:
+        for col in (sample_key, cell_type_key):
+            if col is None:
+                continue
+            if col in rna_out.obs.columns and col not in atac_out.obs.columns:
+                atac_out.obs[col] = rna_out.obs[col].to_numpy()
+            elif col in atac_out.obs.columns and col not in rna_out.obs.columns:
+                rna_out.obs[col] = atac_out.obs[col].to_numpy()
+
+    atac_out = _ensure_atac_coordinates(atac_out)
+    rna_out = _ensure_rna_gene_intervals(
+        rna_out, gene_id_col=gene_id_col, gene_annotation_path=gene_annotation_path
+    )
+    return rna_out, atac_out
+
+
+def _resolve_sample_target_k(
+    n_cells: int,
+    *,
+    target_k_per_sample: int | None,
+    cells_per_metacell: int,
+    min_k_per_sample: int,
+    max_k_per_sample: int,
+    min_cells_per_metacell: int,
+) -> tuple[int, int]:
+    """Compute safe `(target_k, min_cells_per_metacell)` for one sample of size `n_cells`."""
+    eff_min_cells = min(min_cells_per_metacell, max(2, n_cells // 4))
+    max_feasible_k = max(2, n_cells // max(2, eff_min_cells))
+    if target_k_per_sample is not None:
+        chosen_k = min(target_k_per_sample, max_feasible_k)
+    else:
+        raw_k = int(round(n_cells / max(1, cells_per_metacell)))
+        chosen_k = int(np.clip(raw_k, min_k_per_sample, max_k_per_sample))
+        chosen_k = min(chosen_k, max_feasible_k)
+    return max(2, chosen_k), eff_min_cells
+
+
+def predict_per_sample(
+    rna_adata: ad.AnnData,
+    peaks_df: pd.DataFrame,
+    *,
+    sample_key: str | None = None,
+    gene_id_col: str | None = None,
+    protocol: str | None = None,
+    target_k_per_sample: int | None = None,
+    cells_per_metacell: int = 80,
+    min_k_per_sample: int = 8,
+    max_k_per_sample: int = 30,
+    min_cells_per_metacell: int = 15,
+    sampling: SamplingMethod = "core",
+    weight_method: WeightMethod = "knn_diffusion",
+    top_m: int | None = 4,
+    cache_dir: str | Path | None = None,
+    predictor: BaseATACPredictor | None = None,
+    max_workers: int = 4,
+    dry_run: bool = False,
+    show_progress: bool = False,
+    seed: int = 42,
+) -> PerSamplePredictionResult:
+    """Build metacells and run AG2 / Sequoia predictions independently for every sample.
+
+    Ensures zero cross-sample mixing inside metacells, conditioning sets, or soft-weight graphs.
+    All samples safely share the same content-addressed v3 `cache_dir` without collisions.
+
+    Args:
+        rna_adata: Human scRNA-seq `AnnData` containing one or more samples.
+        peaks_df: Target peaks or ENCODE cCREs `DataFrame` (`chrom`, `start`, `end`).
+        sample_key: Optional `.obs` column identifying samples (`None` treats all cells as one
+            sample).
+        gene_id_col: Optional `.var` column holding Ensembl gene IDs.
+        protocol: Optional SC_ATAC protocol selector.
+        target_k_per_sample: Fixed metacell budget per sample (`None` uses adaptive sizing from
+            `cells_per_metacell` clamped to `[min_k_per_sample, max_k_per_sample]`).
+        cells_per_metacell: Target cells per metacell when `target_k_per_sample=None`.
+        min_k_per_sample: Lower bound on adaptive `K` per sample.
+        max_k_per_sample: Upper bound on adaptive `K` per sample.
+        min_cells_per_metacell: Minimum cells per metacell before kNN cluster merging.
+        sampling: Conditioning cell sampling (`"core"` or `"random"`).
+        weight_method: Soft-membership weight builder (`"knn_diffusion"`, `"gmm"`, `"topk_rbf"`,
+            `"hard"`).
+        top_m: Max metacells contributing soft weight per cell.
+        cache_dir: Optional content-addressed v3 disk cache directory shared across samples.
+        predictor: Optional custom `BaseATACPredictor` (e.g., `MockAlphaGenome2Predictor` or
+            `SequoiaATACPredictor`).
+        max_workers: Parallel worker threads per sample.
+        dry_run: If `True`, build metacells and compute exact API budget without predicting.
+        show_progress: Show tqdm progress bars during prediction.
+        seed: Random seed (offset deterministically per sample).
+
+    Returns:
+        `PerSamplePredictionResult` with concatenated single-cell predicted `AnnData` (in exact
+        `rna_adata.obs_names` order, or `None` when `dry_run=True`) and per-sample budget table.
+    """
+    t0 = time.perf_counter()
+    obs_df = as_dataframe(rna_adata.obs)
+    if sample_key is not None and sample_key in obs_df.columns:
+        sample_series = obs_df[sample_key].astype(str).to_numpy()
+        unique_samples = list(dict.fromkeys(sample_series.tolist()))
+    else:
+        sample_series = np.full(rna_adata.n_obs, "all", dtype=object)
+        unique_samples = ["all"]
+
+    budget_rows: list[dict[str, Any]] = []
+    pred_chunks: list[ad.AnnData] = []
+    total_calls_planned = 0
+    total_calls_made = 0
+    total_cache_hits = 0
+
+    for s_idx, sample_name in enumerate(unique_samples):
+        cell_idx = np.flatnonzero(sample_series == sample_name)
+        sub_rna = rna_adata[cell_idx].copy()
+        n_s = sub_rna.n_obs
+        k_s, eff_min_cells = _resolve_sample_target_k(
+            n_s,
+            target_k_per_sample=target_k_per_sample,
+            cells_per_metacell=cells_per_metacell,
+            min_k_per_sample=min_k_per_sample,
+            max_k_per_sample=max_k_per_sample,
+            min_cells_per_metacell=min_cells_per_metacell,
+        )
+
+        model = RNA2ATAC(
+            sub_rna,
+            peaks=peaks_df,
+            gene_id_col=gene_id_col,
+            protocol=protocol,
+            cache_dir=cache_dir,
+            predictor=predictor,
+            n_pcs=min(30, max(2, n_s - 2)),
+            n_neighbors=min(15, max(2, n_s - 1)),
+            seed=seed + s_idx,
+        )
+        model.build_metacells(
+            target_k=k_s,
+            min_cells_per_metacell=eff_min_cells,
+            sampling=sampling,
+            weight_method=weight_method,
+            top_m=top_m,
+        )
+        if predictor is None or predictor.requires_windows:
+            model.pack_windows()
+
+        budget = model.budget_summary()
+        n_mc = int(budget["n_metacells"])
+        n_win = int(budget.get("n_windows", 0))
+        planned_calls = int(budget.get("total_api_calls", 0))
+        total_calls_planned += planned_calls
+
+        calls_made_s = 0
+        cache_hits_s = 0
+        if not dry_run:
+            pred_s = model.predict(max_workers=max_workers, show_progress=show_progress)
+            assert model.metacell_predictions is not None
+            calls_made_s = int(model.metacell_predictions.api_calls_made)
+            cache_hits_s = int(model.metacell_predictions.cache_hits)
+            total_calls_made += calls_made_s
+            total_cache_hits += cache_hits_s
+
+            # Prefix metacell IDs with sample name so IDs are unique across samples.
+            if "metacell_id" in pred_s.obs.columns:
+                pred_s.obs["metacell_id"] = [
+                    f"{sample_name}__{mc}" for mc in pred_s.obs["metacell_id"].astype(str)
+                ]
+            if sample_key is not None and sample_key not in pred_s.obs.columns:
+                pred_s.obs[sample_key] = sample_name
+            pred_chunks.append(pred_s)
+
+        budget_rows.append(
+            {
+                "sample": sample_name,
+                "n_rna_cells": int(n_s),
+                "target_k": int(k_s),
+                "actual_k": n_mc,
+                "n_peaks": int(len(peaks_df)),
+                "n_windows": n_win,
+                "planned_api_calls": planned_calls,
+                "api_calls_made": calls_made_s,
+                "cache_hits": cache_hits_s,
+            }
+        )
+
+    budget_df = pd.DataFrame(budget_rows)
+    if dry_run:
+        return PerSamplePredictionResult(
+            pred_atac=None,
+            budget_table=budget_df,
+            total_api_calls=total_calls_planned,
+            api_calls_made=0,
+            cache_hits=0,
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+    if len(pred_chunks) == 1:
+        combined = pred_chunks[0]
+    else:
+        ref_var = as_dataframe(pred_chunks[0].var).copy()
+        combined = ad.concat(pred_chunks, axis=0, join="inner", merge="same")
+        combined.var = ref_var.loc[combined.var_names].copy()
+
+    # Restore exact cell ordering of `rna_adata`.
+    combined = combined[rna_adata.obs_names].copy()
+    return PerSamplePredictionResult(
+        pred_atac=combined,
+        budget_table=budget_df,
+        total_api_calls=total_calls_planned,
+        api_calls_made=total_calls_made,
+        cache_hits=total_cache_hits,
+        elapsed_s=time.perf_counter() - t0,
+    )
+
+
+def _select_target_features_from_atac(
+    atac_half: ad.AnnData,
+    *,
+    ccres_df: pd.DataFrame | None,
+    config: BenchmarkConfig,
+    seed: int,
+) -> tuple[ad.AnnData, pd.DataFrame]:
+    """Map Half B ATAC to ENCODE cCREs (or keep native peaks) and select DA target windows."""
+    if config.use_encode_ccres:
+        active_ccres = (
+            ccres_df
+            if ccres_df is not None
+            else load_encode_ccres(
+                version=config.encode_ccre_version,
+                data_dir=config.encode_ccre_dir,
+            )
+        )
+        atac_mapped = map_atac_to_ccres(
+            atac_half, active_ccres, min_overlap_bp=config.min_overlap_bp
+        )
+        selected_df = select_da_ccre_windows(
+            atac_mapped,
+            lsi_source_atac=atac_half,
+            ccre_classes=config.ccre_classes,
+            max_windows=config.max_windows,
+            max_ccres_per_window=config.max_ccres_per_window,
+            min_ccres_per_window=min(config.min_ccres_per_window, max(5, atac_mapped.n_vars // 4)),
+            seed=seed,
+        )
+        return atac_mapped, selected_df
+
+    selected_df = select_da_ccre_windows(
+        atac_half,
+        lsi_source_atac=atac_half,
+        ccre_classes=(),
+        max_windows=config.max_windows,
+        max_ccres_per_window=config.max_ccres_per_window,
+        min_ccres_per_window=min(config.min_ccres_per_window, max(5, atac_half.n_vars // 4)),
+        seed=seed,
+    )
+    return atac_half, selected_df
+
+
+def _aggregate_setup1_tables(per_sample_df: pd.DataFrame) -> pd.DataFrame:
+    """Compute mean and std across samples for every method in Setup 1."""
+    numeric_cols = [c for c in per_sample_df.columns if c not in {"sample", "method", "strategy"}]
+    rows: list[dict[str, Any]] = []
+    method_order = list(dict.fromkeys(per_sample_df["method"].tolist()))
+    for method in method_order:
+        sub = per_sample_df[per_sample_df["method"] == method]
+        row: dict[str, Any] = {
+            "method": method,
+            "strategy": str(sub["strategy"].iloc[0]),
+            "n_samples": int(len(sub)),
+        }
+        for col in numeric_cols:
+            vals = pd.to_numeric(sub[col], errors="coerce").dropna()
+            row[f"{col}_mean"] = float(vals.mean()) if len(vals) > 0 else float("nan")
+            row[f"{col}_std"] = float(vals.std(ddof=1)) if len(vals) > 1 else 0.0
+        rows.append(row)
+    return pd.DataFrame(rows).set_index("method")
+
+
+def _slice_disjoint_split(
+    split: DisjointMultiomeSplit,
+    sample_key: str,
+    sample_name: str,
+) -> DisjointMultiomeSplit:
+    """Extract a single-sample `DisjointMultiomeSplit` from a multi-sample split."""
+    rna_mask = as_dataframe(split.rna_half.obs)[sample_key].astype(str).to_numpy() == sample_name
+    atac_mask = as_dataframe(split.atac_half.obs)[sample_key].astype(str).to_numpy() == sample_name
+    return DisjointMultiomeSplit(
+        rna_half=split.rna_half[rna_mask].copy(),
+        atac_half=split.atac_half[atac_mask].copy(),
+        rna_half_heldout_atac=split.rna_half_heldout_atac[rna_mask].copy(),
+        atac_half_heldout_rna=split.atac_half_heldout_rna[atac_mask].copy(),
+    )
+
+
+def run_multiome_benchmark(
+    data: Any,
+    atac: ad.AnnData | str | Path | None = None,
+    *,
+    config: BenchmarkConfig | None = None,
+    predictor: BaseATACPredictor | None = None,
+    ccres_df: pd.DataFrame | None = None,
+) -> MultiomeBenchmarkResult:
+    """Run the generic single- or multi-sample disjoint 50/50 RNA-ATAC integration benchmark.
+
+    Accepts either:
+      1. A single `MuData` / `muon` object (in-memory or `.h5mu` path) passed as `data`, OR
+      2. Two `AnnData` objects (in-memory or `.h5ad` paths) linked via `.obs_names`.
+
+    When `config.sample_key` contains `>= 2` samples:
+      - Metacell construction and AG2/Sequoia prediction run **strictly per sample**.
+      - **Setup 1 (`"per_sample"`):** Benchmarks every sample independently and reports both
+        per-sample metrics and cross-sample mean +/- std summaries.
+      - **Setup 2 (`"all_independent"`):** Treats all `S` RNA halves and all `S` ATAC halves as
+        `2S` independent batches, denoising each ATAC sample strictly within itself and running
+        batch-aware Harmony (`2S` batches), GLUE (`use_batch`), and multi-batch scIB evaluation.
+
+    Args:
+        data: `MuData` object, `.h5mu` path, `(rna, atac)` tuple, or RNA `AnnData`/`.h5ad` path.
+        atac: Optional ATAC `AnnData` or `.h5ad` path when `data` is RNA.
+        config: Optional `BenchmarkConfig` controlling setups, window selection, metacells,
+            denoising, integration methods, caching, and output saving.
+        predictor: Optional custom `BaseATACPredictor` (e.g., `MockAlphaGenome2Predictor` or
+            `SequoiaATACPredictor`). Defaults to live `AlphaGenome2Predictor`.
+        ccres_df: Optional preloaded ENCODE cCRE DataFrame (avoids disk/network reload).
+
+    Returns:
+        `MultiomeBenchmarkResult` holding Setup 1, Setup 2, budget, and optional open-cCRE tables.
+    """
+    t_total = time.perf_counter()
+    cfg = config if config is not None else BenchmarkConfig()
+
+    rna_full, atac_full = load_multiome_input(
+        data,
+        atac,
+        rna_mod_key=cfg.rna_mod_key,
+        atac_mod_key=cfg.atac_mod_key,
+        rna_counts_layer=cfg.rna_counts_layer,
+        atac_counts_layer=cfg.atac_counts_layer,
+        gene_id_col=cfg.gene_id_col,
+        gene_annotation_path=cfg.gene_annotation_path,
+        sample_key=cfg.sample_key,
+        cell_type_key=cfg.cell_type_key,
+    )
+
+    obs_df = as_dataframe(rna_full.obs)
+    active_sample_key: str | None = None
+    if cfg.sample_key is not None:
+        if cfg.sample_key not in obs_df.columns:
+            raise KeyError(
+                f"`sample_key={cfg.sample_key!r}` not found in `.obs` "
+                f"(available: {list(obs_df.columns)})."
+            )
+        sample_names = list(dict.fromkeys(obs_df[cfg.sample_key].astype(str).tolist()))
+        if len(sample_names) >= 2:
+            active_sample_key = cfg.sample_key
+    else:
+        sample_names = ["all"]
+
+    # Stratified 50/50 split per sample so Setup 1 and Setup 2 share identical cell partitions.
+    split_all = split_multiome_disjoint(
+        rna_full,
+        atac_full,
+        atac_fraction=cfg.atac_fraction,
+        stratify_key=cfg.cell_type_key,
+        sample_key=active_sample_key,
+        seed=cfg.seed,
+    )
+
+    run_setup1 = "per_sample" in cfg.setups
+    run_setup2 = ("all_independent" in cfg.setups) and (active_sample_key is not None)
+
+    budget_frames: list[pd.DataFrame] = []
+    shared_atac_mapped: ad.AnnData | None = None
+    shared_peaks_df: pd.DataFrame | None = None
+    shared_pred_res: PerSamplePredictionResult | None = None
+
+    need_shared = (
+        run_setup2 or cfg.window_selection_mode == "shared_atac" or active_sample_key is None
+    )
+    if need_shared:
+        shared_atac_mapped, shared_peaks_df = _select_target_features_from_atac(
+            split_all.atac_half,
+            ccres_df=ccres_df,
+            config=cfg,
+            seed=cfg.seed,
+        )
+        shared_pred_res = predict_per_sample(
+            split_all.rna_half,
+            shared_peaks_df,
+            sample_key=active_sample_key,
+            gene_id_col=cfg.gene_id_col,
+            protocol=cfg.protocol,
+            target_k_per_sample=cfg.target_k_per_sample,
+            cells_per_metacell=cfg.cells_per_metacell,
+            min_k_per_sample=cfg.min_k_per_sample,
+            max_k_per_sample=cfg.max_k_per_sample,
+            min_cells_per_metacell=cfg.min_cells_per_metacell,
+            sampling=cfg.sampling,
+            weight_method=cfg.weight_method,
+            top_m=cfg.top_m,
+            cache_dir=cfg.cache_dir,
+            predictor=predictor,
+            max_workers=cfg.max_workers,
+            dry_run=cfg.dry_run,
+            seed=cfg.seed,
+        )
+        b_shared = shared_pred_res.budget_table.copy()
+        b_shared.insert(0, "scope", "shared_windows")
+        budget_frames.append(b_shared)
+
+    # Optional per-sample window selection for Setup 1 when explicitly requested.
+    per_sample_setup1_inputs: dict[str, tuple[DisjointMultiomeSplit, ad.AnnData, ad.AnnData]] = {}
+    if (
+        run_setup1
+        and active_sample_key is not None
+        and cfg.window_selection_mode == "per_sample_for_setup1"
+    ):
+        for s_idx, s_name in enumerate(sample_names):
+            split_s = _slice_disjoint_split(split_all, active_sample_key, s_name)
+            mapped_s, peaks_s = _select_target_features_from_atac(
+                split_s.atac_half,
+                ccres_df=ccres_df,
+                config=cfg,
+                seed=cfg.seed + s_idx,
+            )
+            pred_s_res = predict_per_sample(
+                split_s.rna_half,
+                peaks_s,
+                sample_key=None,
+                gene_id_col=cfg.gene_id_col,
+                protocol=cfg.protocol,
+                target_k_per_sample=cfg.target_k_per_sample,
+                cells_per_metacell=cfg.cells_per_metacell,
+                min_k_per_sample=cfg.min_k_per_sample,
+                max_k_per_sample=cfg.max_k_per_sample,
+                min_cells_per_metacell=cfg.min_cells_per_metacell,
+                sampling=cfg.sampling,
+                weight_method=cfg.weight_method,
+                top_m=cfg.top_m,
+                cache_dir=cfg.cache_dir,
+                predictor=predictor,
+                max_workers=cfg.max_workers,
+                dry_run=cfg.dry_run,
+                seed=cfg.seed + s_idx,
+            )
+            b_s = pred_s_res.budget_table.copy()
+            b_s["sample"] = s_name
+            b_s.insert(0, "scope", "setup1_per_sample_windows")
+            budget_frames.append(b_s)
+            if not cfg.dry_run and pred_s_res.pred_atac is not None:
+                selected_ids = peaks_s["peak_id"].tolist()
+                per_sample_setup1_inputs[s_name] = (
+                    split_s,
+                    pred_s_res.pred_atac,
+                    mapped_s[:, selected_ids].copy(),
+                )
+
+    budget_table = pd.concat(budget_frames, ignore_index=True) if budget_frames else pd.DataFrame()
+
+    if cfg.dry_run:
+        return MultiomeBenchmarkResult(
+            config=cfg,
+            samples=sample_names,
+            budget_table=budget_table,
+            metadata={
+                "dry_run": True,
+                "n_cells_total": int(rna_full.n_obs),
+                "n_rna_half": int(split_all.rna_half.n_obs),
+                "n_atac_half": int(split_all.atac_half.n_obs),
+                "n_samples": int(len(sample_names)),
+                "planned_api_calls_total": int(budget_table["planned_api_calls"].sum())
+                if "planned_api_calls" in budget_table.columns
+                else 0,
+            },
+        )
+
+    # =========================================================================
+    # SETUP 1: Benchmark every sample separately
+    # =========================================================================
+    setup1_per_sample: pd.DataFrame | None = None
+    setup1_summary: pd.DataFrame | None = None
+    setup1_results: dict[str, dict[str, DisjointIntegrationResult]] = {}
+    setup1_raw_per_sample: pd.DataFrame | None = None
+    setup1_raw_summary: pd.DataFrame | None = None
+
+    if run_setup1:
+        s1_rows: list[pd.DataFrame] = []
+        s1_raw_rows: list[pd.DataFrame] = []
+
+        for s_idx, s_name in enumerate(sample_names):
+            if s_name in per_sample_setup1_inputs:
+                split_s, pred_s, atac_ccre_raw_s = per_sample_setup1_inputs[s_name]
+            else:
+                assert (
+                    shared_pred_res is not None
+                    and shared_pred_res.pred_atac is not None
+                    and shared_atac_mapped is not None
+                    and shared_peaks_df is not None
+                )
+                selected_ids = shared_peaks_df["peak_id"].tolist()
+                if active_sample_key is not None:
+                    split_s = _slice_disjoint_split(split_all, active_sample_key, s_name)
+                    pred_s = shared_pred_res.pred_atac[split_s.rna_half.obs_names].copy()
+                    atac_ccre_raw_s = shared_atac_mapped[
+                        split_s.atac_half.obs_names, selected_ids
+                    ].copy()
+                else:
+                    split_s = split_all
+                    pred_s = shared_pred_res.pred_atac
+                    atac_ccre_raw_s = shared_atac_mapped[:, selected_ids].copy()
+
+            if cfg.denoise_atac:
+                atac_ccre_target_s = denoise_atac_wknn(
+                    atac_ccre_raw_s,
+                    lsi_source_atac=split_s.atac_half,
+                    k=min(cfg.denoise_k, max(3, split_s.atac_half.n_obs - 1)),
+                    n_steps=cfg.denoise_steps,
+                    kernel=cfg.denoise_kernel,
+                    library_norm=True,
+                    seed=cfg.seed + s_idx,
+                )
+            else:
+                atac_ccre_target_s = atac_ccre_raw_s
+
+            df_s, res_s = run_disjoint_vertical_benchmark(
+                split_s,
+                pred_s,
+                atac_ccre_target_s,
+                cell_type_key=cfg.cell_type_key,
+                sample_key=None,
+                n_components=cfg.n_components,
+                harmony_theta=cfg.harmony_theta,
+                denoise_gene_activity=cfg.denoise_atac,
+                include_snapatac2=cfg.include_snapatac2,
+                include_ot=cfg.include_ot,
+                include_glue=cfg.include_glue,
+                glue_max_epochs=cfg.glue_max_epochs,
+                seed=cfg.seed + s_idx,
+            )
+            setup1_results[s_name] = res_s
+            df_s_out = df_s.reset_index()
+            df_s_out.insert(0, "sample", s_name)
+            s1_rows.append(df_s_out)
+
+            if cfg.include_raw_atac and cfg.denoise_atac:
+                df_raw_s, _ = run_disjoint_vertical_benchmark(
+                    split_s,
+                    pred_s,
+                    atac_ccre_raw_s,
+                    cell_type_key=cfg.cell_type_key,
+                    sample_key=None,
+                    n_components=cfg.n_components,
+                    harmony_theta=cfg.harmony_theta,
+                    denoise_gene_activity=False,
+                    include_snapatac2=cfg.include_snapatac2,
+                    include_ot=cfg.include_ot,
+                    include_glue=False,
+                    seed=cfg.seed + s_idx,
+                )
+                df_raw_out = df_raw_s.reset_index()
+                df_raw_out.insert(0, "sample", s_name)
+                s1_raw_rows.append(df_raw_out)
+
+        setup1_per_sample = pd.concat(s1_rows, ignore_index=True)
+        setup1_summary = _aggregate_setup1_tables(setup1_per_sample)
+        if s1_raw_rows:
+            setup1_raw_per_sample = pd.concat(s1_raw_rows, ignore_index=True)
+            setup1_raw_summary = _aggregate_setup1_tables(setup1_raw_per_sample)
+
+    # =========================================================================
+    # SETUP 2: Treat all S RNA halves and all S ATAC halves as 2S independent samples
+    # =========================================================================
+    setup2_summary: pd.DataFrame | None = None
+    setup2_results: dict[str, DisjointIntegrationResult] = {}
+    setup2_raw_summary: pd.DataFrame | None = None
+
+    if run_setup2:
+        assert (
+            active_sample_key is not None
+            and shared_pred_res is not None
+            and shared_pred_res.pred_atac is not None
+            and shared_atac_mapped is not None
+            and shared_peaks_df is not None
+        )
+        selected_ids = shared_peaks_df["peak_id"].tolist()
+        atac_ccre_raw_all = shared_atac_mapped[:, selected_ids].copy()
+
+        # Denoise strictly per ATAC sample (block-diagonal transition matrix -> 0 cross-sample leakage).
+        if cfg.denoise_atac:
+            atac_ccre_target_all = denoise_atac_wknn(
+                atac_ccre_raw_all,
+                lsi_source_atac=split_all.atac_half,
+                batch_key=active_sample_key,
+                k=cfg.denoise_k,
+                n_steps=cfg.denoise_steps,
+                kernel=cfg.denoise_kernel,
+                library_norm=True,
+                seed=cfg.seed,
+            )
+        else:
+            atac_ccre_target_all = atac_ccre_raw_all
+
+        setup2_summary, setup2_results = run_disjoint_vertical_benchmark(
+            split_all,
+            shared_pred_res.pred_atac,
+            atac_ccre_target_all,
+            cell_type_key=cfg.cell_type_key,
+            sample_key=active_sample_key,
+            feature_scaling=cfg.feature_scaling,
+            n_components=cfg.n_components,
+            harmony_theta=cfg.harmony_theta,
+            denoise_gene_activity=cfg.denoise_atac,
+            include_snapatac2=cfg.include_snapatac2,
+            include_ot=cfg.include_ot,
+            include_glue=cfg.include_glue,
+            glue_max_epochs=cfg.glue_max_epochs,
+            seed=cfg.seed,
+        )
+
+        if cfg.include_raw_atac and cfg.denoise_atac:
+            setup2_raw_summary, _ = run_disjoint_vertical_benchmark(
+                split_all,
+                shared_pred_res.pred_atac,
+                atac_ccre_raw_all,
+                cell_type_key=cfg.cell_type_key,
+                sample_key=active_sample_key,
+                feature_scaling=cfg.feature_scaling,
+                n_components=cfg.n_components,
+                harmony_theta=cfg.harmony_theta,
+                denoise_gene_activity=False,
+                include_snapatac2=cfg.include_snapatac2,
+                include_ot=cfg.include_ot,
+                include_glue=False,
+                seed=cfg.seed,
+            )
+
+    # =========================================================================
+    # OPTIONAL TRACK: Unbiased open-vs-closed ENCODE cCRE peak recovery
+    # =========================================================================
+    open_recovery: OpenCCRERecoveryResult | None = None
+    if cfg.run_open_ccre_recovery:
+        all_ccres = (
+            ccres_df
+            if ccres_df is not None
+            else load_encode_ccres(
+                version=cfg.encode_ccre_version,
+                data_dir=cfg.encode_ccre_dir,
+                ccre_classes=None,
+            )
+        )
+        unbiased_df = select_unbiased_ccres(
+            all_ccres,
+            chroms=cfg.open_ccre_chroms,
+            max_windows=cfg.open_ccre_max_windows,
+            seed=cfg.seed,
+        )
+        open_pred = predict_per_sample(
+            rna_full,
+            unbiased_df,
+            sample_key=active_sample_key,
+            gene_id_col=cfg.gene_id_col,
+            protocol=cfg.protocol,
+            target_k_per_sample=cfg.target_k_per_sample,
+            cells_per_metacell=cfg.cells_per_metacell,
+            min_k_per_sample=cfg.min_k_per_sample,
+            max_k_per_sample=cfg.max_k_per_sample,
+            min_cells_per_metacell=cfg.min_cells_per_metacell,
+            sampling=cfg.sampling,
+            weight_method=cfg.weight_method,
+            top_m=cfg.top_m,
+            cache_dir=cfg.cache_dir,
+            predictor=predictor,
+            max_workers=cfg.max_workers,
+            dry_run=False,
+            seed=cfg.seed,
+        )
+        assert open_pred.pred_atac is not None
+        open_recovery = evaluate_open_ccre_recovery(
+            open_pred.pred_atac,
+            atac_full,
+            min_overlap_bp=cfg.min_overlap_bp,
+            cell_type_key=cfg.cell_type_key or "cell_type",
+        )
+
+    result = MultiomeBenchmarkResult(
+        config=cfg,
+        samples=sample_names,
+        budget_table=budget_table,
+        setup1_per_sample=setup1_per_sample,
+        setup1_summary=setup1_summary,
+        setup1_results=setup1_results,
+        setup1_raw_per_sample=setup1_raw_per_sample,
+        setup1_raw_summary=setup1_raw_summary,
+        setup2_summary=setup2_summary,
+        setup2_results=setup2_results,
+        setup2_raw_summary=setup2_raw_summary,
+        open_ccre_recovery=open_recovery,
+        metadata={
+            "dry_run": False,
+            "n_cells_total": int(rna_full.n_obs),
+            "n_rna_half": int(split_all.rna_half.n_obs),
+            "n_atac_half": int(split_all.atac_half.n_obs),
+            "n_samples": int(len(sample_names)),
+            "multi_sample": active_sample_key is not None,
+            "n_target_features": int(len(shared_peaks_df)) if shared_peaks_df is not None else 0,
+            "total_api_calls_made": int(budget_table["api_calls_made"].sum())
+            if "api_calls_made" in budget_table.columns
+            else 0,
+            "total_cache_hits": int(budget_table["cache_hits"].sum())
+            if "cache_hits" in budget_table.columns
+            else 0,
+            "elapsed_total_s": round(time.perf_counter() - t_total, 2),
+        },
+    )
+
+    if cfg.output_dir is not None:
+        result.save(cfg.output_dir)
+
+    return result

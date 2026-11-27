@@ -9,6 +9,7 @@ import anndata as ad
 
 from rna2atac.ag2_client import BaseATACPredictor, MockAlphaGenome2Predictor
 from rna2atac.api import RNA2ATAC
+from rna2atac.benchmark_suite import BenchmarkConfig, BenchmarkSetup, run_multiome_benchmark
 from rna2atac.mock_data import generate_mock_multiome
 from rna2atac.sequoia_client import MockSequoiaATACPredictor
 
@@ -126,6 +127,127 @@ def _cmd_predict(args: argparse.Namespace) -> None:
     print(f"Saved predicted single-cell ATAC AnnData to {out_path}")
 
 
+def _cmd_benchmark(args: argparse.Namespace) -> None:
+    if args.h5mu and (args.rna_h5ad or args.atac_h5ad):
+        raise SystemExit("Error: pass either --h5mu OR (--rna-h5ad and --atac-h5ad), not both.")
+    if not args.h5mu and not (args.rna_h5ad and args.atac_h5ad):
+        raise SystemExit("Error: provide either --h5mu OR both --rna-h5ad and --atac-h5ad.")
+
+    setups: tuple[BenchmarkSetup, ...]
+    if args.setups == "both":
+        setups = ("per_sample", "all_independent")
+    elif args.setups == "per_sample":
+        setups = ("per_sample",)
+    else:
+        setups = ("all_independent",)
+
+    ccre_classes = tuple(c.strip() for c in args.ccre_classes.split(",") if c.strip())
+    open_chroms = tuple(c.strip() for c in args.open_ccre_chroms.split(",") if c.strip())
+
+    cfg = BenchmarkConfig(
+        sample_key=args.sample_key,
+        cell_type_key=args.cell_type_key if args.cell_type_key != "none" else None,
+        rna_mod_key=args.rna_mod_key,
+        atac_mod_key=args.atac_mod_key,
+        rna_counts_layer=args.rna_counts_layer,
+        atac_counts_layer=args.atac_counts_layer,
+        gene_id_col=args.gene_id_col,
+        gene_annotation_path=args.gene_annotation,
+        setups=setups,
+        atac_fraction=args.atac_fraction,
+        window_selection_mode=args.window_selection,
+        use_encode_ccres=not args.no_encode_ccres,
+        encode_ccre_dir=args.encode_ccre_dir,
+        ccre_classes=ccre_classes,
+        max_windows=args.max_windows,
+        max_ccres_per_window=args.max_ccres_per_window,
+        target_k_per_sample=args.target_k_per_sample,
+        cells_per_metacell=args.cells_per_metacell,
+        min_k_per_sample=args.min_k_per_sample,
+        max_k_per_sample=args.max_k_per_sample,
+        min_cells_per_metacell=args.min_cells_per_metacell,
+        sampling=args.sampling,
+        weight_method=args.weight_method,
+        top_m=args.top_m,
+        protocol=args.protocol,
+        denoise_atac=not args.no_denoise,
+        include_raw_atac=args.include_raw_atac,
+        feature_scaling=args.feature_scaling,
+        n_components=args.n_components,
+        harmony_theta=args.harmony_theta,
+        include_snapatac2=not args.no_snapatac2,
+        include_ot=not args.no_ot,
+        include_glue=args.include_glue,
+        glue_max_epochs=args.glue_max_epochs,
+        run_open_ccre_recovery=args.run_open_ccre,
+        open_ccre_chroms=open_chroms,
+        open_ccre_max_windows=args.open_ccre_max_windows,
+        cache_dir=args.cache_dir,
+        output_dir=args.output_dir,
+        max_workers=args.max_workers,
+        dry_run=args.dry_run,
+        seed=args.seed,
+    )
+
+    if args.h5mu:
+        report = run_multiome_benchmark(args.h5mu, config=cfg)
+    else:
+        report = run_multiome_benchmark(args.rna_h5ad, args.atac_h5ad, config=cfg)
+
+    print("\n=== Per-Sample Metacell & API Budget Summary ===")
+    print(report.budget_table.to_string(index=False))
+    if args.dry_run:
+        print(
+            f"\nDry run complete. Planned total AG2 API calls: "
+            f"{report.metadata.get('planned_api_calls_total', 0)}"
+        )
+        return
+
+    if report.setup1_summary is not None:
+        print(
+            "\n=== Setup 1: Per-Sample Disjoint 50/50 Integration (Mean +/- Std across Samples) ==="
+        )
+        cols1 = [
+            c
+            for c in [
+                "strategy",
+                "n_samples",
+                "lt_f1_rna2atac_mean",
+                "lt_f1_atac2rna_mean",
+                "bio_score_mean",
+                "mixing_score_mean",
+                "scib_overall_mean",
+                "scib_overall_std",
+            ]
+            if c in report.setup1_summary.columns
+        ]
+        print(report.setup1_summary[cols1].to_string(float_format=lambda v: f"{v:.4f}"))
+
+    if report.setup2_summary is not None:
+        print("\n=== Setup 2: All RNA & ATAC Samples Treated as Independent Batches ===")
+        cols2 = [
+            c
+            for c in [
+                "strategy",
+                "lt_f1_rna2atac",
+                "lt_f1_atac2rna",
+                "ilisi_norm",
+                "ilisi_batch_norm",
+                "asw_batch",
+                "bio_score",
+                "mixing_score",
+                "batch_mixing_score",
+                "scib_overall",
+                "scib_overall_batch",
+            ]
+            if c in report.setup2_summary.columns
+        ]
+        print(report.setup2_summary[cols2].to_string(float_format=lambda v: f"{v:.4f}"))
+
+    if args.output_dir:
+        print(f"\nSaved full benchmark tables, metadata, and embeddings to {args.output_dir}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rna2atac",
@@ -193,6 +315,86 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pred.add_argument("--seed", type=int, default=42)
     p_pred.set_defaults(func=_cmd_predict)
+
+    p_bench = sub.add_parser(
+        "benchmark",
+        help="Run the generic single- or multi-sample disjoint 50/50 multiome integration benchmark.",
+    )
+    p_bench.add_argument("--h5mu", default=None, help="Path to a MuData/muon .h5mu multiome file.")
+    p_bench.add_argument("--rna-h5ad", default=None, help="Path to scRNA-seq .h5ad file.")
+    p_bench.add_argument("--atac-h5ad", default=None, help="Path to scATAC-seq .h5ad file.")
+    p_bench.add_argument("--rna-mod-key", default=None, help="RNA modality key inside .h5mu.")
+    p_bench.add_argument("--atac-mod-key", default=None, help="ATAC modality key inside .h5mu.")
+    p_bench.add_argument(
+        "--sample-key", default=None, help=".obs column identifying samples/donors."
+    )
+    p_bench.add_argument(
+        "--cell-type-key",
+        default="cell_type",
+        help=".obs column with cell-type labels (pass 'none' for label-free mode).",
+    )
+    p_bench.add_argument("--rna-counts-layer", default=None)
+    p_bench.add_argument("--atac-counts-layer", default=None)
+    p_bench.add_argument("--gene-id-col", default=None)
+    p_bench.add_argument(
+        "--gene-annotation",
+        default=None,
+        help="Optional GTF/GFF/BED/TSV file to populate rna.var['interval'] for GeneActivity/GLUE.",
+    )
+    p_bench.add_argument(
+        "--setups",
+        default="both",
+        choices=["both", "per_sample", "all_independent"],
+        help="Multi-sample benchmark setups to run (default: both).",
+    )
+    p_bench.add_argument(
+        "--window-selection",
+        default="shared_atac",
+        choices=["shared_atac", "per_sample_for_setup1"],
+        help="Reuse pooled Half-B ATAC windows across Setup 1 & 2 ('shared_atac', 50%% fewer calls) "
+        "or select isolated windows per sample in Setup 1.",
+    )
+    p_bench.add_argument("--atac-fraction", type=float, default=0.5)
+    p_bench.add_argument("--no-encode-ccres", action="store_true")
+    p_bench.add_argument("--encode-ccre-dir", default="data/encode_ccres")
+    p_bench.add_argument("--ccre-classes", default="dELS")
+    p_bench.add_argument("--max-windows", type=int, default=6)
+    p_bench.add_argument("--max-ccres-per-window", type=int, default=150)
+    p_bench.add_argument("--target-k-per-sample", type=int, default=None)
+    p_bench.add_argument("--cells-per-metacell", type=int, default=80)
+    p_bench.add_argument("--min-k-per-sample", type=int, default=8)
+    p_bench.add_argument("--max-k-per-sample", type=int, default=30)
+    p_bench.add_argument("--min-cells-per-metacell", type=int, default=15)
+    p_bench.add_argument("--sampling", default="core", choices=["core", "random"])
+    p_bench.add_argument(
+        "--weight-method",
+        default="knn_diffusion",
+        choices=["knn_diffusion", "topk_rbf", "gmm", "hard"],
+    )
+    p_bench.add_argument("--top-m", type=int, default=4)
+    p_bench.add_argument("--protocol", default="10x_scatac")
+    p_bench.add_argument("--no-denoise", action="store_true")
+    p_bench.add_argument("--include-raw-atac", action="store_true")
+    p_bench.add_argument(
+        "--feature-scaling",
+        default="per_modality",
+        choices=["per_modality", "per_batch"],
+    )
+    p_bench.add_argument("--n-components", type=int, default=20)
+    p_bench.add_argument("--harmony-theta", type=float, default=2.0)
+    p_bench.add_argument("--no-snapatac2", action="store_true")
+    p_bench.add_argument("--no-ot", action="store_true")
+    p_bench.add_argument("--include-glue", action="store_true")
+    p_bench.add_argument("--glue-max-epochs", type=int, default=80)
+    p_bench.add_argument("--run-open-ccre", action="store_true")
+    p_bench.add_argument("--open-ccre-chroms", default="chr22")
+    p_bench.add_argument("--open-ccre-max-windows", type=int, default=None)
+    p_bench.add_argument("--cache-dir", default="cache/multiome_benchmark_v3")
+    p_bench.add_argument("--output-dir", default="results/multiome_benchmark")
+    p_bench.add_argument("--max-workers", type=int, default=4)
+    p_bench.add_argument("--dry-run", action="store_true")
+    p_bench.add_argument("--seed", type=int, default=42)
+    p_bench.set_defaults(func=_cmd_benchmark)
 
     return parser
 
