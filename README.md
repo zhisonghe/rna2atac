@@ -220,6 +220,9 @@ report = rna2atac.run_multiome_benchmark("data/my_multiome.h5mu", config=cfg)
 # report = rna2atac.run_multiome_benchmark(rna_adata, atac_adata, config=cfg)
 print(report.setup1_summary)
 print(report.setup2_summary)
+# A self-contained HTML web report (tables, Pareto/Setup1-vs-2 charts, and 3-row UMAP grid)
+# is automatically saved to `results/my_multiome/benchmark_report.html` (or call explicitly):
+# report.generate_html_report("results/my_multiome/custom_report.html")
 ```
 
 ### Bonus: CLI & Standalone Script Usage
@@ -346,7 +349,8 @@ All types below are exported directly from `rna2atac`:
 * `run_disjoint_vertical_benchmark(split, pred_atac_half_a, measured_atac_ccre_half_b, *, cell_type_key="cell_type", sample_key=None, feature_scaling="per_modality", n_components=25, denoise_gene_activity=True, include_snapatac2=True, include_ot=True, include_glue=False, ...) -> tuple[DataFrame, dict[str, DisjointIntegrationResult]]` — compares up to 15 integration pipelines across all 4 strategy families (`1_GeneSpace`, `2_ATACSpace`, `3_Hybrid`, `4_Other` incl. Sinkhorn OT & optional `scglue`, with `2S`-batch Harmony and `use_batch` GLUE when `sample_key` has `>= 2` samples).
 * `load_multiome_input(data, atac=None, *, rna_mod_key=None, atac_mod_key=None, rna_counts_layer=None, atac_counts_layer=None, gene_id_col=None, gene_annotation_path=None, sample_key=None, cell_type_key="cell_type") -> tuple[AnnData, AnnData]` — loads paired RNA+ATAC from either a `MuData`/`.h5mu` object or two `AnnData`/`.h5ad` objects linked via `.obs_names`.
 * `predict_per_sample(rna_adata, peaks_df, *, sample_key=None, target_k_per_sample=None, cells_per_metacell=80, ...) -> PerSamplePredictionResult` — builds metacells and runs AG2/Sequoia predictions strictly per sample with shared collision-proof v3 caching.
-* `run_multiome_benchmark(data, atac=None, *, config=BenchmarkConfig(...), predictor=None, ccres_df=None) -> MultiomeBenchmarkResult` — end-to-end generic single- or multi-sample benchmark running Setup 1 (`per_sample`), Setup 2 (`all_independent`), and optional open-cCRE recovery, saving CSVs, embeddings `.npz`, and `metadata.json`.
+* `run_multiome_benchmark(data, atac=None, *, config=BenchmarkConfig(...), predictor=None, ccres_df=None) -> MultiomeBenchmarkResult` — end-to-end generic single- or multi-sample benchmark running Setup 1 (`per_sample`), Setup 2 (`all_independent`), and optional open-cCRE recovery, automatically saving CSVs, embeddings `.npz`, `metadata.json`, and a self-contained HTML web report (`benchmark_report.html`).
+* `generate_benchmark_html_report(report, output_path, *, title=None, include_umaps=True, max_umap_cells=8000, seed=42) -> Path` — renders a self-contained offline HTML report with KPI cards, Setup 1 & Setup 2 tables, Pareto & Setup 1-vs-2 figures, multi-row joint UMAP grids (Modality / Sample / Cell Type), and optional open-cCRE ROC/PR curves.
 * `evaluate_predictions(pred_atac, true_atac, *, metacell_key="metacell_id", cell_type_key="cell_type", library_norm_true=True) -> dict[str, float]`
 * `evaluate_open_ccre_recovery(pred_atac, measured_atac, *, min_overlap_bp=50, score_agg="max_group", group_key="metacell_id", cell_type_key="cell_type", cell_type_ccre_classes=("dELS",), min_ct_open_frac=0.05, min_ct_fold_change=2.0, min_ct_peaks=10) -> OpenCCRERecoveryResult`
 
@@ -381,6 +385,7 @@ RNA2ATAC4integration/
 │   ├── _matrix.py                         # Shared typed sparse/dense matrix & normalization helpers
 │   ├── api.py                             # Primary notebook-first RNA2ATAC class (AG2 + Sequoia)
 │   ├── benchmark_suite.py                 # Generic single-/multi-sample benchmark API (MuData + AnnData)
+│   ├── report_html.py                     # Self-contained HTML web report generator (Pareto + UMAPs)
 │   ├── prep.py / metacells.py / propagate.py
 │   ├── intervals.py / ag2_client.py       # Window packing + AlphaGenome 2 predictor & mock
 │   ├── sequoia_client.py                  # Sequoia Part 1 accessibility predictor, loader & mock

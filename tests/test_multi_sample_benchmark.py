@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from html.parser import HTMLParser
 from pathlib import Path
 
 import anndata as ad
@@ -247,16 +248,45 @@ def test_multi_sample_setup1_and_setup2_end_to_end_with_mudata(tmp_path: Path) -
     assert float(report.setup2_summary.loc["S3_Hybrid_CCA_SVD_Harmony", "n_batches"]) == 6.0
     assert float(report.setup2_summary.loc["S3_Hybrid_CCA_SVD_Harmony", "lt_acc_rna2atac"]) > 0.70
 
-    # Saved files check.
+    # Saved files check (including auto-generated self-contained HTML web report).
     for fname in (
         "budget_summary.csv",
         "setup1_per_sample.csv",
         "setup1_summary.csv",
         "setup2_all_independent.csv",
         "setup2_embeddings.npz",
+        "benchmark_report.html",
         "metadata.json",
     ):
         assert (out_dir / fname).exists(), f"Missing output file {fname}"
+
+    assert report.html_report_path == out_dir / "benchmark_report.html"
+    html_text = (out_dir / "benchmark_report.html").read_text(encoding="utf-8")
+
+    class _TagValidator(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.imgs = 0
+            self.stack: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag == "img":
+                self.imgs += 1
+            if tag not in {"meta", "br", "hr", "img", "input", "link"}:
+                self.stack.append(tag)
+
+        def handle_endtag(self, tag: str) -> None:
+            if self.stack and self.stack[-1] == tag:
+                self.stack.pop()
+
+    validator = _TagValidator()
+    validator.feed(html_text)
+    assert validator.stack == [], f"Unclosed HTML tags: {validator.stack}"
+    assert validator.imgs == 3, (
+        f"Expected 3 embedded charts (Setup 1, Setup 2, UMAP), got {validator.imgs}"
+    )
+    assert "Setup 1" in html_text and "Setup 2" in html_text
+    assert "data:image/png;base64," in html_text
 
     # 3. Replay on the same cache_dir -> 0 new API calls!
     observed_request_samples.clear()
@@ -297,6 +327,12 @@ def test_per_sample_windows_label_free_and_cli_dry_run(tmp_path: Path) -> None:
     assert report.setup1_summary is not None
     assert "withheld_atac_lsi_cos_mean" in report.setup1_summary.columns
     assert "withheld_rna_pca_cos_mean" in report.setup1_summary.columns
+
+    # Label-free HTML web report generation works cleanly without cell_type labels.
+    lf_html_path = report.generate_html_report(tmp_path / "label_free_report.html")
+    assert lf_html_path.exists()
+    lf_html = lf_html_path.read_text(encoding="utf-8")
+    assert "Withheld ATAC" in lf_html and "data:image/png;base64," in lf_html
 
     # CLI dry-run smoke test with .h5mu input.
     h5mu_path = tmp_path / "cli_multiome.h5mu"

@@ -120,6 +120,9 @@ class BenchmarkConfig:
     open_ccre_max_windows: int | None = None
     cache_dir: str | Path | None = None
     output_dir: str | Path | None = None
+    generate_html_report: bool = True
+    include_umap_in_report: bool = True
+    report_title: str | None = None
     max_workers: int = 4
     dry_run: bool = False
     seed: int = 42
@@ -153,10 +156,43 @@ class MultiomeBenchmarkResult:
     setup2_results: dict[str, DisjointIntegrationResult] = field(default_factory=dict)
     setup2_raw_summary: pd.DataFrame | None = None
     open_ccre_recovery: OpenCCRERecoveryResult | None = None
+    rna_obs_eval: pd.DataFrame | None = None
+    atac_obs_eval: pd.DataFrame | None = None
+    html_report_path: Path | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
-    def save(self, output_dir: str | Path, *, save_embeddings: bool = True) -> Path:
-        """Persist benchmark tables, metadata JSON, and optional joint embeddings to disk."""
+    def generate_html_report(
+        self,
+        output_path: str | Path,
+        *,
+        title: str | None = None,
+        include_umaps: bool | None = None,
+        max_umap_cells: int = 8000,
+        seed: int | None = None,
+    ) -> Path:
+        """Render a self-contained HTML web report with embedded figures and tables."""
+        from rna2atac.report_html import generate_benchmark_html_report
+
+        use_umaps = self.config.include_umap_in_report if include_umaps is None else include_umaps
+        out_path = generate_benchmark_html_report(
+            self,
+            output_path,
+            title=title or self.config.report_title,
+            include_umaps=use_umaps,
+            max_umap_cells=max_umap_cells,
+            seed=self.config.seed if seed is None else seed,
+        )
+        self.html_report_path = out_path
+        return out_path
+
+    def save(
+        self,
+        output_dir: str | Path,
+        *,
+        save_embeddings: bool = True,
+        generate_html: bool | None = None,
+    ) -> Path:
+        """Persist benchmark tables, metadata JSON, optional embeddings, and HTML web report."""
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
 
@@ -188,11 +224,40 @@ class MultiomeBenchmarkResult:
             first_res = next(iter(self.setup2_results.values()))
             emb_payload["rna_cell_names"] = np.asarray(first_res.rna_cell_names, dtype=object)
             emb_payload["atac_cell_names"] = np.asarray(first_res.atac_cell_names, dtype=object)
+            if self.rna_obs_eval is not None and self.atac_obs_eval is not None:
+                for key_name, col_key in (
+                    ("samples", self.config.sample_key),
+                    ("cell_types", self.config.cell_type_key),
+                ):
+                    if (
+                        col_key is not None
+                        and col_key in self.rna_obs_eval.columns
+                        and col_key in self.atac_obs_eval.columns
+                    ):
+                        emb_payload[f"rna_{key_name}"] = (
+                            self.rna_obs_eval.loc[first_res.rna_cell_names, col_key]
+                            .astype(str)
+                            .to_numpy(dtype=object)
+                        )
+                        emb_payload[f"atac_{key_name}"] = (
+                            self.atac_obs_eval.loc[first_res.atac_cell_names, col_key]
+                            .astype(str)
+                            .to_numpy(dtype=object)
+                        )
             np.savez_compressed(out / "setup2_embeddings.npz", **emb_payload)
+
+        should_render_html = (
+            self.config.generate_html_report if generate_html is None else generate_html
+        )
+        if should_render_html and not self.metadata.get("dry_run", False):
+            self.generate_html_report(out / "benchmark_report.html")
 
         meta_out = {
             "samples": self.samples,
             "metadata": self.metadata,
+            "html_report": str(self.html_report_path)
+            if self.html_report_path is not None
+            else None,
             "config": {
                 k: str(v) if isinstance(v, Path) else v for k, v in asdict(self.config).items()
             },
@@ -1208,6 +1273,8 @@ def run_multiome_benchmark(
         setup2_results=setup2_results,
         setup2_raw_summary=setup2_raw_summary,
         open_ccre_recovery=open_recovery,
+        rna_obs_eval=as_dataframe(split_all.rna_half.obs).copy(),
+        atac_obs_eval=as_dataframe(split_all.atac_half.obs).copy(),
         metadata={
             "dry_run": False,
             "n_cells_total": int(rna_full.n_obs),

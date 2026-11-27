@@ -184,6 +184,9 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
         open_ccre_max_windows=args.open_ccre_max_windows,
         cache_dir=args.cache_dir,
         output_dir=args.output_dir,
+        generate_html_report=not args.no_html_report,
+        include_umap_in_report=not args.no_umap,
+        report_title=args.report_title,
         max_workers=args.max_workers,
         dry_run=args.dry_run,
         seed=args.seed,
@@ -244,8 +247,14 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
         ]
         print(report.setup2_summary[cols2].to_string(float_format=lambda v: f"{v:.4f}"))
 
+    if args.html_report and not args.no_html_report:
+        html_path = report.generate_html_report(args.html_report)
+        print(f"\nSaved self-contained HTML web report to {html_path}")
+    elif report.html_report_path is not None:
+        print(f"\nSaved self-contained HTML web report to {report.html_report_path}")
+
     if args.output_dir:
-        print(f"\nSaved full benchmark tables, metadata, and embeddings to {args.output_dir}")
+        print(f"Saved full benchmark tables, metadata, and embeddings to {args.output_dir}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -391,6 +400,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--open-ccre-max-windows", type=int, default=None)
     p_bench.add_argument("--cache-dir", default="cache/multiome_benchmark_v3")
     p_bench.add_argument("--output-dir", default="results/multiome_benchmark")
+    p_bench.add_argument(
+        "--html-report",
+        default=None,
+        help="Optional custom path for the self-contained HTML web report "
+        "(defaults to <output-dir>/benchmark_report.html).",
+    )
+    p_bench.add_argument(
+        "--no-html-report",
+        action="store_true",
+        help="Skip generating the self-contained HTML web report.",
+    )
+    p_bench.add_argument(
+        "--no-umap",
+        action="store_true",
+        help="Skip computing UMAP plots inside the HTML web report.",
+    )
+    p_bench.add_argument("--report-title", default=None, help="Custom HTML web report title.")
     p_bench.add_argument("--max-workers", type=int, default=4)
     p_bench.add_argument("--dry-run", action="store_true")
     p_bench.add_argument("--seed", type=int, default=42)

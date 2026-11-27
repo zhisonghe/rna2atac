@@ -69,6 +69,7 @@ from rna2atac.mock_data import MockMultiomeData, generate_mock_multiome
 from rna2atac.pipeline import PipelineResult, repropagate_with_method, run_rna2atac_pipeline
 from rna2atac.prep import PreparedRNA, prepare_rna_anndata
 from rna2atac.propagate import PropagationScale, propagate_to_single_cells
+from rna2atac.report_html import generate_benchmark_html_report
 from rna2atac.sequoia_client import (
     MockSequoiaAccessibilityModel,
     MockSequoiaATACPredictor,
@@ -129,6 +130,7 @@ __all__ = [
     "evaluate_predictions",
     "extract_peak_one_hot_windows",
     "extract_sequoia_tf_expression",
+    "generate_benchmark_html_report",
     "generate_mock_multiome",
     "load_10x_multiome_pbmc",
     "load_encode_ccres",
