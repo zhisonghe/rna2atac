@@ -98,21 +98,25 @@ The benchmark accepts **two native input formats**:
 | Requirement | Expected Format | Override Flag / Config Option |
 | :--- | :--- | :--- |
 | **Modality keys (`.h5mu` only)** | Auto-detects `rna`/`RNA`/`GEX` and `atac`/`ATAC`/`peaks` inside `mdata.mod`. | `--rna-mod-key`, `--atac-mod-key` |
-| **Raw integer counts** | Non-negative integer UMI / fragment counts in `.X`. | If `.X` is log-normalized, pass `--rna-counts-layer counts` and/or `--atac-counts-layer counts`. |
+| **Raw integer counts (`.X` or `.layers`)** | **Required (not log-normalized):** non-negative integer UMI counts for RNA (whole-number floats accepted; non-integer values raise `ValueError`) and non-negative raw fragment/peak counts for ATAC (non-integer floats emit a `UserWarning`; negative/NaN values raise `ValueError`). | `.X` does **not** need to be raw counts: if `.X` stores log-normalized / TF-IDF values, pass `--rna-counts-layer <layer>` and/or `--atac-counts-layer <layer>` (or `rna_counts_layer` / `atac_counts_layer` in `BenchmarkConfig`, `counts_layer` in `RNA2ATAC`). |
 | **RNA gene IDs (AG2)** | Human Ensembl gene IDs (`ENSG...`, version suffixes stripped automatically) in `rna.var_names`. | If `rna.var_names` are gene symbols, pass `--gene-id-col <ensembl_col>` (e.g. `gene_ids`). |
 | **ATAC peak coordinates** | GRCh38 `chrom`, `start`, `end` columns in `atac.var` **or** coordinate strings (`chr1:1000-1500` / `chr1-1000-1500`) in `atac.var_names` (auto-parsed). | Automatic; non-primary contigs are dropped with a warning. |
 | **RNA gene intervals *(for Strategy 1 GeneActivity & Strategy 4 GLUE)*** | `rna.var["interval"]` (`"chr1:start-end"`) **or** `chrom`/`start`/`end` columns in `rna.var`. | If absent, pass `--gene-annotation genes.gtf` (GTF/GFF/BED/TSV) to map by Ensembl ID or symbol; otherwise Strategy 1 & GLUE are skipped gracefully. |
 | **Sample / donor column *(optional)*** | `.obs` column identifying samples (on `mdata.obs` or either modality's `.obs`). | `--sample-key sample`. Omit for single-sample datasets. |
 | **Cell-type labels *(optional)*** | `.obs` column used **only for post-hoc evaluation** (never exposed during integration). | `--cell-type-key cell_type`. Alongside any provided labels, unbiased **Paired Multiome WNN** clusters (`muon.pp.neighbors` + Leiden; disable with `--no-wnn-clusters`) are computed automatically as an annotation-independent benchmark reference. If the provided column is missing (or `--cell-type-key none`), provided-label metrics are **skipped cleanly with a warning** while label-free metrics and Paired WNN cluster metrics still run. For **single-sample** datasets without labels, pass `--auto-cluster-cell-types` (`--auto-cluster-modality wnn` default) to also use those clusters as primary labels. |
 
+> **Why raw counts (and not log-normalized `.X`)?** AlphaGenome 2 `cell_conditioning`, `scglue`, `GeneActivity`, ATAC TF-IDF LSI, and internal RNA `normalize_total` + `log1p` all operate on raw counts (performing their own normalization internally). Keeping log-normalized matrices in `.X` is completely fine for **both `.h5mu`/`MuData` and paired `.h5ad`/`AnnData`** as long as raw counts are stored in a layer (e.g. `mdata.mod["rna"].layers["counts"]` / `mdata.mod["atac"].layers["counts"]`) and passed via `--rna-counts-layer counts --atac-counts-layer counts` — `load_multiome_input()` copies the specified layers into internal working copies without modifying your input files.
+
 ### Step 3 — Preview Metacell & AG2 API Budget (`--dry-run`, 0 API Calls)
 
 Always run `--dry-run` first to verify input parsing, per-sample metacell counts, and exact AlphaGenome 2 API call budget before sending any remote requests:
 
 ```bash
-# Format (1): Muon / MuData .h5mu file (multi-sample)
+# Format (1): Muon / MuData .h5mu file (multi-sample; omit --*-counts-layer if .X is already raw counts)
 .venv/bin/rna2atac benchmark \
   --h5mu data/my_multiome.h5mu \
+  --rna-counts-layer counts \
+  --atac-counts-layer counts \
   --sample-key sample \
   --cell-type-key cell_type \
   --setups both \
@@ -141,9 +145,12 @@ Always run `--dry-run` first to verify input parsing, per-sample metacell counts
 Remove `--dry-run` and specify `--cache-dir` and `--output-dir`. By default, the self-contained HTML web report is **automatically generated** at `<output-dir>/benchmark_report.html` (or customize the destination with `--html-report`):
 
 ```bash
-# Multi-sample Muon .h5mu -> runs Setup 1 + Setup 2 + GLUE + generates HTML web report
+# Multi-sample Muon .h5mu -> runs Setup 1 + Setup 2 + GLUE + generates HTML web report & slide PNGs
+# (omit --rna-counts-layer / --atac-counts-layer if mdata.mod[...].X already holds raw counts)
 .venv/bin/rna2atac benchmark \
   --h5mu data/my_multiome.h5mu \
+  --rna-counts-layer counts \
+  --atac-counts-layer counts \
   --sample-key sample \
   --cell-type-key cell_type \
   --setups both \
@@ -187,6 +194,8 @@ import rna2atac
 cfg = rna2atac.BenchmarkConfig(
     sample_key="sample",                 # None for single-sample datasets
     cell_type_key="cell_type",           # None for label-free evaluation
+    rna_counts_layer="counts",           # None if mdata.mod["rna"].X already holds raw counts
+    atac_counts_layer="counts",          # None if mdata.mod["atac"].X already holds raw counts
     setups=("per_sample", "all_independent"),
     window_selection_mode="shared_atac",
     max_windows=6,
