@@ -603,100 +603,112 @@ def run_cross_modal_integration_benchmark(
         cell_names=cell_names,
     )
 
-    # --- Branches 3 & 4: Classic ATAC -> RNA Gene Activity baseline ---
-    atac_for_ga = (
-        measured_atac_full[common_cells].copy()
-        if measured_atac_full is not None
-        else measured_atac_ccre[common_cells].copy()
-    )
-    ga_adata = compute_gene_activity(atac_for_ga, rna_sub, length_normalize=True)
-
-    rna_csr = as_csr_matrix(rna_sub.X, dtype=np.float64)
-    ga_csr = as_csr_matrix(ga_adata.X, dtype=np.float64)
-    rna_cell_totals = np.asarray(rna_csr.sum(axis=1)).ravel()
-    ga_cell_totals = np.asarray(ga_csr.sum(axis=1)).ravel()
-
-    rna_cells_expressed = np.asarray((rna_csr > 0).sum(axis=0)).ravel()
-    ga_cells_open = np.asarray((ga_csr > 0).sum(axis=0)).ravel()
-    min_cells_per_gene = max(5, int(0.01 * len(common_cells)))
-    shared_gene_indices = np.flatnonzero(
-        (rna_cells_expressed >= min_cells_per_gene) & (ga_cells_open >= min_cells_per_gene)
-    )
-    if shared_gene_indices.size < 2:
-        shared_gene_indices = np.flatnonzero((rna_cells_expressed > 0) & (ga_cells_open > 0))
-    if shared_gene_indices.size < 2:
-        raise ValueError("Fewer than 2 shared non-zero genes between RNA and GeneActivity.")
-
-    selected_genes = _select_normalized_rna_hvgs(rna_sub, shared_gene_indices, n_top_genes=2000)
-
-    ref_rna_features = _preprocess_shared_matrix(
-        rna_csr[:, selected_genes], library_norm=True, total_counts=rna_cell_totals
-    )
-
-    if denoise_gene_activity and is_denoised and "wknn_transition" in atac_measured.obsp:
-        # Symmetric denoising: apply the exact same ATAC M^t transition matrix to GeneActivity.
-        atac_transition = as_csr_matrix(atac_measured.obsp["wknn_transition"], dtype=np.float64)
-        n_diff_steps = int(atac_measured.uns["wknn_denoise"].get("n_steps", 0))
-        ga_subset_dense = as_dense_float64(ga_csr[:, selected_genes])
-        ga_scales = np.divide(
-            1e4, ga_cell_totals, out=np.zeros_like(ga_cell_totals), where=ga_cell_totals > 0
-        )
-        ga_diffused = diffuse_matrix(
-            atac_transition, ga_subset_dense * ga_scales[:, None], n_steps=n_diff_steps
-        )
-        qry_ga_features = _preprocess_shared_matrix(ga_diffused, library_norm=False)
-    else:
-        qry_ga_features = _preprocess_shared_matrix(
-            ga_csr[:, selected_genes], library_norm=True, total_counts=ga_cell_totals
-        )
-
-    n_rna_dims = max(
-        1, min(n_components, ref_rna_features.shape[0] - 2, ref_rna_features.shape[1] - 1)
-    )
-    svd_rna = TruncatedSVD(n_components=n_rna_dims, random_state=seed)
-    ref_rna_emb = np.asarray(svd_rna.fit_transform(ref_rna_features), dtype=np.float64)
-    rna_loadings = np.asarray(svd_rna.components_, dtype=np.float64)
-    qry_ga_direct = qry_ga_features @ rna_loadings.T
-
-    qry_ga_mnn = _mnn_anchor_align_to_ref(
-        ref_rna_emb, qry_ga_direct, k_mnn=k_mnn, k_anchor=k_anchor
-    )
-
-    # Consistent role convention across all methods: ref = ATAC side, qry = RNA side.
-    res_ga_direct = evaluate_cross_modal_embedding(
-        qry_ga_direct,
-        ref_rna_emb,
-        cell_types=cell_types,
-        method_name="GeneActivity_direct_on_RNA_emb",
-        cell_names=cell_names,
-    )
-    res_ga_mnn = evaluate_cross_modal_embedding(
-        qry_ga_mnn,
-        ref_rna_emb,
-        cell_types=cell_types,
-        method_name="GeneActivity_MNN_on_RNA_emb",
-        cell_names=cell_names,
-    )
-
-    # --- Branch 5: Hybrid Bidirectional Fusion (AG2 cCRE space + GeneActivity gene space) ---
-    clipped_weight = float(np.clip(hybrid_ag2_weight, 0.0, 1.0))
-    ag2_scale = float(np.sqrt(clipped_weight))
-    ga_scale = float(np.sqrt(1.0 - clipped_weight))
-    atac_side_hybrid = np.hstack([ag2_scale * res_ag2_mnn.ref_emb, ga_scale * res_ga_mnn.ref_emb])
-    rna_side_hybrid = np.hstack([ag2_scale * res_ag2_mnn.qry_emb, ga_scale * res_ga_mnn.qry_emb])
-
-    res_hybrid = evaluate_cross_modal_embedding(
-        atac_side_hybrid,
-        rna_side_hybrid,
-        cell_types=cell_types,
-        method_name="Hybrid_AG2_plus_GeneActivity",
-        cell_names=cell_names,
-    )
-
-    results = {
-        res.method_name: res
-        for res in (res_ag2_direct, res_ag2_mnn, res_ga_direct, res_ga_mnn, res_hybrid)
+    results: dict[str, IntegrationResult] = {
+        res_ag2_direct.method_name: res_ag2_direct,
+        res_ag2_mnn.method_name: res_ag2_mnn,
     }
+
+    # --- Branches 3, 4 & 5: Classic ATAC -> RNA Gene Activity & Hybrid Fusion ---
+    has_gene_intervals = "interval" in as_dataframe(rna_sub.var).columns and bool(
+        as_dataframe(rna_sub.var)["interval"].astype(str).str.contains(":").any()
+    )
+    if has_gene_intervals:
+        atac_for_ga = (
+            measured_atac_full[common_cells].copy()
+            if measured_atac_full is not None
+            else measured_atac_ccre[common_cells].copy()
+        )
+        ga_adata = compute_gene_activity(atac_for_ga, rna_sub, length_normalize=True)
+
+        rna_csr = as_csr_matrix(rna_sub.X, dtype=np.float64)
+        ga_csr = as_csr_matrix(ga_adata.X, dtype=np.float64)
+        rna_cell_totals = np.asarray(rna_csr.sum(axis=1)).ravel()
+        ga_cell_totals = np.asarray(ga_csr.sum(axis=1)).ravel()
+
+        rna_cells_expressed = np.asarray((rna_csr > 0).sum(axis=0)).ravel()
+        ga_cells_open = np.asarray((ga_csr > 0).sum(axis=0)).ravel()
+        min_cells_per_gene = max(5, int(0.01 * len(common_cells)))
+        shared_gene_indices = np.flatnonzero(
+            (rna_cells_expressed >= min_cells_per_gene) & (ga_cells_open >= min_cells_per_gene)
+        )
+        if shared_gene_indices.size < 2:
+            shared_gene_indices = np.flatnonzero((rna_cells_expressed > 0) & (ga_cells_open > 0))
+        if shared_gene_indices.size < 2:
+            raise ValueError("Fewer than 2 shared non-zero genes between RNA and GeneActivity.")
+
+        selected_genes = _select_normalized_rna_hvgs(rna_sub, shared_gene_indices, n_top_genes=2000)
+
+        ref_rna_features = _preprocess_shared_matrix(
+            rna_csr[:, selected_genes], library_norm=True, total_counts=rna_cell_totals
+        )
+
+        if denoise_gene_activity and is_denoised and "wknn_transition" in atac_measured.obsp:
+            # Symmetric denoising: apply the exact same ATAC M^t transition matrix to GeneActivity.
+            atac_transition = as_csr_matrix(atac_measured.obsp["wknn_transition"], dtype=np.float64)
+            n_diff_steps = int(atac_measured.uns["wknn_denoise"].get("n_steps", 0))
+            ga_subset_dense = as_dense_float64(ga_csr[:, selected_genes])
+            ga_scales = np.divide(
+                1e4, ga_cell_totals, out=np.zeros_like(ga_cell_totals), where=ga_cell_totals > 0
+            )
+            ga_diffused = diffuse_matrix(
+                atac_transition, ga_subset_dense * ga_scales[:, None], n_steps=n_diff_steps
+            )
+            qry_ga_features = _preprocess_shared_matrix(ga_diffused, library_norm=False)
+        else:
+            qry_ga_features = _preprocess_shared_matrix(
+                ga_csr[:, selected_genes], library_norm=True, total_counts=ga_cell_totals
+            )
+
+        n_rna_dims = max(
+            1, min(n_components, ref_rna_features.shape[0] - 2, ref_rna_features.shape[1] - 1)
+        )
+        svd_rna = TruncatedSVD(n_components=n_rna_dims, random_state=seed)
+        ref_rna_emb = np.asarray(svd_rna.fit_transform(ref_rna_features), dtype=np.float64)
+        rna_loadings = np.asarray(svd_rna.components_, dtype=np.float64)
+        qry_ga_direct = qry_ga_features @ rna_loadings.T
+
+        qry_ga_mnn = _mnn_anchor_align_to_ref(
+            ref_rna_emb, qry_ga_direct, k_mnn=k_mnn, k_anchor=k_anchor
+        )
+
+        # Consistent role convention across all methods: ref = ATAC side, qry = RNA side.
+        res_ga_direct = evaluate_cross_modal_embedding(
+            qry_ga_direct,
+            ref_rna_emb,
+            cell_types=cell_types,
+            method_name="GeneActivity_direct_on_RNA_emb",
+            cell_names=cell_names,
+        )
+        res_ga_mnn = evaluate_cross_modal_embedding(
+            qry_ga_mnn,
+            ref_rna_emb,
+            cell_types=cell_types,
+            method_name="GeneActivity_MNN_on_RNA_emb",
+            cell_names=cell_names,
+        )
+
+        # --- Branch 5: Hybrid Bidirectional Fusion (AG2 cCRE space + GeneActivity gene space) ---
+        clipped_weight = float(np.clip(hybrid_ag2_weight, 0.0, 1.0))
+        ag2_scale = float(np.sqrt(clipped_weight))
+        ga_scale = float(np.sqrt(1.0 - clipped_weight))
+        atac_side_hybrid = np.hstack(
+            [ag2_scale * res_ag2_mnn.ref_emb, ga_scale * res_ga_mnn.ref_emb]
+        )
+        rna_side_hybrid = np.hstack(
+            [ag2_scale * res_ag2_mnn.qry_emb, ga_scale * res_ga_mnn.qry_emb]
+        )
+
+        res_hybrid = evaluate_cross_modal_embedding(
+            atac_side_hybrid,
+            rna_side_hybrid,
+            cell_types=cell_types,
+            method_name="Hybrid_AG2_plus_GeneActivity",
+            cell_names=cell_names,
+        )
+        results[res_ga_direct.method_name] = res_ga_direct
+        results[res_ga_mnn.method_name] = res_ga_mnn
+        results[res_hybrid.method_name] = res_hybrid
+
     summary_df = pd.DataFrame(
         [{"method": name, **res.metrics} for name, res in results.items()]
     ).set_index("method")

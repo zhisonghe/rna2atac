@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import warnings
@@ -291,9 +292,18 @@ def test_multi_sample_setup1_and_setup2_end_to_end_with_mudata(tmp_path: Path) -
     validator = _TagValidator()
     validator.feed(html_text)
     assert validator.stack == [], f"Unclosed HTML tags: {validator.stack}"
-    assert validator.imgs == 3, (
-        f"Expected 3 embedded charts (Setup 1, Setup 2, UMAP), got {validator.imgs}"
+    assert validator.imgs == 5, (
+        "Expected 5 embedded charts (Dataset Overview, Setup 1, Setup 2, Paired WNN Pareto, UMAP), "
+        f"got {validator.imgs}"
     )
+    for fig_name in (
+        "fig_dataset_overview.png",
+        "fig_setup1_pareto.png",
+        "fig_setup2_pareto.png",
+        "fig_disjoint_wnn_pareto.png",
+        "fig_disjoint_umaps.png",
+    ):
+        assert (out_dir / "figures" / fig_name).exists(), f"Missing slide figure {fig_name}"
     assert "Setup 1" in html_text and "Setup 2" in html_text
     assert "data:image/png;base64," in html_text
 
@@ -751,3 +761,290 @@ def test_round2_zero_umi_cell_small_sample_and_html_chart_isolation(
     assert ext_res.samples == ["S1", "S2", "S3"]
     assert set(ext_res.budget_table["scope"].tolist()) == {"shared_windows"}
     assert set(ext_res.budget_table["n_peaks"].tolist()) == {20}
+
+
+def test_unbiased_paired_wnn_cluster_evaluation(tmp_path: Path) -> None:
+    """Verify paired multiome WNN cluster evaluation runs alongside provided cell-type labels."""
+    rna, atac, mock = _make_three_sample_mock_multiome(seed=51)
+
+    # 1. Direct cluster_paired_multiome_wnn (single-sample and multi-sample Harmony-aligned).
+    s1_mask = rna.obs["sample"].astype(str).to_numpy() == "S1"
+    wnn_single, be_single = rna2atac.cluster_paired_multiome_wnn(
+        rna[s1_mask], atac[s1_mask], sample_key=None, modality="wnn", resolution=0.6, seed=51
+    )
+    assert len(wnn_single) == int(s1_mask.sum())
+    assert len(np.unique(wnn_single)) >= 2
+    assert be_single in {"muon_wnn", "joint_concat_fallback"}
+
+    wnn_multi, be_multi = rna2atac.cluster_paired_multiome_wnn(
+        rna, atac, sample_key="sample", modality="wnn", resolution=0.6, seed=51
+    )
+    assert len(wnn_multi) == rna.n_obs
+    assert len(np.unique(wnn_multi)) >= 2
+    assert be_multi in {"muon_wnn_harmony", "joint_concat_fallback"}
+
+    # 2. Full benchmark with evaluate_wnn_clusters=True produces BOTH provided and WNN tables + HTML.
+    predictor = rna2atac.MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        cache_dir=tmp_path / "cache_wnn",
+        seed=51,
+    )
+    out_dir = tmp_path / "out_wnn"
+    cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        evaluate_wnn_clusters=True,
+        wnn_cluster_resolution=0.6,
+        setups=("per_sample", "all_independent"),
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=3,
+        min_cells_per_metacell=8,
+        denoise_k=10,
+        n_components=10,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=False,
+        cache_dir=tmp_path / "cache_wnn",
+        output_dir=out_dir,
+        generate_html_report=True,
+        include_umap_in_report=False,
+        seed=51,
+    )
+    report = rna2atac.run_multiome_benchmark(rna, atac, config=cfg, predictor=predictor)
+    assert report.setup1_summary is not None
+    assert report.setup2_summary is not None
+    assert report.setup1_wnn_summary is not None
+    assert report.setup2_wnn_summary is not None
+    assert "scib_overall_mean" in report.setup1_wnn_summary.columns
+    assert "scib_overall_batch" in report.setup2_wnn_summary.columns
+    assert report.metadata["wnn_cluster_key"] == "_wnn_cluster"
+    assert report.metadata["n_wnn_clusters"] >= 2
+    assert (out_dir / "setup1_wnn_per_sample.csv").exists()
+    assert (out_dir / "setup1_wnn_summary.csv").exists()
+    assert (out_dir / "setup2_wnn_all_independent.csv").exists()
+    emb_npz = np.load(out_dir / "setup2_embeddings.npz", allow_pickle=False)
+    assert "rna_wnn_clusters" in emb_npz and "atac_wnn_clusters" in emb_npz
+    html_text = (out_dir / "benchmark_report.html").read_text(encoding="utf-8")
+    assert "Unbiased Paired Multiome WNN Cluster-Label Evaluation" in html_text
+
+    # 3. evaluate_wnn_clusters=False cleanly skips WNN rescoring.
+    cfg_no_wnn = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        evaluate_wnn_clusters=False,
+        setups=("per_sample",),
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=3,
+        min_cells_per_metacell=8,
+        denoise_k=10,
+        n_components=10,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=False,
+        cache_dir=tmp_path / "cache_wnn",
+        generate_html_report=False,
+        seed=51,
+    )
+    report_no = rna2atac.run_multiome_benchmark(rna, atac, config=cfg_no_wnn, predictor=predictor)
+    assert report_no.setup1_wnn_summary is None
+    assert report_no.setup2_wnn_summary is None
+    assert report_no.metadata["wnn_cluster_key"] is None
+
+
+def test_slide_ready_complete_benchmark_outputs_and_ablations(tmp_path: Path) -> None:
+    """Verify a single benchmark run generates ALL tables & PNG figures needed for slide decks."""
+    mock = rna2atac.generate_mock_multiome(n_cells=180, n_genes=160, n_peaks=90, seed=73)
+    rna = mock.rna.copy()
+    atac = mock.atac.copy()
+
+    # Attach synthetic gene intervals overlapping mock peaks so GeneActivity + Hybrid run too.
+    peak_starts = mock.peaks_df["start"].to_numpy(dtype=np.int64)
+    peak_ends = mock.peaks_df["end"].to_numpy(dtype=np.int64)
+    peak_chroms = mock.peaks_df["chrom"].astype(str).to_numpy()
+    rna.var["interval"] = [
+        f"{peak_chroms[g % len(mock.peaks_df)]}:"
+        f"{max(0, int(peak_starts[g % len(mock.peaks_df)]) - 1500)}-"
+        f"{int(peak_ends[g % len(mock.peaks_df)]) + 1500}"
+        for g in range(rna.n_vars)
+    ]
+
+    # Build a synthetic ENCODE cCRE catalog covering both open peaks and closed decoy regions.
+    open_chroms = tuple(sorted(mock.peaks_df["chrom"].astype(str).unique().tolist()))
+    open_chrom = open_chroms[0]
+    ccres_open = mock.peaks_df[["chrom", "start", "end", "peak_id"]].copy()
+    ccres_open["ccre_class"] = "dELS"
+    ccres_open["ccre_primary"] = np.where(np.arange(len(ccres_open)) % 8 == 0, "PLS", "dELS")
+    max_end = int(ccres_open.loc[ccres_open["chrom"] == open_chrom, "end"].max())
+    n_decoy = 30
+    decoy_starts = max_end + 10_000 + np.arange(n_decoy) * 2_000
+    ccres_closed = pd.DataFrame(
+        {
+            "chrom": [open_chrom] * n_decoy,
+            "start": decoy_starts,
+            "end": decoy_starts + 400,
+            "peak_id": [f"decoy_ccre_{i}" for i in range(n_decoy)],
+            "ccre_class": ["dELS"] * n_decoy,
+            "ccre_primary": ["dELS"] * n_decoy,
+        }
+    )
+    ccres_df = pd.concat([ccres_open, ccres_closed], ignore_index=True)
+
+    # Extend mock predictor weights/baseline to cover decoy cCREs (closed baseline).
+    n_tf = mock.tf_to_peak_weights.shape[0]
+    ext_weights = np.hstack([mock.tf_to_peak_weights, np.zeros((n_tf, n_decoy), dtype=np.float64)])
+    ext_base = np.concatenate(
+        [
+            mock.atac.var["constitutive_baseline"].to_numpy(dtype=np.float64),
+            np.full(n_decoy, 0.02, dtype=np.float64),
+        ]
+    )
+    predictor = rna2atac.MockAlphaGenome2Predictor(
+        peaks_df=ccres_df,
+        tf_to_peak_weights=ext_weights,
+        constitutive_baseline=ext_base,
+        cache_dir=tmp_path / "cache_slides",
+        seed=73,
+    )
+
+    # 1. Dry-run plans open_ccre AND ablation_k=... scopes cleanly.
+    dry_cfg = rna2atac.BenchmarkConfig(
+        sample_key=None,
+        cell_type_key="cell_type",
+        evaluate_wnn_clusters=True,
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=4,
+        min_cells_per_metacell=6,
+        run_open_ccre_recovery=True,
+        open_ccre_chroms=open_chroms,
+        open_ccre_max_windows=None,
+        run_ablations=True,
+        ablation_k_values=(3, 4),
+        cache_dir=tmp_path / "cache_slides",
+        dry_run=True,
+        seed=73,
+    )
+    dry_rep = rna2atac.run_multiome_benchmark(
+        rna, atac, config=dry_cfg, predictor=predictor, ccres_df=ccres_df
+    )
+    scopes = set(dry_rep.budget_table["scope"].tolist())
+    assert "open_ccre" in scopes
+    assert "ablation_k=3" in scopes
+    assert "ablation_k=4" not in scopes  # reuses primary K=4 without duplicate planning
+    assert predictor.api_calls_made == 0
+
+    # 2. Full slide-complete single-sample run with ablations, open-cCRE, WNN gold standard, & PNGs.
+    out_dir = tmp_path / "out_slides"
+    full_cfg = rna2atac.BenchmarkConfig(
+        sample_key=None,
+        cell_type_key="cell_type",
+        evaluate_wnn_clusters=True,
+        wnn_cluster_resolution=0.6,
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=4,
+        min_cells_per_metacell=6,
+        denoise_k=10,
+        n_components=8,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=False,
+        run_open_ccre_recovery=True,
+        open_ccre_chroms=open_chroms,
+        open_ccre_max_windows=None,
+        run_ablations=True,
+        ablation_k_values=(3, 4),
+        cache_dir=tmp_path / "cache_slides",
+        output_dir=out_dir,
+        generate_html_report=True,
+        save_figures=True,
+        include_umap_in_report=True,
+        seed=73,
+    )
+    rep = rna2atac.run_multiome_benchmark(
+        rna, atac, config=full_cfg, predictor=predictor, ccres_df=ccres_df
+    )
+
+    # All structured result attributes populated.
+    assert rep.dataset_summary is not None and len(rep.dataset_summary) > 0
+    assert rep.gold_standard_wnn is not None
+    assert rep.gold_standard_wnn.umap_coords is not None
+    assert rep.gold_standard_wnn.metrics_cell_type
+    assert rep.gold_standard_wnn.metrics_wnn
+    assert rep.open_ccre_recovery is not None
+    assert rep.open_ccre_recovery.cross_ct_auroc_matrix is not None
+    assert rep.open_ccre_recovery.cross_ct_auroc_matrix.shape[0] >= 2
+    assert rep.ablation_weight_methods is not None and len(rep.ablation_weight_methods) == 4
+    assert rep.ablation_denoising is not None and len(rep.ablation_denoising) == 5
+    assert rep.ablation_k_sweep is not None and set(rep.ablation_k_sweep.index.tolist()) == {3, 4}
+
+    # All slide-ready CSVs, single-sample embeddings (with Gold Standard WNN), & standalone PNGs saved.
+    for fname in (
+        "budget_summary.csv",
+        "dataset_summary.csv",
+        "gold_standard_wnn.csv",
+        "setup1_summary.csv",
+        "setup1_wnn_summary.csv",
+        "setup1_embeddings.npz",
+        "open_ccre_overall.csv",
+        "open_ccre_per_cell_type.csv",
+        "open_ccre_cross_ct_auroc.csv",
+        "ablation_weight_methods.csv",
+        "ablation_denoising.csv",
+        "ablation_k_sweep.csv",
+        "benchmark_report.html",
+        "metadata.json",
+    ):
+        assert (out_dir / fname).exists(), f"Missing slide artifact {fname}"
+
+    with np.load(out_dir / "setup1_embeddings.npz", allow_pickle=False) as emb_npz:
+        assert "Gold_Standard_WNN__rna" in emb_npz
+        assert "Gold_Standard_WNN__atac" in emb_npz
+        assert "Gold_Standard_WNN__umap" in emb_npz
+        assert "rna_cell_types" in emb_npz
+        assert "rna_wnn_clusters" in emb_npz
+
+    expected_figs = (
+        "fig_dataset_overview.png",
+        "fig_setup1_pareto.png",
+        "fig_disjoint_wnn_pareto.png",
+        "fig_disjoint_umaps.png",
+        "fig_open_ccre_roc_pr.png",
+        "fig_open_ccre_ct_specificity.png",
+        "fig_ablations_k_and_weights.png",
+        "fig_ablation_denoising.png",
+    )
+    for fig_name in expected_figs:
+        fig_file = out_dir / "figures" / fig_name
+        assert fig_file.exists() and fig_file.stat().st_size > 1000, f"Missing/empty {fig_name}"
+
+    meta_doc = json.loads((out_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert len(meta_doc["figures"]) >= len(expected_figs)
+
+    html_text = (out_dir / "benchmark_report.html").read_text(encoding="utf-8")
+    assert "Gold Standard Reference (Paired Multiome WNN" in html_text
+    assert "Pipeline Design Ablations" in html_text
+    assert "Cross-Cell-Type Differential Specificity" in html_text
+
+    # 3. CLI flag parsing sanity for --run-ablations, --ablation-k-values, --no-save-figures.
+    from rna2atac.cli import build_parser
+
+    parser = build_parser()
+    parsed = parser.parse_args(
+        [
+            "benchmark",
+            "--h5mu",
+            "dummy.h5mu",
+            "--run-ablations",
+            "--ablation-k-values",
+            "7,15,30",
+            "--no-save-figures",
+        ]
+    )
+    assert parsed.run_ablations is True
+    assert parsed.ablation_k_values == "7,15,30"
+    assert parsed.no_save_figures is True

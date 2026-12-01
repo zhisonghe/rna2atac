@@ -17,6 +17,7 @@ setups:
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import time
@@ -45,15 +46,19 @@ from rna2atac.denoise import KernelType, compute_atac_lsi_embedding, denoise_ata
 from rna2atac.disjoint_benchmark import (
     DisjointIntegrationResult,
     DisjointMultiomeSplit,
+    _harmonize_embedding_across_batches,
+    evaluate_disjoint_integration,
     run_disjoint_vertical_benchmark,
     split_multiome_disjoint,
 )
 from rna2atac.evaluate import OpenCCRERecoveryResult, evaluate_open_ccre_recovery
+from rna2atac.integrate import run_cross_modal_integration_benchmark
 from rna2atac.intervals import GRCH38_CHROM_LENGTHS, parse_peaks
 from rna2atac.metacells import SamplingMethod, WeightMethod
 
 BenchmarkSetup = Literal["per_sample", "all_independent"]
 WindowSelectionMode = Literal["shared_atac", "per_sample_for_setup1"]
+ClusterModality = Literal["wnn", "joint", "rna", "atac"]
 
 _RNA_MOD_CANDIDATES: tuple[str, ...] = (
     "rna",
@@ -79,8 +84,10 @@ class BenchmarkConfig:
     sample_key: str | None = None
     cell_type_key: str | None = "cell_type"
     auto_cluster_single_sample: bool = False
-    auto_cluster_modality: Literal["joint", "rna", "atac"] = "joint"
+    auto_cluster_modality: ClusterModality = "wnn"
     auto_cluster_resolution: float = 0.6
+    evaluate_wnn_clusters: bool = True
+    wnn_cluster_resolution: float = 0.6
     rna_mod_key: str | None = None
     atac_mod_key: str | None = None
     rna_counts_layer: str | None = None
@@ -122,14 +129,37 @@ class BenchmarkConfig:
     run_open_ccre_recovery: bool = False
     open_ccre_chroms: tuple[str, ...] = ("chr22",)
     open_ccre_max_windows: int | None = None
+    run_ablations: bool = False
+    ablation_k_values: tuple[int, ...] = ()
+    ablation_weight_methods: tuple[WeightMethod, ...] = (
+        "hard",
+        "topk_rbf",
+        "gmm",
+        "knn_diffusion",
+    )
     cache_dir: str | Path | None = None
     output_dir: str | Path | None = None
     generate_html_report: bool = True
+    save_figures: bool = True
     include_umap_in_report: bool = True
     report_title: str | None = None
     max_workers: int = 4
     dry_run: bool = False
     seed: int = 42
+
+
+@dataclass
+class PairedWNNGoldStandard:
+    """Paired multiome WNN gold-standard reference embedding, UMAP, and ceiling metrics."""
+
+    emb_rna: np.ndarray
+    emb_atac: np.ndarray
+    umap_coords: np.ndarray | None
+    rna_cell_names: list[str]
+    atac_cell_names: list[str]
+    metrics_cell_type: dict[str, float]
+    metrics_wnn: dict[str, float]
+    backend: str
 
 
 @dataclass
@@ -156,13 +186,22 @@ class MultiomeBenchmarkResult:
     setup1_results: dict[str, dict[str, DisjointIntegrationResult]] = field(default_factory=dict)
     setup1_raw_per_sample: pd.DataFrame | None = None
     setup1_raw_summary: pd.DataFrame | None = None
+    setup1_wnn_per_sample: pd.DataFrame | None = None
+    setup1_wnn_summary: pd.DataFrame | None = None
     setup2_summary: pd.DataFrame | None = None
     setup2_results: dict[str, DisjointIntegrationResult] = field(default_factory=dict)
     setup2_raw_summary: pd.DataFrame | None = None
+    setup2_wnn_summary: pd.DataFrame | None = None
     open_ccre_recovery: OpenCCRERecoveryResult | None = None
+    dataset_summary: pd.DataFrame | None = None
+    gold_standard_wnn: PairedWNNGoldStandard | None = None
+    ablation_weight_methods: pd.DataFrame | None = None
+    ablation_denoising: pd.DataFrame | None = None
+    ablation_k_sweep: pd.DataFrame | None = None
     rna_obs_eval: pd.DataFrame | None = None
     atac_obs_eval: pd.DataFrame | None = None
     html_report_path: Path | None = None
+    figure_paths: dict[str, Path] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def generate_html_report(
@@ -172,9 +211,10 @@ class MultiomeBenchmarkResult:
         title: str | None = None,
         include_umaps: bool | None = None,
         max_umap_cells: int = 8000,
+        figures_dir: str | Path | None = None,
         seed: int | None = None,
     ) -> Path:
-        """Render a self-contained HTML web report with embedded figures and tables."""
+        """Render a self-contained HTML web report (and optional standalone PNG slide figures)."""
         from rna2atac.report_html import generate_benchmark_html_report
 
         use_umaps = self.config.include_umap_in_report if include_umaps is None else include_umaps
@@ -184,6 +224,7 @@ class MultiomeBenchmarkResult:
             title=title or self.config.report_title,
             include_umaps=use_umaps,
             max_umap_cells=max_umap_cells,
+            figures_dir=figures_dir,
             seed=self.config.seed if seed is None else seed,
         )
         self.html_report_path = out_path
@@ -209,30 +250,91 @@ class MultiomeBenchmarkResult:
             self.setup1_raw_per_sample.to_csv(out / "setup1_raw_per_sample.csv", index=False)
         if self.setup1_raw_summary is not None:
             self.setup1_raw_summary.to_csv(out / "setup1_raw_summary.csv")
+        if self.setup1_wnn_per_sample is not None:
+            self.setup1_wnn_per_sample.to_csv(out / "setup1_wnn_per_sample.csv", index=False)
+        if self.setup1_wnn_summary is not None:
+            self.setup1_wnn_summary.to_csv(out / "setup1_wnn_summary.csv")
         if self.setup2_summary is not None:
             self.setup2_summary.to_csv(out / "setup2_all_independent.csv")
         if self.setup2_raw_summary is not None:
             self.setup2_raw_summary.to_csv(out / "setup2_raw_all_independent.csv")
+        if self.setup2_wnn_summary is not None:
+            self.setup2_wnn_summary.to_csv(out / "setup2_wnn_all_independent.csv")
+        if self.dataset_summary is not None:
+            self.dataset_summary.to_csv(out / "dataset_summary.csv", index=False)
+        if self.gold_standard_wnn is not None:
+            gs_rows: list[dict[str, Any]] = []
+            if self.gold_standard_wnn.metrics_cell_type:
+                gs_rows.append(
+                    {
+                        "label_space": "provided_cell_type",
+                        "backend": self.gold_standard_wnn.backend,
+                        **self.gold_standard_wnn.metrics_cell_type,
+                    }
+                )
+            if self.gold_standard_wnn.metrics_wnn:
+                gs_rows.append(
+                    {
+                        "label_space": "paired_wnn_cluster",
+                        "backend": self.gold_standard_wnn.backend,
+                        **self.gold_standard_wnn.metrics_wnn,
+                    }
+                )
+            if gs_rows:
+                pd.DataFrame(gs_rows).to_csv(out / "gold_standard_wnn.csv", index=False)
+        if self.ablation_weight_methods is not None:
+            self.ablation_weight_methods.to_csv(out / "ablation_weight_methods.csv")
+        if self.ablation_denoising is not None:
+            self.ablation_denoising.to_csv(out / "ablation_denoising.csv")
+        if self.ablation_k_sweep is not None:
+            self.ablation_k_sweep.to_csv(out / "ablation_k_sweep.csv")
         if self.open_ccre_recovery is not None:
             self.open_ccre_recovery.overall_table.to_csv(out / "open_ccre_overall.csv")
             if self.open_ccre_recovery.per_cell_type_table is not None:
                 self.open_ccre_recovery.per_cell_type_table.to_csv(
                     out / "open_ccre_per_cell_type.csv"
                 )
+            if self.open_ccre_recovery.cross_ct_auroc_matrix is not None:
+                self.open_ccre_recovery.cross_ct_auroc_matrix.to_csv(
+                    out / "open_ccre_cross_ct_auroc.csv"
+                )
 
-        if save_embeddings and self.setup2_results:
+        # Persist embeddings for multi-sample (setup2) OR single-sample (setup1).
+        emb_results_to_save: dict[str, DisjointIntegrationResult] | None = None
+        emb_filename = "setup2_embeddings.npz"
+        if self.setup2_results:
+            emb_results_to_save = self.setup2_results
+            emb_filename = "setup2_embeddings.npz"
+        elif self.setup1_results and len(self.samples) == 1:
+            emb_results_to_save = self.setup1_results.get(self.samples[0])
+            emb_filename = "setup1_embeddings.npz"
+
+        if save_embeddings and emb_results_to_save:
             emb_payload: dict[str, Any] = {}
-            for method_name, res in self.setup2_results.items():
+            for method_name, res in emb_results_to_save.items():
                 emb_payload[f"{method_name}__rna"] = res.emb_rna.astype(np.float32)
                 emb_payload[f"{method_name}__atac"] = res.emb_atac.astype(np.float32)
-            first_res = next(iter(self.setup2_results.values()))
+            if self.gold_standard_wnn is not None:
+                emb_payload["Gold_Standard_WNN__rna"] = self.gold_standard_wnn.emb_rna.astype(
+                    np.float32
+                )
+                emb_payload["Gold_Standard_WNN__atac"] = self.gold_standard_wnn.emb_atac.astype(
+                    np.float32
+                )
+                if self.gold_standard_wnn.umap_coords is not None:
+                    emb_payload["Gold_Standard_WNN__umap"] = (
+                        self.gold_standard_wnn.umap_coords.astype(np.float32)
+                    )
+            first_res = next(iter(emb_results_to_save.values()))
             emb_payload["rna_cell_names"] = np.asarray(first_res.rna_cell_names, dtype=str)
             emb_payload["atac_cell_names"] = np.asarray(first_res.atac_cell_names, dtype=str)
             if self.rna_obs_eval is not None and self.atac_obs_eval is not None:
                 active_ct_key = self.metadata.get("active_cell_type_key", self.config.cell_type_key)
+                wnn_col_key = self.metadata.get("wnn_cluster_key")
                 for key_name, col_key in (
                     ("samples", self.config.sample_key),
                     ("cell_types", active_ct_key),
+                    ("wnn_clusters", wnn_col_key),
                 ):
                     if (
                         col_key is not None
@@ -253,7 +355,7 @@ class MultiomeBenchmarkResult:
                             .astype(str)
                             .to_numpy(dtype=str)
                         )
-            np.savez_compressed(out / "setup2_embeddings.npz", **emb_payload)
+            np.savez_compressed(out / emb_filename, **emb_payload)
 
         def _write_metadata_json() -> None:
             meta_out = {
@@ -262,6 +364,7 @@ class MultiomeBenchmarkResult:
                 "html_report": str(self.html_report_path)
                 if self.html_report_path is not None
                 else None,
+                "figures": {k: str(v) for k, v in self.figure_paths.items()},
                 "config": {
                     k: str(v) if isinstance(v, Path) else v for k, v in asdict(self.config).items()
                 },
@@ -276,7 +379,8 @@ class MultiomeBenchmarkResult:
         )
         if should_render_html and not self.metadata.get("dry_run", False):
             try:
-                self.generate_html_report(out / "benchmark_report.html")
+                figs_dir = out / "figures" if self.config.save_figures else None
+                self.generate_html_report(out / "benchmark_report.html", figures_dir=figs_dir)
                 _write_metadata_json()
             except Exception as exc:
                 warnings.warn(
@@ -977,18 +1081,51 @@ def _aggregate_setup1_tables(per_sample_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("method")
 
 
-def _cluster_paired_multiome_labels(
+def cluster_paired_multiome_wnn(
     rna: ad.AnnData,
     atac: ad.AnnData,
     *,
-    modality: Literal["joint", "rna", "atac"] = "joint",
+    sample_key: str | None = None,
+    modality: ClusterModality = "wnn",
     resolution: float = 0.6,
     n_components: int = 20,
+    n_neighbors: int = 20,
     seed: int = 42,
-) -> np.ndarray:
-    """Cluster a single-sample paired multiome via joint `[RNA PCA | ATAC LSI]`, RNA-only, or ATAC-only."""
-    emb_parts: list[np.ndarray] = []
-    if modality in ("joint", "rna"):
+) -> tuple[np.ndarray, str]:
+    """Cluster paired RNA+ATAC multiome cells using Muon WNN (or joint/single-modality fallback).
+
+    Strictly computed on paired multiome measurements for unbiased post-hoc evaluation labels
+    (never exposed to unpaired integration methods). When `sample_key` spans multiple samples,
+    per-modality RNA PCA and ATAC LSI are batch-harmonized with Harmony prior to WNN graph
+    construction so clusters capture shared biology rather than donor batch effects.
+
+    Args:
+        rna: Paired scRNA-seq `AnnData` (cells aligned to `atac`).
+        atac: Paired scATAC-seq `AnnData` (cells aligned to `rna`).
+        sample_key: Optional `.obs` column identifying samples/donors for multi-sample Harmony.
+        modality: Clustering mode: `"wnn"` (Muon WNN, default), `"joint"` (L2-concatenated
+            `[RNA PCA | ATAC LSI]`), `"rna"`, or `"atac"`.
+        resolution: Leiden clustering resolution (default `0.6`).
+        n_components: Number of PCA / LSI components per modality (default `20`).
+        n_neighbors: Number of nearest neighbors for kNN / WNN graphs (default `20`).
+        seed: Random seed for PCA, LSI, Harmony, and Leiden.
+
+    Returns:
+        Tuple `(cluster_labels, backend_used)` where `cluster_labels` is a 1D string object array
+        of length `rna.n_obs` (`"wnn_0"`, `"wnn_1"`, ...) and `backend_used` identifies the exact
+        clustering backend (`"muon_wnn"`, `"muon_wnn_harmony"`, `"joint_concat"`,
+        `"joint_concat_fallback"`, `"rna_leiden"`, or `"atac_leiden"`).
+    """
+    n_obs = rna.n_obs
+    k_nn = min(n_neighbors, max(3, n_obs - 1))
+    sample_vec: np.ndarray | None = None
+    if sample_key is not None and sample_key in rna.obs.columns:
+        valid_s, clean_s = valid_label_mask(as_dataframe(rna.obs)[sample_key])
+        if np.all(valid_s) and len(np.unique(clean_s)) >= 2:
+            sample_vec = clean_s
+
+    rna_emb: np.ndarray | None = None
+    if modality in ("wnn", "joint", "rna"):
         rna_tmp = rna.copy()
         rna_tmp.X = as_csr_matrix(rna_tmp.X, dtype=np.float32)
         sc.pp.normalize_total(rna_tmp, target_sum=1e4)
@@ -998,10 +1135,16 @@ def _cluster_paired_multiome_labels(
             sc.pp.highly_variable_genes(rna_tmp, n_top_genes=n_hvg, flavor="seurat", subset=True)
         n_pcs = max(2, min(n_components, rna_tmp.n_obs - 2, rna_tmp.n_vars - 2))
         sc.tl.pca(rna_tmp, n_comps=n_pcs, random_state=seed)
-        emb_parts.append(l2_normalize_rows(np.asarray(rna_tmp.obsm["X_pca"], dtype=np.float64)))
+        rna_emb = l2_normalize_rows(np.asarray(rna_tmp.obsm["X_pca"], dtype=np.float64))
+        if sample_vec is not None:
+            with contextlib.suppress(ImportError):
+                rna_emb = _harmonize_embedding_across_batches(
+                    rna_emb, sample_vec, theta=2.0, seed=seed
+                )
 
-    if modality in ("joint", "atac"):
-        atac_lsi = l2_normalize_rows(
+    atac_emb: np.ndarray | None = None
+    if modality in ("wnn", "joint", "atac"):
+        atac_emb = l2_normalize_rows(
             compute_atac_lsi_embedding(
                 atac,
                 n_components=max(2, min(n_components, atac.n_obs - 2, atac.n_vars - 2)),
@@ -1009,15 +1152,73 @@ def _cluster_paired_multiome_labels(
                 seed=seed,
             )
         )
-        emb_parts.append(atac_lsi)
+        if sample_vec is not None:
+            with contextlib.suppress(ImportError):
+                atac_emb = _harmonize_embedding_across_batches(
+                    atac_emb, sample_vec, theta=2.0, seed=seed
+                )
 
+    # Primary gold-standard path: Muon Weighted Nearest Neighbors (Hao et al. 2021).
+    if modality == "wnn" and rna_emb is not None and atac_emb is not None:
+        try:
+            md_mod = importlib.import_module("mudata")
+            mu_mod = importlib.import_module("muon")
+            rna_holder = ad.AnnData(
+                X=np.zeros((n_obs, 1), dtype=np.float32),
+                obs=pd.DataFrame(index=rna.obs_names.copy()),
+            )
+            rna_holder.obsm["X_pca"] = rna_emb.astype(np.float32)
+            sc.pp.neighbors(
+                rna_holder,
+                n_neighbors=k_nn,
+                use_rep="X_pca",
+                metric="cosine",
+                random_state=seed,
+            )
+
+            atac_holder = ad.AnnData(
+                X=np.zeros((n_obs, 1), dtype=np.float32),
+                obs=pd.DataFrame(index=rna.obs_names.copy()),
+            )
+            atac_holder.obsm["X_lsi"] = atac_emb.astype(np.float32)
+            sc.pp.neighbors(
+                atac_holder,
+                n_neighbors=k_nn,
+                use_rep="X_lsi",
+                metric="cosine",
+                random_state=seed,
+            )
+
+            mdata = md_mod.MuData({"rna": rna_holder, "atac": atac_holder})
+            mu_mod.pp.neighbors(mdata, key_added="wnn", n_neighbors=k_nn, random_state=seed)
+            sc.tl.leiden(
+                mdata,
+                neighbors_key="wnn",
+                resolution=resolution,
+                key_added="_wnn_leiden",
+                flavor="igraph",
+                n_iterations=2,
+                directed=False,
+                random_state=seed,
+            )
+            raw_ids = mdata.obs["_wnn_leiden"].astype(str).to_numpy()
+            backend = "muon_wnn_harmony" if sample_vec is not None else "muon_wnn"
+            return np.array([f"wnn_{cid}" for cid in raw_ids], dtype=object), backend
+        except Exception as exc:
+            warnings.warn(
+                f"Muon WNN clustering unavailable ({type(exc).__name__}: {exc}); falling back to "
+                "joint L2-normalized [RNA PCA | ATAC LSI] Leiden clustering.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+    emb_parts = [e for e in (rna_emb, atac_emb) if e is not None]
     joint_emb = l2_normalize_rows(np.hstack(emb_parts)) if len(emb_parts) > 1 else emb_parts[0]
-
-    holder = ad.AnnData(X=np.zeros((rna.n_obs, 1), dtype=np.float32))
+    holder = ad.AnnData(X=np.zeros((n_obs, 1), dtype=np.float32))
     holder.obsm["X_multiome"] = joint_emb
     sc.pp.neighbors(
         holder,
-        n_neighbors=min(15, max(2, rna.n_obs - 1)),
+        n_neighbors=min(15, max(2, n_obs - 1)),
         use_rep="X_multiome",
         metric="cosine",
         random_state=seed,
@@ -1032,7 +1233,549 @@ def _cluster_paired_multiome_labels(
         random_state=seed,
     )
     raw_ids = holder.obs["_multiome_leiden"].astype(str).to_numpy()
-    return np.array([f"cluster_{cid}" for cid in raw_ids], dtype=object)
+    prefix = "wnn" if modality == "wnn" else "cluster"
+    backend = (
+        "joint_concat_fallback"
+        if modality == "wnn"
+        else ("joint_concat" if modality == "joint" else f"{modality}_leiden")
+    )
+    return np.array([f"{prefix}_{cid}" for cid in raw_ids], dtype=object), backend
+
+
+def _cluster_paired_multiome_labels(
+    rna: ad.AnnData,
+    atac: ad.AnnData,
+    *,
+    modality: ClusterModality = "wnn",
+    resolution: float = 0.6,
+    n_components: int = 20,
+    seed: int = 42,
+) -> np.ndarray:
+    """Backward-compatible wrapper returning paired multiome cluster labels."""
+    labels, _ = cluster_paired_multiome_wnn(
+        rna,
+        atac,
+        modality=modality,
+        resolution=resolution,
+        n_components=n_components,
+        seed=seed,
+    )
+    return labels
+
+
+def compute_paired_wnn_gold_standard(
+    rna_full: ad.AnnData,
+    atac_full: ad.AnnData,
+    rna_half_names: list[str],
+    atac_half_names: list[str],
+    *,
+    sample_key: str | None = None,
+    cell_type_key: str | None = None,
+    wnn_cluster_key: str | None = None,
+    rna_obs_eval: pd.DataFrame | None = None,
+    atac_obs_eval: pd.DataFrame | None = None,
+    n_components: int = 20,
+    n_neighbors: int = 20,
+    compute_umap: bool = True,
+    seed: int = 42,
+) -> PairedWNNGoldStandard:
+    """Compute Paired Multiome WNN Gold-Standard reference embedding, UMAP, and ceiling metrics.
+
+    Uses BOTH paired RNA PCA and full-genome ATAC LSI per cell via Muon WNN (`muon.pp.neighbors`
+    and `muon.tl.umap`), with graceful fallback to L2-concatenated `[RNA PCA | ATAC LSI]` if
+    `muon`/`mudata` is unavailable.
+    """
+    order = rna_half_names + atac_half_names
+    n_a = len(rna_half_names)
+    n_obs = len(order)
+    k_nn = min(n_neighbors, max(3, n_obs - 1))
+
+    rna_ord = rna_full[order].copy()
+    atac_ord = atac_full[order].copy()
+
+    sample_vec: np.ndarray | None = None
+    if sample_key is not None and sample_key in rna_ord.obs.columns:
+        valid_s, clean_s = valid_label_mask(as_dataframe(rna_ord.obs)[sample_key])
+        if np.all(valid_s) and len(np.unique(clean_s)) >= 2:
+            sample_vec = clean_s
+
+    rna_tmp = rna_ord.copy()
+    rna_tmp.X = as_csr_matrix(rna_tmp.X, dtype=np.float32)
+    sc.pp.normalize_total(rna_tmp, target_sum=1e4)
+    sc.pp.log1p(rna_tmp)
+    n_hvg = min(2000, rna_tmp.n_vars)
+    if n_hvg < rna_tmp.n_vars and n_obs >= 20:
+        sc.pp.highly_variable_genes(rna_tmp, n_top_genes=n_hvg, flavor="seurat", subset=True)
+    n_pcs = max(2, min(n_components, n_obs - 2, rna_tmp.n_vars - 2))
+    sc.tl.pca(rna_tmp, n_comps=n_pcs, random_state=seed)
+    rna_emb = l2_normalize_rows(np.asarray(rna_tmp.obsm["X_pca"], dtype=np.float64))
+    if sample_vec is not None:
+        with contextlib.suppress(ImportError):
+            rna_emb = _harmonize_embedding_across_batches(rna_emb, sample_vec, theta=2.0, seed=seed)
+
+    atac_emb = l2_normalize_rows(
+        compute_atac_lsi_embedding(
+            atac_ord,
+            n_components=max(2, min(n_components, n_obs - 2, atac_ord.n_vars - 2)),
+            drop_first_component=True,
+            seed=seed,
+        )
+    )
+    if sample_vec is not None:
+        with contextlib.suppress(ImportError):
+            atac_emb = _harmonize_embedding_across_batches(
+                atac_emb, sample_vec, theta=2.0, seed=seed
+            )
+
+    umap_coords: np.ndarray | None = None
+    backend = "joint_concat_fallback"
+    joint_emb = l2_normalize_rows(np.hstack([rna_emb, atac_emb]))
+
+    try:
+        md_mod = importlib.import_module("mudata")
+        mu_mod = importlib.import_module("muon")
+        rna_h = ad.AnnData(
+            X=np.zeros((n_obs, 1), dtype=np.float32),
+            obs=pd.DataFrame(index=pd.Index(order)),
+        )
+        rna_h.obsm["X_pca"] = rna_emb.astype(np.float32)
+        sc.pp.neighbors(
+            rna_h, n_neighbors=k_nn, use_rep="X_pca", metric="cosine", random_state=seed
+        )
+
+        atac_h = ad.AnnData(
+            X=np.zeros((n_obs, 1), dtype=np.float32),
+            obs=pd.DataFrame(index=pd.Index(order)),
+        )
+        atac_h.obsm["X_lsi"] = atac_emb.astype(np.float32)
+        sc.pp.neighbors(
+            atac_h, n_neighbors=k_nn, use_rep="X_lsi", metric="cosine", random_state=seed
+        )
+
+        mdata = md_mod.MuData({"rna": rna_h, "atac": atac_h})
+        mu_mod.pp.neighbors(mdata, key_added="wnn", n_neighbors=k_nn, random_state=seed)
+        if compute_umap:
+            mu_mod.tl.umap(mdata, neighbors_key="wnn", random_state=seed)
+            umap_coords = np.asarray(mdata.obsm["X_umap"], dtype=np.float64)
+        w_rna = np.asarray(mdata.obs["rna:mod_weight"], dtype=np.float64)[:, None]
+        w_atac = np.asarray(mdata.obs["atac:mod_weight"], dtype=np.float64)[:, None]
+        joint_emb = l2_normalize_rows(
+            np.hstack(
+                [
+                    np.sqrt(np.clip(w_rna, 0.0, 1.0)) * rna_emb,
+                    np.sqrt(np.clip(w_atac, 0.0, 1.0)) * atac_emb,
+                ]
+            )
+        )
+        backend = "muon_wnn_harmony" if sample_vec is not None else "muon_wnn"
+    except Exception:
+        if compute_umap:
+            with contextlib.suppress(Exception):
+                umap_mod = importlib.import_module("umap")
+                reducer = umap_mod.UMAP(
+                    n_neighbors=min(30, max(5, n_obs // 10)),
+                    min_dist=0.3,
+                    metric="cosine",
+                    random_state=seed,
+                )
+                umap_coords = np.asarray(reducer.fit_transform(joint_emb), dtype=np.float64)
+
+    emb_rna = joint_emb[:n_a]
+    emb_atac = joint_emb[n_a:]
+
+    rna_samples_arr = sample_vec[:n_a] if sample_vec is not None else None
+    atac_samples_arr = sample_vec[n_a:] if sample_vec is not None else None
+
+    def _eval_for_key(l_key: str | None) -> dict[str, float]:
+        if (
+            l_key is not None
+            and rna_obs_eval is not None
+            and atac_obs_eval is not None
+            and l_key in rna_obs_eval.columns
+            and l_key in atac_obs_eval.columns
+        ):
+            r_lbl = rna_obs_eval.loc[rna_half_names, l_key].to_numpy()
+            a_lbl = atac_obs_eval.loc[atac_half_names, l_key].to_numpy()
+        else:
+            r_lbl, a_lbl = None, None
+        ev = evaluate_disjoint_integration(
+            emb_rna,
+            emb_atac,
+            rna_cell_types=r_lbl,
+            atac_cell_types=a_lbl,
+            rna_samples=rna_samples_arr,
+            atac_samples=atac_samples_arr,
+            gt_rna_a=rna_emb[:n_a],
+            gt_rna_b=rna_emb[n_a:],
+            gt_atac_a=atac_emb[:n_a],
+            gt_atac_b=atac_emb[n_a:],
+            method_name="Gold_Standard_WNN",
+            strategy_group="0_GoldStandard",
+            rna_cell_names=rna_half_names,
+            atac_cell_names=atac_half_names,
+            seed=seed,
+        )
+        return dict(ev.metrics)
+
+    metrics_ct = _eval_for_key(cell_type_key)
+    metrics_wnn = (
+        _eval_for_key(wnn_cluster_key)
+        if wnn_cluster_key is not None and wnn_cluster_key != cell_type_key
+        else {}
+    )
+    return PairedWNNGoldStandard(
+        emb_rna=emb_rna,
+        emb_atac=emb_atac,
+        umap_coords=umap_coords,
+        rna_cell_names=rna_half_names,
+        atac_cell_names=atac_half_names,
+        metrics_cell_type=metrics_ct,
+        metrics_wnn=metrics_wnn,
+        backend=backend,
+    )
+
+
+def _build_dataset_summary_table(
+    rna_full: ad.AnnData,
+    atac_full: ad.AnnData,
+    *,
+    sample_key: str | None,
+    cell_type_key: str | None,
+    wnn_cluster_key: str | None,
+    wnn_labels_all: np.ndarray | None,
+    n_target_features: int,
+) -> pd.DataFrame:
+    """Build a tidy dataset-composition summary table (cell types, samples, WNN clusters)."""
+    obs = as_dataframe(rna_full.obs)
+    n_total = max(1, int(rna_full.n_obs))
+    rows: list[dict[str, Any]] = [
+        {
+            "category": "overview",
+            "label": "total_cells",
+            "count": int(rna_full.n_obs),
+            "fraction": 1.0,
+        },
+        {
+            "category": "overview",
+            "label": "n_rna_genes",
+            "count": int(rna_full.n_vars),
+            "fraction": float("nan"),
+        },
+        {
+            "category": "overview",
+            "label": "n_atac_peaks",
+            "count": int(atac_full.n_vars),
+            "fraction": float("nan"),
+        },
+        {
+            "category": "overview",
+            "label": "n_target_features",
+            "count": int(n_target_features),
+            "fraction": float("nan"),
+        },
+    ]
+    if sample_key is not None and sample_key in obs.columns:
+        vc_s = obs[sample_key].astype(str).value_counts()
+        for lbl, cnt in vc_s.items():
+            rows.append(
+                {
+                    "category": "sample",
+                    "label": str(lbl),
+                    "count": int(cnt),
+                    "fraction": float(cnt) / n_total,
+                }
+            )
+    if cell_type_key is not None and cell_type_key in obs.columns:
+        valid_ct, clean_ct = valid_label_mask(obs[cell_type_key])
+        if np.any(valid_ct):
+            vc_ct = pd.Series(clean_ct[valid_ct]).value_counts()
+            for lbl, cnt in vc_ct.items():
+                rows.append(
+                    {
+                        "category": "cell_type",
+                        "label": str(lbl),
+                        "count": int(cnt),
+                        "fraction": float(cnt) / n_total,
+                    }
+                )
+    if wnn_cluster_key is not None and wnn_labels_all is not None:
+        vc_w = pd.Series(wnn_labels_all).astype(str).value_counts()
+        for lbl, cnt in vc_w.items():
+            rows.append(
+                {
+                    "category": "wnn_cluster",
+                    "label": str(lbl),
+                    "count": int(cnt),
+                    "fraction": float(cnt) / n_total,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _run_pipeline_ablations(
+    split_all: DisjointMultiomeSplit,
+    peaks_df: pd.DataFrame,
+    *,
+    config: BenchmarkConfig,
+    predictor: BaseATACPredictor | None,
+    sample_key: str | None,
+    cell_type_key: str | None,
+    pred_atac_half_a: ad.AnnData,
+    k_sweep_preds: dict[int, ad.AnnData],
+) -> tuple[pd.DataFrame | None, pd.DataFrame | None, pd.DataFrame | None]:
+    """Run paired Half-A ablations: soft-weight propagation, ATAC denoising, and optional K-sweep.
+
+    Uses the paired RNA + withheld-ATAC of Half A solely for pipeline-design ablations (0 extra
+    API calls for soft-weight and denoising ablations; optional K-sweep uses `k_sweep_preds`).
+    """
+    rna_a = split_all.rna_half
+    atac_a_full = split_all.rna_half_heldout_atac
+    keep_cells = rna_a.obs_names.intersection(pred_atac_half_a.obs_names)
+    if len(keep_cells) < 12:
+        return None, None, None
+    rna_a = rna_a[keep_cells].copy()
+    atac_a_full = atac_a_full[keep_cells].copy()
+    pred_base = pred_atac_half_a[keep_cells].copy()
+
+    # Map Half A ground-truth ATAC onto the exact same target peaks/cCREs.
+    atac_a_ccre_raw = map_atac_to_ccres(
+        atac_a_full, peaks_df, min_overlap_bp=config.min_overlap_bp, drop_empty_ccres=False
+    )
+    peak_ids = [pid for pid in peaks_df["peak_id"].tolist() if pid in atac_a_ccre_raw.var_names]
+    if len(peak_ids) < 2:
+        return None, None, None
+    atac_a_ccre_raw = atac_a_ccre_raw[:, peak_ids].copy()
+    pred_base = pred_base[:, peak_ids].copy()
+
+    ct_col = cell_type_key if (cell_type_key and cell_type_key in rna_a.obs.columns) else None
+    n_comp = min(config.n_components, max(2, rna_a.n_obs - 2), max(2, len(peak_ids) - 1))
+    k_den = min(config.denoise_k, max(3, rna_a.n_obs - 1))
+
+    # Build denoised Half-A target under default full-LSI gaussian t=2.
+    atac_a_den = denoise_atac_wknn(
+        atac_a_ccre_raw,
+        lsi_source_atac=atac_a_full,
+        batch_key=sample_key,
+        k=k_den,
+        n_steps=config.denoise_steps,
+        kernel=config.denoise_kernel,
+        library_norm=True,
+        seed=config.seed,
+    )
+
+    def _extract_paired_row(
+        pred_obj: ad.AnnData,
+        atac_target: ad.AnnData,
+        *,
+        denoise_ga: bool,
+    ) -> dict[str, float]:
+        summ, _ = run_cross_modal_integration_benchmark(
+            rna_a,
+            atac_target,
+            pred_obj,
+            measured_atac_full=atac_a_full,
+            cell_type_key=ct_col or "__no_cell_type__",
+            n_components=n_comp,
+            denoise_gene_activity=denoise_ga,
+            seed=config.seed,
+        )
+        out: dict[str, float] = {}
+        for m_key, pfx in (
+            ("AG2_direct_on_ATAC_emb", "ag2_direct"),
+            ("AG2_MNN_on_ATAC_emb", "ag2_mnn"),
+            ("GeneActivity_MNN_on_RNA_emb", "ga_mnn"),
+            ("Hybrid_AG2_plus_GeneActivity", "hybrid"),
+        ):
+            if m_key in summ.index:
+                out[f"{pfx}_foscttm"] = float(summ.loc[m_key, "foscttm"])
+                out[f"{pfx}_chord_dist"] = float(summ.loc[m_key, "rel_pair_dist_median"])
+                if "within_ct_rel_dist_median" in summ.columns:
+                    out[f"{pfx}_within_ct_dist"] = float(
+                        summ.loc[m_key, "within_ct_rel_dist_median"]
+                    )
+                if "label_transfer_acc_rna2atac" in summ.columns:
+                    out[f"{pfx}_lt_acc"] = float(summ.loc[m_key, "label_transfer_acc_rna2atac"])
+        return out
+
+    # 1. Denoising ablation (0 extra API calls).
+    den_rows: list[dict[str, Any]] = []
+    den_configs: list[tuple[str, ad.AnnData, bool]] = [
+        ("raw_t0", atac_a_ccre_raw, False),
+        (
+            "local_gauss_t2",
+            denoise_atac_wknn(
+                atac_a_ccre_raw,
+                lsi_source_atac=atac_a_ccre_raw,
+                batch_key=sample_key,
+                k=k_den,
+                n_steps=2,
+                kernel="gaussian",
+                library_norm=True,
+                seed=config.seed,
+            ),
+            True,
+        ),
+        (
+            "fullLSI_gauss_t1",
+            denoise_atac_wknn(
+                atac_a_ccre_raw,
+                lsi_source_atac=atac_a_full,
+                batch_key=sample_key,
+                k=k_den,
+                n_steps=1,
+                kernel="gaussian",
+                library_norm=True,
+                seed=config.seed,
+            ),
+            True,
+        ),
+        ("fullLSI_gauss_t2", atac_a_den, True),
+        (
+            "fullLSI_jacc_t2",
+            denoise_atac_wknn(
+                atac_a_ccre_raw,
+                lsi_source_atac=atac_a_full,
+                batch_key=sample_key,
+                k=k_den,
+                n_steps=2,
+                kernel="jaccard",
+                library_norm=True,
+                seed=config.seed,
+            ),
+            True,
+        ),
+    ]
+    for cond_name, target_obj, den_ga in den_configs:
+        try:
+            den_rows.append(
+                {
+                    "condition": cond_name,
+                    **_extract_paired_row(pred_base, target_obj, denoise_ga=den_ga),
+                }
+            )
+        except Exception as exc:
+            warnings.warn(
+                f"Skipping denoising ablation condition {cond_name!r} ({type(exc).__name__}: {exc}).",
+                UserWarning,
+                stacklevel=2,
+            )
+    ablation_den_df = pd.DataFrame(den_rows).set_index("condition") if den_rows else None
+
+    # 2. Soft-weight propagation ablation (0 extra API calls via shared cache).
+    w_rows: list[dict[str, Any]] = []
+    for w_method in config.ablation_weight_methods:
+        try:
+            if w_method == config.weight_method:
+                pred_w = pred_base
+            else:
+                res_w = predict_per_sample(
+                    rna_a,
+                    peaks_df,
+                    sample_key=sample_key,
+                    gene_id_col=config.gene_id_col,
+                    protocol=config.protocol,
+                    target_k_per_sample=config.target_k_per_sample,
+                    cells_per_metacell=config.cells_per_metacell,
+                    min_k_per_sample=config.min_k_per_sample,
+                    max_k_per_sample=config.max_k_per_sample,
+                    min_cells_per_metacell=config.min_cells_per_metacell,
+                    sampling=config.sampling,
+                    weight_method=w_method,
+                    top_m=config.top_m,
+                    cache_dir=config.cache_dir,
+                    predictor=predictor,
+                    max_workers=config.max_workers,
+                    dry_run=False,
+                    seed=config.seed,
+                )
+                assert res_w.pred_atac is not None
+                pred_w = res_w.pred_atac[keep_cells, peak_ids].copy()
+            w_rows.append(
+                {
+                    "weight_method": w_method,
+                    **_extract_paired_row(pred_w, atac_a_den, denoise_ga=True),
+                }
+            )
+        except Exception as exc:
+            warnings.warn(
+                f"Skipping soft-weight ablation {w_method!r} ({type(exc).__name__}: {exc}).",
+                UserWarning,
+                stacklevel=2,
+            )
+    ablation_w_df = pd.DataFrame(w_rows).set_index("weight_method") if w_rows else None
+
+    # 3. Optional Metacell-K sweep ablation (precomputed in `k_sweep_preds`).
+    k_rows: list[dict[str, Any]] = []
+    for k_val in sorted(k_sweep_preds):
+        try:
+            pred_k = k_sweep_preds[k_val][keep_cells, peak_ids].copy()
+            k_rows.append(
+                {
+                    "target_k": int(k_val),
+                    **_extract_paired_row(pred_k, atac_a_den, denoise_ga=True),
+                }
+            )
+        except Exception as exc:
+            warnings.warn(
+                f"Skipping K-sweep ablation K={k_val} ({type(exc).__name__}: {exc}).",
+                UserWarning,
+                stacklevel=2,
+            )
+    ablation_k_df = pd.DataFrame(k_rows).set_index("target_k") if k_rows else None
+    return ablation_w_df, ablation_den_df, ablation_k_df
+
+
+def _rescore_results_with_labels(
+    results_dict: dict[str, DisjointIntegrationResult],
+    *,
+    rna_obs: pd.DataFrame,
+    atac_obs: pd.DataFrame,
+    label_key: str,
+    sample_key: str | None = None,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Re-evaluate existing integrated embeddings against an alternate label column (0 extra compute)."""
+    rows: list[dict[str, Any]] = []
+    for method_name, res in results_dict.items():
+        rna_labels = rna_obs.loc[res.rna_cell_names, label_key].to_numpy()
+        atac_labels = atac_obs.loc[res.atac_cell_names, label_key].to_numpy()
+        rna_samples = (
+            rna_obs.loc[res.rna_cell_names, sample_key].astype(str).to_numpy()
+            if sample_key is not None and sample_key in rna_obs.columns
+            else None
+        )
+        atac_samples = (
+            atac_obs.loc[res.atac_cell_names, sample_key].astype(str).to_numpy()
+            if sample_key is not None and sample_key in atac_obs.columns
+            else None
+        )
+        rescored = evaluate_disjoint_integration(
+            res.emb_rna,
+            res.emb_atac,
+            rna_cell_types=rna_labels,
+            atac_cell_types=atac_labels,
+            rna_samples=rna_samples,
+            atac_samples=atac_samples,
+            method_name=method_name,
+            strategy_group=res.strategy_group,
+            rna_cell_names=res.rna_cell_names,
+            atac_cell_names=res.atac_cell_names,
+            seed=seed,
+        )
+        # Preserve exact label-free withheld-modality imputation metrics without recomputing SVD/PCA.
+        merged_metrics = dict(rescored.metrics)
+        for wf_key in (
+            "withheld_atac_lsi_cos",
+            "withheld_atac_lsi_cos_random",
+            "withheld_atac_lsi_cos_gain",
+            "withheld_rna_pca_cos",
+            "withheld_rna_pca_cos_random",
+            "withheld_rna_pca_cos_gain",
+        ):
+            if wf_key in res.metrics:
+                merged_metrics[wf_key] = res.metrics[wf_key]
+        rows.append({"method": method_name, "strategy": res.strategy_group, **merged_metrics})
+    return pd.DataFrame(rows).set_index("method")
 
 
 def _slice_disjoint_split(
@@ -1387,6 +2130,46 @@ def run_multiome_benchmark(
         b_open.insert(0, "scope", "open_ccre")
         budget_frames.append(b_open)
 
+    # Optional K-sweep ablation predictions (planned BEFORE dry_run return for budget accuracy).
+    k_sweep_preds: dict[int, ad.AnnData] = {}
+    if cfg.run_ablations and cfg.ablation_k_values and shared_peaks_df is not None:
+        for k_val in sorted(set(cfg.ablation_k_values)):
+            if k_val < 2:
+                continue
+            if (
+                shared_pred_res is not None
+                and cfg.target_k_per_sample is not None
+                and int(k_val) == int(cfg.target_k_per_sample)
+            ):
+                if not cfg.dry_run and shared_pred_res.pred_atac is not None:
+                    k_sweep_preds[int(k_val)] = shared_pred_res.pred_atac
+                continue
+            k_res = predict_per_sample(
+                split_all.rna_half,
+                shared_peaks_df,
+                sample_key=active_sample_key,
+                gene_id_col=cfg.gene_id_col,
+                protocol=cfg.protocol,
+                target_k_per_sample=int(k_val),
+                cells_per_metacell=cfg.cells_per_metacell,
+                min_k_per_sample=2,
+                max_k_per_sample=max(cfg.max_k_per_sample, int(k_val)),
+                min_cells_per_metacell=cfg.min_cells_per_metacell,
+                sampling=cfg.sampling,
+                weight_method=cfg.weight_method,
+                top_m=cfg.top_m,
+                cache_dir=cfg.cache_dir,
+                predictor=predictor,
+                max_workers=cfg.max_workers,
+                dry_run=cfg.dry_run,
+                seed=cfg.seed,
+            )
+            b_k = k_res.budget_table.copy()
+            b_k.insert(0, "scope", f"ablation_k={k_val}")
+            budget_frames.append(b_k)
+            if not cfg.dry_run and k_res.pred_atac is not None:
+                k_sweep_preds[int(k_val)] = k_res.pred_atac
+
     budget_table = pd.concat(budget_frames, ignore_index=True) if budget_frames else pd.DataFrame()
 
     if cfg.dry_run:
@@ -1570,16 +2353,181 @@ def run_multiome_benchmark(
             )
 
     # =========================================================================
+    # OPTIONAL TRACK: Unbiased Paired Multiome WNN Cluster-Label Evaluation
+    # =========================================================================
+    wnn_cluster_key: str | None = None
+    wnn_cluster_backend: str | None = None
+    wnn_labels_all: np.ndarray | None = None
+    n_wnn_clusters = 0
+    setup1_wnn_per_sample: pd.DataFrame | None = None
+    setup1_wnn_summary: pd.DataFrame | None = None
+    setup2_wnn_summary: pd.DataFrame | None = None
+    gold_standard_wnn: PairedWNNGoldStandard | None = None
+
+    rna_obs_eval = as_dataframe(split_all.rna_half.obs).copy()
+    atac_obs_eval = as_dataframe(split_all.atac_half.obs).copy()
+
+    if cfg.evaluate_wnn_clusters:
+        wnn_labels_all, wnn_cluster_backend = cluster_paired_multiome_wnn(
+            rna_full,
+            atac_full,
+            sample_key=active_sample_key,
+            modality="wnn",
+            resolution=cfg.wnn_cluster_resolution,
+            n_components=cfg.n_components,
+            seed=cfg.seed,
+        )
+        n_wnn_clusters = int(len(np.unique(wnn_labels_all)))
+        if n_wnn_clusters >= 2:
+            wnn_cluster_key = "_wnn_cluster"
+            wnn_series = pd.Series(wnn_labels_all, index=rna_full.obs_names)
+            rna_obs_eval[wnn_cluster_key] = wnn_series.loc[rna_obs_eval.index].to_numpy()
+            atac_obs_eval[wnn_cluster_key] = wnn_series.loc[atac_obs_eval.index].to_numpy()
+
+            if run_setup1 and setup1_results:
+                s1_wnn_rows: list[pd.DataFrame] = []
+                for s_idx, s_name in enumerate(sample_names):
+                    res_s_wnn = setup1_results.get(s_name)
+                    if not res_s_wnn:
+                        continue
+                    if active_sample_key is not None:
+                        s_mask_full = (
+                            as_dataframe(rna_full.obs)[active_sample_key].astype(str).to_numpy()
+                            == s_name
+                        )
+                        wnn_s_labels, _ = cluster_paired_multiome_wnn(
+                            rna_full[s_mask_full],
+                            atac_full[s_mask_full],
+                            sample_key=None,
+                            modality="wnn",
+                            resolution=cfg.wnn_cluster_resolution,
+                            n_components=cfg.n_components,
+                            seed=cfg.seed + s_idx,
+                        )
+                        if len(np.unique(wnn_s_labels)) < 2:
+                            continue
+                        wnn_s_series = pd.Series(
+                            wnn_s_labels, index=rna_full.obs_names[s_mask_full]
+                        )
+                        s_rna_obs = rna_obs_eval.loc[
+                            rna_obs_eval[active_sample_key].astype(str) == s_name
+                        ].copy()
+                        s_atac_obs = atac_obs_eval.loc[
+                            atac_obs_eval[active_sample_key].astype(str) == s_name
+                        ].copy()
+                        s_rna_obs[wnn_cluster_key] = wnn_s_series.loc[s_rna_obs.index].to_numpy()
+                        s_atac_obs[wnn_cluster_key] = wnn_s_series.loc[s_atac_obs.index].to_numpy()
+                    else:
+                        s_rna_obs = rna_obs_eval
+                        s_atac_obs = atac_obs_eval
+
+                    df_wnn_s = _rescore_results_with_labels(
+                        res_s_wnn,
+                        rna_obs=s_rna_obs,
+                        atac_obs=s_atac_obs,
+                        label_key=wnn_cluster_key,
+                        sample_key=None,
+                        seed=cfg.seed + s_idx,
+                    )
+                    df_wnn_out = df_wnn_s.reset_index()
+                    df_wnn_out.insert(0, "sample", s_name)
+                    s1_wnn_rows.append(df_wnn_out)
+
+                if s1_wnn_rows:
+                    setup1_wnn_per_sample = pd.concat(s1_wnn_rows, ignore_index=True)
+                    setup1_wnn_summary = _aggregate_setup1_tables(setup1_wnn_per_sample)
+
+            if run_setup2 and setup2_results:
+                setup2_wnn_summary = _rescore_results_with_labels(
+                    setup2_results,
+                    rna_obs=rna_obs_eval,
+                    atac_obs=atac_obs_eval,
+                    label_key=wnn_cluster_key,
+                    sample_key=active_sample_key,
+                    seed=cfg.seed,
+                )
+
+        # Compute Paired Multiome WNN Gold-Standard reference embedding, UMAP & ceiling metrics.
+        try:
+            gold_standard_wnn = compute_paired_wnn_gold_standard(
+                rna_full,
+                atac_full,
+                split_all.rna_half.obs_names.astype(str).tolist(),
+                split_all.atac_half.obs_names.astype(str).tolist(),
+                sample_key=active_sample_key,
+                cell_type_key=active_cell_type_key,
+                wnn_cluster_key=wnn_cluster_key,
+                rna_obs_eval=rna_obs_eval,
+                atac_obs_eval=atac_obs_eval,
+                n_components=cfg.n_components,
+                compute_umap=cfg.include_umap_in_report,
+                seed=cfg.seed,
+            )
+        except Exception as exc:
+            warnings.warn(
+                f"Paired WNN gold-standard reference failed ({type(exc).__name__}: {exc}); "
+                "continuing without WNN gold-standard UMAP column.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+    dataset_summary = _build_dataset_summary_table(
+        rna_full,
+        atac_full,
+        sample_key=active_sample_key,
+        cell_type_key=active_cell_type_key,
+        wnn_cluster_key=wnn_cluster_key,
+        wnn_labels_all=wnn_labels_all,
+        n_target_features=len(shared_peaks_df) if shared_peaks_df is not None else 0,
+    )
+
+    # =========================================================================
+    # OPTIONAL TRACK: Pipeline Design Ablations (Soft Weights, Denoising, K-Sweep)
+    # =========================================================================
+    ablation_weight_df: pd.DataFrame | None = None
+    ablation_den_df: pd.DataFrame | None = None
+    ablation_k_df: pd.DataFrame | None = None
+    if (
+        cfg.run_ablations
+        and shared_pred_res is not None
+        and shared_pred_res.pred_atac is not None
+        and shared_peaks_df is not None
+    ):
+        ablation_weight_df, ablation_den_df, ablation_k_df = _run_pipeline_ablations(
+            split_all,
+            shared_peaks_df,
+            config=cfg,
+            predictor=predictor,
+            sample_key=active_sample_key,
+            cell_type_key=active_cell_type_key or wnn_cluster_key,
+            pred_atac_half_a=shared_pred_res.pred_atac,
+            k_sweep_preds=k_sweep_preds,
+        )
+
+    # =========================================================================
     # OPTIONAL TRACK: Unbiased open-vs-closed ENCODE cCRE peak recovery
     # =========================================================================
     open_recovery: OpenCCRERecoveryResult | None = None
     if cfg.run_open_ccre_recovery and open_pred_res is not None:
         assert open_pred_res.pred_atac is not None
+        open_ct_key = active_cell_type_key or wnn_cluster_key
+        open_pred_obj = open_pred_res.pred_atac
+        atac_open_obj = atac_full
+        if (
+            open_ct_key == wnn_cluster_key
+            and wnn_cluster_key is not None
+            and wnn_labels_all is not None
+        ):
+            wnn_full_s = pd.Series(wnn_labels_all, index=rna_full.obs_names)
+            open_pred_obj = open_pred_obj.copy()
+            atac_open_obj = atac_open_obj.copy()
+            open_pred_obj.obs[wnn_cluster_key] = wnn_full_s.loc[open_pred_obj.obs_names].to_numpy()
+            atac_open_obj.obs[wnn_cluster_key] = wnn_full_s.loc[atac_open_obj.obs_names].to_numpy()
         open_recovery = evaluate_open_ccre_recovery(
-            open_pred_res.pred_atac,
-            atac_full,
+            open_pred_obj,
+            atac_open_obj,
             min_overlap_bp=cfg.min_overlap_bp,
-            cell_type_key=active_cell_type_key or "__no_cell_type__",
+            cell_type_key=open_ct_key or "__no_cell_type__",
         )
 
     result = MultiomeBenchmarkResult(
@@ -1591,12 +2539,20 @@ def run_multiome_benchmark(
         setup1_results=setup1_results,
         setup1_raw_per_sample=setup1_raw_per_sample,
         setup1_raw_summary=setup1_raw_summary,
+        setup1_wnn_per_sample=setup1_wnn_per_sample,
+        setup1_wnn_summary=setup1_wnn_summary,
         setup2_summary=setup2_summary,
         setup2_results=setup2_results,
         setup2_raw_summary=setup2_raw_summary,
+        setup2_wnn_summary=setup2_wnn_summary,
         open_ccre_recovery=open_recovery,
-        rna_obs_eval=as_dataframe(split_all.rna_half.obs).copy(),
-        atac_obs_eval=as_dataframe(split_all.atac_half.obs).copy(),
+        dataset_summary=dataset_summary,
+        gold_standard_wnn=gold_standard_wnn,
+        ablation_weight_methods=ablation_weight_df,
+        ablation_denoising=ablation_den_df,
+        ablation_k_sweep=ablation_k_df,
+        rna_obs_eval=rna_obs_eval,
+        atac_obs_eval=atac_obs_eval,
         metadata={
             "dry_run": False,
             "n_cells_total": int(rna_full.n_obs),
@@ -1606,6 +2562,9 @@ def run_multiome_benchmark(
             "multi_sample": active_sample_key is not None,
             "active_cell_type_key": active_cell_type_key,
             "cell_type_source": cell_type_source,
+            "wnn_cluster_key": wnn_cluster_key,
+            "wnn_cluster_backend": wnn_cluster_backend,
+            "n_wnn_clusters": n_wnn_clusters,
             "n_target_features": int(len(shared_peaks_df)) if shared_peaks_df is not None else 0,
             "total_api_calls_made": int(budget_table["api_calls_made"].sum())
             if "api_calls_made" in budget_table.columns

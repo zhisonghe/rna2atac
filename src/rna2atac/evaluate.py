@@ -48,6 +48,7 @@ class OpenCCRERecoveryResult:
     per_cell_type_table: pd.DataFrame | None
     ccre_scores_df: pd.DataFrame
     metadata: dict[str, object]
+    cross_ct_auroc_matrix: pd.DataFrame | None = None
 
 
 def _columnwise_correlations(
@@ -468,6 +469,7 @@ def evaluate_open_ccre_recovery(
 
     # Step 5: Per-cell-type differential peak recovery (matched vs. mismatched cell-type control).
     per_ct_table: pd.DataFrame | None = None
+    cross_ct_auroc_df: pd.DataFrame | None = None
     if (
         mapped_ccre_atac is not None
         and len(common_cells) > 0
@@ -524,6 +526,7 @@ def evaluate_open_ccre_recovery(
                 ].mean(axis=0)
 
             ct_rows: list[dict[str, object]] = []
+            auroc_matrix_rows: dict[str, list[float]] = {}
             for ct_idx, ct_name in enumerate(ordered_cts):
                 other_mask = np.arange(n_cts) != ct_idx
                 other_open_mean = obs_open_by_ct[other_mask].mean(axis=0)
@@ -544,12 +547,16 @@ def evaluate_open_ccre_recovery(
                 )
                 mismatch_aurocs: list[float] = []
                 mismatch_auprcs: list[float] = []
+                row_aurocs: list[float] = []
                 for other_idx in range(n_cts):
                     if other_idx == ct_idx:
+                        row_aurocs.append(float(matched_metrics["auroc"]))
                         continue
                     mm = _binary_recovery_metrics(delta_pred_by_ct[other_idx], ct_specific)
                     mismatch_aurocs.append(mm["auroc"])
                     mismatch_auprcs.append(mm["auprc"])
+                    row_aurocs.append(float(mm["auroc"]))
+                auroc_matrix_rows[ct_name] = row_aurocs
 
                 matched_auroc = matched_metrics["auroc"]
                 ct_rows.append(
@@ -573,11 +580,21 @@ def evaluate_open_ccre_recovery(
 
             if ct_rows:
                 per_ct_table = pd.DataFrame(ct_rows).set_index("cell_type")
+                scored_cts = [str(c) for c in per_ct_table.index.tolist()]
+                col_pos = [ordered_cts.index(c) for c in scored_cts]
+                cross_ct_auroc_df = pd.DataFrame(
+                    {
+                        ct_col: [auroc_matrix_rows[ct_row][c_idx] for ct_row in scored_cts]
+                        for ct_col, c_idx in zip(scored_cts, col_pos, strict=True)
+                    },
+                    index=pd.Index(scored_cts, name="measured_cell_type"),
+                )
 
     return OpenCCRERecoveryResult(
         overall_table=overall_table,
         per_cell_type_table=per_ct_table,
         ccre_scores_df=annotated,
+        cross_ct_auroc_matrix=cross_ct_auroc_df,
         metadata={
             "min_overlap_bp": int(min_overlap_bp),
             "score_agg": score_agg,

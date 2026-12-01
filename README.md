@@ -103,7 +103,7 @@ The benchmark accepts **two native input formats**:
 | **ATAC peak coordinates** | GRCh38 `chrom`, `start`, `end` columns in `atac.var` **or** coordinate strings (`chr1:1000-1500` / `chr1-1000-1500`) in `atac.var_names` (auto-parsed). | Automatic; non-primary contigs are dropped with a warning. |
 | **RNA gene intervals *(for Strategy 1 GeneActivity & Strategy 4 GLUE)*** | `rna.var["interval"]` (`"chr1:start-end"`) **or** `chrom`/`start`/`end` columns in `rna.var`. | If absent, pass `--gene-annotation genes.gtf` (GTF/GFF/BED/TSV) to map by Ensembl ID or symbol; otherwise Strategy 1 & GLUE are skipped gracefully. |
 | **Sample / donor column *(optional)*** | `.obs` column identifying samples (on `mdata.obs` or either modality's `.obs`). | `--sample-key sample`. Omit for single-sample datasets. |
-| **Cell-type labels *(optional)*** | `.obs` column used **only for post-hoc evaluation** (never exposed during integration). | `--cell-type-key cell_type`. If the column is missing (or `--cell-type-key none`), cell-type metrics are **skipped cleanly with a warning** (never throwing an error) and label-free metrics (withheld-modality imputation + `iLISI`) are computed instead. For **single-sample** datasets without labels, pass `--auto-cluster-cell-types` (`auto_cluster_single_sample=True`) to optionally cluster the paired multiome (`[RNA PCA | ATAC LSI]` Leiden) first as proxy cluster labels. |
+| **Cell-type labels *(optional)*** | `.obs` column used **only for post-hoc evaluation** (never exposed during integration). | `--cell-type-key cell_type`. Alongside any provided labels, unbiased **Paired Multiome WNN** clusters (`muon.pp.neighbors` + Leiden; disable with `--no-wnn-clusters`) are computed automatically as an annotation-independent benchmark reference. If the provided column is missing (or `--cell-type-key none`), provided-label metrics are **skipped cleanly with a warning** while label-free metrics and Paired WNN cluster metrics still run. For **single-sample** datasets without labels, pass `--auto-cluster-cell-types` (`--auto-cluster-modality wnn` default) to also use those clusters as primary labels. |
 
 ### Step 3 — Preview Metacell & AG2 API Budget (`--dry-run`, 0 API Calls)
 
@@ -168,10 +168,14 @@ Remove `--dry-run` and specify `--cache-dir` and `--output-dir`. By default, the
 ```
 
 **Useful optional flags:**
-* `--auto-cluster-cell-types --auto-cluster-modality joint --auto-cluster-resolution 0.6` — for **single-sample** datasets with no cell-type labels, clusters the paired multiome (`joint` `[RNA PCA | ATAC LSI]`, `rna`, or `atac` Leiden) prior to the 50/50 split to compute cluster-based metrics instead of skipping them.
-* `--run-open-ccre --open-ccre-chroms chr22` — also runs the unbiased open-vs-closed ENCODE4 cCRE peak-overlap benchmark (adds ROC/PR curves and class-stratified overlap table to the HTML report).
+* `--wnn-resolution 0.6` / `--no-wnn-clusters` — controls unbiased **Paired Multiome WNN** gold-standard clustering (enabled by default: rescores every method's exact embeddings on paired WNN clusters, computes `gold_standard_wnn.csv`, and adds Column 1 `★ Gold Std (Paired WNN)` to the UMAP grid).
+* `--auto-cluster-cell-types --auto-cluster-modality wnn --auto-cluster-resolution 0.6` — for **single-sample** datasets with no cell-type labels, clusters the paired multiome (`wnn` via Muon WNN default, or `joint`, `rna`, `atac` Leiden) prior to the 50/50 split as proxy primary labels.
+* `--run-open-ccre --open-ccre-chroms chr22` — also runs the unbiased open-vs-closed ENCODE4 cCRE peak-overlap benchmark (adds ROC/PR curves, N×N cross-cell-type AUROC specificity heatmap, and class-stratified overlap tables).
+* `--run-ablations` — runs paired Half-A **soft-weight propagation** (`hard`, `topk_rbf`, `gmm`, `knn_diffusion`) and **ATAC w-kNN denoising** (`raw_t0`, `local_gauss_t2`, `fullLSI_gauss_t1`, `fullLSI_gauss_t2`, `fullLSI_jacc_t2`) ablations at **0 extra AG2 API calls** via the shared cache.
+* `--ablation-k-values 7,15,30` — runs an optional **metacell-granularity ($K$) sweep** ablation (planned upfront in `--dry-run`, automatically deduplicating any $K$ matching `--target-k-per-sample`).
 * `--include-raw-atac` — additionally evaluates all strategies on raw un-denoised ATAC alongside symmetric ATAC-only $M^2$ denoised ATAC.
 * `--target-k-per-sample 20` — fix the metacell count $K$ per sample instead of adaptive `--cells-per-metacell 80`.
+* `--no-save-figures` — skip exporting standalone 220-DPI slide PNGs into `<output-dir>/figures/`.
 * `--no-umap` — skip UMAP computation if you want faster HTML rendering on very large cohorts (otherwise UMAPs automatically subsample to at most 8,000 cells).
 * `--no-html-report` — skip HTML report generation and write only CSV/NPZ/JSON outputs.
 * Re-running with the same `--cache-dir` reuses 100% of cached AG2 predictions (**0 extra API calls**).
@@ -210,13 +214,17 @@ Everything is saved under `--output-dir` (e.g. `results/my_multiome/`):
 
 | Output File | Contents |
 | :--- | :--- |
-| **`benchmark_report.html`** | **Self-contained offline HTML web report** (KPI strip, per-sample metacell/API budget table, Setup 1 & Setup 2 summary tables, Bio-vs-Mixing Pareto plots, Setup 1 vs. Setup 2 comparison bars, 2- or 3-row joint UMAP grid colored by Modality / Sample / Cell Type, and optional open-cCRE ROC/PR curves). |
-| `budget_summary.csv` | Per-sample Half-A cell counts, actual metacell $K$, windows, planned calls, API calls made, and cache hits. |
+| **`benchmark_report.html`** | **Self-contained offline HTML web report** (KPI strip, dataset overview, Paired WNN Gold Standard ceiling, per-sample metacell/API budget, Setup 1 & Setup 2 tables, unbiased Paired WNN cluster evaluation, Bio-vs-Mixing Pareto plots, multi-row joint UMAP grid with Column 1 `★ Gold Std (Paired WNN)`, plus optional open-cCRE ROC/PR + cross-CT heatmap and pipeline design ablations). |
+| **`figures/fig_*.png`** | **Standalone 220-DPI presentation-ready PNGs** (`fig_dataset_overview.png`, `fig_setup1_pareto.png`, `fig_setup2_pareto.png`, `fig_disjoint_wnn_pareto.png`, `fig_disjoint_umaps.png`, plus optional `fig_open_ccre_roc_pr.png`, `fig_open_ccre_ct_specificity.png`, `fig_ablations_k_and_weights.png`, `fig_ablation_denoising.png`). |
+| `dataset_summary.csv` / `budget_summary.csv` | Cell-type, sample, and WNN-cluster composition counts/fractions + per-sample Half-A cell counts, metacell $K$, windows, planned calls, API calls made, and cache hits. |
+| `gold_standard_wnn.csv` | Paired Multiome WNN ceiling metrics on provided labels and unbiased Paired WNN clusters. |
 | `setup1_summary.csv` / `setup1_per_sample.csv` | Setup 1 per-sample metrics + cross-sample mean ± SD summary across all 4 strategy families. |
 | `setup2_all_independent.csv` | Setup 2 multi-sample metrics treating all $S$ RNA and $S$ ATAC halves as $2S$ independent batches (`scIB_Mod` and `scIB_2S`). |
-| `setup2_embeddings.npz` | Integrated RNA & ATAC embeddings (plus cell names, sample labels, and cell types) for downstream plotting. |
-| `open_ccre_overall.csv` / `open_ccre_per_cell_type.csv` | Written when `--run-open-ccre` is enabled. |
-| `metadata.json` | Exact run configuration, sample list, timing, and cache/call statistics. |
+| `setup1_wnn_summary.csv` / `setup2_wnn_all_independent.csv` | Unbiased Paired Multiome WNN cluster-label evaluation across all methods (exact same integrated embeddings). |
+| `setup1_embeddings.npz` / `setup2_embeddings.npz` | Integrated RNA & ATAC embeddings, `Gold_Standard_WNN__rna/atac/umap`, cell names, sample labels, cell types, and WNN cluster labels for downstream plotting. |
+| `open_ccre_overall.csv` / `open_ccre_per_cell_type.csv` / `open_ccre_cross_ct_auroc.csv` | Written when `--run-open-ccre` is enabled (including the full N×N cross-cell-type differential openness AUROC matrix). |
+| `ablation_weight_methods.csv` / `ablation_denoising.csv` / `ablation_k_sweep.csv` | Written when `--run-ablations` and/or `--ablation-k-values` are enabled. |
+| `metadata.json` | Exact run configuration, sample list, figure paths, timing, and cache/call statistics. |
 
 Open the generated report directly in any browser:
 ```bash
@@ -468,8 +476,10 @@ All types below are exported directly from `rna2atac`:
 * `run_disjoint_vertical_benchmark(split, pred_atac_half_a, measured_atac_ccre_half_b, *, cell_type_key="cell_type", sample_key=None, feature_scaling="per_modality", n_components=25, denoise_gene_activity=True, include_snapatac2=True, include_ot=True, include_glue=False, ...) -> tuple[DataFrame, dict[str, DisjointIntegrationResult]]` — compares up to 15 integration pipelines across all 4 strategy families (`1_GeneSpace`, `2_ATACSpace`, `3_Hybrid`, `4_Other` incl. Sinkhorn OT & optional `scglue`, with `2S`-batch Harmony and `use_batch` GLUE when `sample_key` has `>= 2` samples).
 * `load_multiome_input(data, atac=None, *, rna_mod_key=None, atac_mod_key=None, rna_counts_layer=None, atac_counts_layer=None, gene_id_col=None, gene_annotation_path=None, sample_key=None, cell_type_key="cell_type") -> tuple[AnnData, AnnData]` — loads paired RNA+ATAC from either a `MuData`/`.h5mu` object or two `AnnData`/`.h5ad` objects linked via `.obs_names`.
 * `predict_per_sample(rna_adata, peaks_df, *, sample_key=None, target_k_per_sample=None, cells_per_metacell=80, ...) -> PerSamplePredictionResult` — builds metacells and runs AG2/Sequoia predictions strictly per sample with shared collision-proof v3 caching.
-* `run_multiome_benchmark(data, atac=None, *, config=BenchmarkConfig(...), predictor=None, ccres_df=None) -> MultiomeBenchmarkResult` — end-to-end generic single- or multi-sample benchmark running Setup 1 (`per_sample`), Setup 2 (`all_independent`), and optional open-cCRE recovery, automatically saving CSVs, embeddings `.npz`, `metadata.json`, and a self-contained HTML web report (`benchmark_report.html`).
-* `generate_benchmark_html_report(report, output_path, *, title=None, include_umaps=True, max_umap_cells=8000, seed=42) -> Path` — renders a self-contained offline HTML report with KPI cards, Setup 1 & Setup 2 tables, Pareto & Setup 1-vs-2 figures, multi-row joint UMAP grids (Modality / Sample / Cell Type), and optional open-cCRE ROC/PR curves.
+* `cluster_paired_multiome_wnn(rna, atac, *, sample_key=None, modality="wnn", resolution=0.6, n_components=20, n_neighbors=20, seed=42) -> tuple[ndarray, str]` — unbiased paired multiome Leiden clustering via Muon WNN (`muon.pp.neighbors`, with per-modality Harmony alignment for multi-sample cohorts and graceful joint-concat fallback).
+* `compute_paired_wnn_gold_standard(rna_full, atac_full, rna_half_names, atac_half_names, ...) -> PairedWNNGoldStandard` — computes the paired RNA+ATAC WNN gold-standard embedding, `muon.tl.umap` coordinates, and ceiling metrics on both provided cell-type labels and unbiased WNN clusters.
+* `run_multiome_benchmark(data, atac=None, *, config=BenchmarkConfig(...), predictor=None, ccres_df=None) -> MultiomeBenchmarkResult` — end-to-end generic single- or multi-sample benchmark running Setup 1 (`per_sample`), Setup 2 (`all_independent`), unbiased Paired WNN evaluation + gold standard, optional open-cCRE recovery, and optional pipeline design ablations, automatically saving CSVs, embeddings `.npz`, `metadata.json`, standalone 220-DPI slide PNGs (`figures/`), and a self-contained HTML web report (`benchmark_report.html`).
+* `generate_benchmark_html_report(report, output_path, *, title=None, include_umaps=True, max_umap_cells=8000, figures_dir=None, seed=42) -> Path` — renders a self-contained offline HTML report (and optional standalone PNG figures in `figures_dir`) with KPI cards, dataset overview, Setup 1 & Setup 2 tables, unbiased Paired WNN evaluation, Pareto plots, multi-row joint UMAP grids (with Column 1 `★ Gold Std (Paired WNN)`), optional open-cCRE ROC/PR + cross-CT specificity heatmap, and pipeline design ablations.
 * `evaluate_predictions(pred_atac, true_atac, *, metacell_key="metacell_id", cell_type_key="cell_type", library_norm_true=True) -> dict[str, float]`
 * `evaluate_open_ccre_recovery(pred_atac, measured_atac, *, min_overlap_bp=50, score_agg="max_group", group_key="metacell_id", cell_type_key="cell_type", cell_type_ccre_classes=("dELS",), min_ct_open_frac=0.05, min_ct_fold_change=2.0, min_ct_peaks=10) -> OpenCCRERecoveryResult`
 

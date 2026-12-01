@@ -170,6 +170,25 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
 
     ccre_classes = tuple(c.strip() for c in args.ccre_classes.split(",") if c.strip())
     open_chroms = tuple(c.strip() for c in args.open_ccre_chroms.split(",") if c.strip())
+    ablation_k_vals: tuple[int, ...] = ()
+    if args.ablation_k_values:
+        parsed_ks: list[int] = []
+        for tok in args.ablation_k_values.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            try:
+                kv = int(tok)
+            except ValueError as exc:
+                raise SystemExit(
+                    f"Error: --ablation-k-values must be comma-separated integers >= 2 (got {tok!r})."
+                ) from exc
+            if kv < 2:
+                raise SystemExit(
+                    f"Error: every value in --ablation-k-values must be >= 2 (got {kv})."
+                )
+            parsed_ks.append(kv)
+        ablation_k_vals = tuple(dict.fromkeys(parsed_ks))
 
     # Avoid double-rendering HTML when the user specifies an explicit --html-report path.
     auto_render_in_output_dir = (not args.no_html_report) and (args.html_report is None)
@@ -180,6 +199,8 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
         auto_cluster_single_sample=args.auto_cluster_cell_types,
         auto_cluster_modality=args.auto_cluster_modality,
         auto_cluster_resolution=args.auto_cluster_resolution,
+        evaluate_wnn_clusters=not args.no_wnn_clusters,
+        wnn_cluster_resolution=args.wnn_resolution,
         rna_mod_key=args.rna_mod_key,
         atac_mod_key=args.atac_mod_key,
         rna_counts_layer=args.rna_counts_layer,
@@ -215,9 +236,12 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
         run_open_ccre_recovery=args.run_open_ccre,
         open_ccre_chroms=open_chroms,
         open_ccre_max_windows=args.open_ccre_max_windows,
+        run_ablations=args.run_ablations or bool(ablation_k_vals),
+        ablation_k_values=ablation_k_vals,
         cache_dir=_expand_path(args.cache_dir),
         output_dir=_expand_path(args.output_dir),
         generate_html_report=auto_render_in_output_dir,
+        save_figures=not args.no_save_figures,
         include_umap_in_report=not args.no_umap,
         report_title=args.report_title,
         max_workers=args.max_workers,
@@ -289,15 +313,105 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
         ]
         print(report.setup2_summary[cols2].to_string(float_format=lambda v: f"{v:.4f}"))
 
+    if report.setup1_wnn_summary is not None:
+        wnn_k = report.metadata.get("n_wnn_clusters", 0)
+        wnn_be = report.metadata.get("wnn_cluster_backend", "wnn")
+        print(
+            f"\n=== Unbiased Paired WNN Cluster-Label Evaluation — Setup 1 "
+            f"({wnn_k} clusters, {wnn_be}) ==="
+        )
+        cols_w1 = [
+            c
+            for c in [
+                "strategy",
+                "lt_f1_rna2atac_mean",
+                "lt_f1_atac2rna_mean",
+                "asw_cell_type_mean",
+                "leiden_ari_mean",
+                "bio_score_mean",
+                "mixing_score_mean",
+                "scib_overall_mean",
+            ]
+            if c in report.setup1_wnn_summary.columns
+        ]
+        print(report.setup1_wnn_summary[cols_w1].to_string(float_format=lambda v: f"{v:.4f}"))
+
+    if report.setup2_wnn_summary is not None:
+        wnn_k = report.metadata.get("n_wnn_clusters", 0)
+        wnn_be = report.metadata.get("wnn_cluster_backend", "wnn")
+        print(
+            f"\n=== Unbiased Paired WNN Cluster-Label Evaluation — Setup 2 "
+            f"({wnn_k} clusters, {wnn_be}) ==="
+        )
+        cols_w2 = [
+            c
+            for c in [
+                "strategy",
+                "lt_f1_rna2atac",
+                "lt_f1_atac2rna",
+                "asw_cell_type",
+                "leiden_ari",
+                "bio_score",
+                "mixing_score",
+                "scib_overall",
+                "scib_overall_batch",
+            ]
+            if c in report.setup2_wnn_summary.columns
+        ]
+        print(report.setup2_wnn_summary[cols_w2].to_string(float_format=lambda v: f"{v:.4f}"))
+
+    if report.gold_standard_wnn is not None:
+        gs = report.gold_standard_wnn
+        print(f"\n=== Gold Standard Reference (Paired Multiome WNN, backend={gs.backend}) ===")
+        if gs.metrics_cell_type and "scib_overall" in gs.metrics_cell_type:
+            m_ct = gs.metrics_cell_type
+            print(
+                f"  Provided Labels : scIB={m_ct.get('scib_overall', float('nan')):.4f} | "
+                f"Bio={m_ct.get('bio_score', float('nan')):.4f} | "
+                f"iLISI={m_ct.get('ilisi_norm', float('nan')):.4f} | "
+                f"F1={m_ct.get('lt_f1_rna2atac', float('nan')):.3f}/"
+                f"{m_ct.get('lt_f1_atac2rna', float('nan')):.3f}"
+            )
+        if gs.metrics_wnn and "scib_overall" in gs.metrics_wnn:
+            m_w = gs.metrics_wnn
+            print(
+                f"  Paired WNN Clus : scIB={m_w.get('scib_overall', float('nan')):.4f} | "
+                f"Bio={m_w.get('bio_score', float('nan')):.4f} | "
+                f"ARI={m_w.get('leiden_ari', float('nan')):.4f} | "
+                f"F1={m_w.get('lt_f1_rna2atac', float('nan')):.3f}/"
+                f"{m_w.get('lt_f1_atac2rna', float('nan')):.3f}"
+            )
+
+    if report.ablation_weight_methods is not None:
+        print("\n=== Pipeline Ablation: Soft-Weight Propagation (0 Extra API Calls) ===")
+        print(report.ablation_weight_methods.to_string(float_format=lambda v: f"{v:.4f}"))
+
+    if report.ablation_denoising is not None:
+        print("\n=== Pipeline Ablation: ATAC w-kNN Denoising (0 Extra API Calls) ===")
+        print(report.ablation_denoising.to_string(float_format=lambda v: f"{v:.4f}"))
+
+    if report.ablation_k_sweep is not None:
+        print("\n=== Pipeline Ablation: Metacell Granularity (K) Sweep ===")
+        print(report.ablation_k_sweep.to_string(float_format=lambda v: f"{v:.4f}"))
+
     if args.html_report and not args.no_html_report:
         try:
-            html_path = report.generate_html_report(Path(args.html_report).expanduser())
+            custom_fig_dir = (
+                Path(args.output_dir).expanduser() / "figures"
+                if (args.output_dir and not args.no_save_figures)
+                else None
+            )
+            html_path = report.generate_html_report(
+                Path(args.html_report).expanduser(),
+                figures_dir=custom_fig_dir,
+            )
             print(f"\nSaved self-contained HTML web report to {html_path}")
             if args.output_dir:
                 meta_file = Path(args.output_dir).expanduser() / "metadata.json"
                 if meta_file.exists():
                     meta_doc = json.loads(meta_file.read_text(encoding="utf-8"))
                     meta_doc["html_report"] = str(html_path)
+                    meta_doc["figures"] = {k: str(v) for k, v in report.figure_paths.items()}
                     tmp_meta = meta_file.with_name(f"{meta_file.name}.{os.getpid()}.tmp")
                     try:
                         tmp_meta.write_text(json.dumps(meta_doc, indent=2), encoding="utf-8")
@@ -312,6 +426,10 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
             )
     elif report.html_report_path is not None:
         print(f"\nSaved self-contained HTML web report to {report.html_report_path}")
+
+    if report.figure_paths:
+        fig_parent = next(iter(report.figure_paths.values())).parent
+        print(f"Saved {len(report.figure_paths)} standalone slide PNG figure(s) to {fig_parent}")
 
     if args.output_dir:
         print(f"Saved full benchmark tables, metadata, and embeddings to {args.output_dir}")
@@ -411,15 +529,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bench.add_argument(
         "--auto-cluster-modality",
-        default="joint",
-        choices=["joint", "rna", "atac"],
-        help="Modality used for --auto-cluster-cell-types (default: joint).",
+        default="wnn",
+        choices=["wnn", "joint", "rna", "atac"],
+        help="Modality/method used for --auto-cluster-cell-types (default: wnn via Muon WNN).",
     )
     p_bench.add_argument(
         "--auto-cluster-resolution",
         type=float,
         default=0.6,
         help="Leiden resolution for --auto-cluster-cell-types (default: 0.6).",
+    )
+    p_bench.add_argument(
+        "--no-wnn-clusters",
+        action="store_true",
+        help="Disable unbiased Paired Multiome WNN cluster-label evaluation alongside provided labels.",
+    )
+    p_bench.add_argument(
+        "--wnn-resolution",
+        type=float,
+        default=0.6,
+        help="Leiden resolution for unbiased Paired Multiome WNN gold-standard clusters (default: 0.6).",
     )
     p_bench.add_argument("--rna-counts-layer", default=None)
     p_bench.add_argument("--atac-counts-layer", default=None)
@@ -477,6 +606,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--run-open-ccre", action="store_true")
     p_bench.add_argument("--open-ccre-chroms", default="chr22")
     p_bench.add_argument("--open-ccre-max-windows", type=int, default=None)
+    p_bench.add_argument(
+        "--run-ablations",
+        action="store_true",
+        help="Run paired Half-A soft-weight propagation and ATAC w-kNN denoising ablations (0 extra API calls).",
+    )
+    p_bench.add_argument(
+        "--ablation-k-values",
+        default="",
+        help="Optional comma-separated metacell counts per sample for a K-sweep ablation (e.g. '7,15,30').",
+    )
     p_bench.add_argument("--cache-dir", default="cache/multiome_benchmark_v3")
     p_bench.add_argument("--output-dir", default="results/multiome_benchmark")
     p_bench.add_argument(
@@ -489,6 +628,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-html-report",
         action="store_true",
         help="Skip generating the self-contained HTML web report.",
+    )
+    p_bench.add_argument(
+        "--no-save-figures",
+        action="store_true",
+        help="Skip exporting standalone 220-DPI PNG slide figures into <output-dir>/figures/.",
     )
     p_bench.add_argument(
         "--no-umap",
