@@ -476,8 +476,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pred.add_argument("--gene-id-col", default=None, help="Column in .var with Ensembl gene IDs.")
     p_pred.add_argument("--target-k", type=int, default=20, help="Target number of metacells.")
-    p_pred.add_argument("--min-cells-per-metacell", type=int, default=15)
-    p_pred.add_argument("--sampling", default="core", choices=["core", "random"])
+    p_pred.add_argument(
+        "--min-cells-per-metacell",
+        type=int,
+        default=15,
+        help="Minimum cells per metacell before kNN cluster merging (default: 15).",
+    )
+    p_pred.add_argument(
+        "--sampling",
+        default="core",
+        choices=["core", "random"],
+        help="How to pick <=256 conditioning cells per metacell: 'core' (nearest centroid) or 'random'.",
+    )
     p_pred.add_argument(
         "--protocol",
         default="10x_scatac",
@@ -486,21 +496,51 @@ def build_parser() -> argparse.ArgumentParser:
             "'10x_scatac_bowtie2', 'share_seq', 'easy_sci_atac', 'sci_atac', 'mean_all', or 'regex:...')."
         ),
     )
-    p_pred.add_argument("--peak-agg", default="mean", choices=["mean", "sum", "max"])
+    p_pred.add_argument(
+        "--peak-agg",
+        default="mean",
+        choices=["mean", "sum", "max"],
+        help="Signal aggregation over bins inside each target peak (default: mean).",
+    )
     p_pred.add_argument(
         "--weight-method",
         default="knn_diffusion",
         choices=["knn_diffusion", "topk_rbf", "gmm", "hard"],
+        help="Soft cell-to-metacell propagation weight method (default: knn_diffusion).",
     )
-    p_pred.add_argument("--top-m", type=int, default=4)
-    p_pred.add_argument("--window-length", type=int, default=1_048_576)
-    p_pred.add_argument("--edge-margin", type=int, default=32_768)
-    p_pred.add_argument("--max-workers", type=int, default=1)
-    p_pred.add_argument("--cache-dir", default="cache/ag2_sc_atac")
+    p_pred.add_argument(
+        "--top-m",
+        type=int,
+        default=4,
+        help="Max metacells contributing soft weight to each single cell (default: 4).",
+    )
+    p_pred.add_argument(
+        "--window-length",
+        type=int,
+        default=1_048_576,
+        help="AlphaGenome 2 genomic prediction window size in bp (default: 1048576).",
+    )
+    p_pred.add_argument(
+        "--edge-margin",
+        type=int,
+        default=32_768,
+        help="Minimum distance from window boundary to any packed peak in bp (default: 32768).",
+    )
+    p_pred.add_argument(
+        "--max-workers",
+        type=int,
+        default=1,
+        help="Concurrent AG2 API worker threads (default: 1).",
+    )
+    p_pred.add_argument(
+        "--cache-dir",
+        default="cache/ag2_sc_atac",
+        help="Content-addressed disk cache directory for AG2 predictions.",
+    )
     p_pred.add_argument(
         "--dry-run", action="store_true", help="Estimate API budget without calling AG2."
     )
-    p_pred.add_argument("--seed", type=int, default=42)
+    p_pred.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
     p_pred.set_defaults(func=_cmd_predict)
 
     p_bench = sub.add_parser(
@@ -550,9 +590,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.6,
         help="Leiden resolution for unbiased Paired Multiome WNN gold-standard clusters (default: 0.6).",
     )
-    p_bench.add_argument("--rna-counts-layer", default=None)
-    p_bench.add_argument("--atac-counts-layer", default=None)
-    p_bench.add_argument("--gene-id-col", default=None)
+    p_bench.add_argument(
+        "--rna-counts-layer",
+        default=None,
+        help="RNA .layers key holding raw integer UMI counts (omit if RNA .X already holds raw counts).",
+    )
+    p_bench.add_argument(
+        "--atac-counts-layer",
+        default=None,
+        help="ATAC .layers key holding raw peak/fragment counts (omit if ATAC .X already holds raw counts).",
+    )
+    p_bench.add_argument(
+        "--gene-id-col",
+        default=None,
+        help="Column in RNA .var with human Ensembl IDs (ENSG...) when .var_names are gene symbols.",
+    )
     p_bench.add_argument(
         "--gene-annotation",
         default=None,
@@ -571,41 +623,159 @@ def build_parser() -> argparse.ArgumentParser:
         help="Reuse pooled Half-B ATAC windows across Setup 1 & 2 ('shared_atac', 50%% fewer calls) "
         "or select isolated windows per sample in Setup 1.",
     )
-    p_bench.add_argument("--atac-fraction", type=float, default=0.5)
-    p_bench.add_argument("--no-encode-ccres", action="store_true")
-    p_bench.add_argument("--encode-ccre-dir", default="data/encode_ccres")
-    p_bench.add_argument("--ccre-classes", default="dELS")
-    p_bench.add_argument("--max-windows", type=int, default=6)
-    p_bench.add_argument("--max-ccres-per-window", type=int, default=150)
-    p_bench.add_argument("--target-k-per-sample", type=int, default=None)
-    p_bench.add_argument("--cells-per-metacell", type=int, default=80)
-    p_bench.add_argument("--min-k-per-sample", type=int, default=8)
-    p_bench.add_argument("--max-k-per-sample", type=int, default=30)
-    p_bench.add_argument("--min-cells-per-metacell", type=int, default=15)
-    p_bench.add_argument("--sampling", default="core", choices=["core", "random"])
+    p_bench.add_argument(
+        "--atac-fraction",
+        type=float,
+        default=0.5,
+        help="Fraction of cells assigned to the ATAC-only half in the disjoint split (default: 0.5).",
+    )
+    p_bench.add_argument(
+        "--no-encode-ccres",
+        action="store_true",
+        help="Use native ATAC peaks instead of mapping onto universal ENCODE Registry V4 GRCh38 cCREs.",
+    )
+    p_bench.add_argument(
+        "--encode-ccre-dir",
+        default="data/encode_ccres",
+        help="Cache directory for downloading/reading the ENCODE V4 GRCh38 cCRE catalog.",
+    )
+    p_bench.add_argument(
+        "--ccre-classes",
+        default="dELS",
+        help="Comma-separated ENCODE cCRE classes to select for integration (default: dELS).",
+    )
+    p_bench.add_argument(
+        "--max-windows",
+        type=int,
+        default=6,
+        help="Max number of 1-Mb AlphaGenome 2 genomic windows selected across the genome "
+        "(default: 6; total AG2 API calls = sum_s K_s * windows, scoring up to "
+        "--max-ccres-per-window enhancers per 1-Mb window).",
+    )
+    p_bench.add_argument(
+        "--max-ccres-per-window",
+        type=int,
+        default=150,
+        help="Max target cCREs/peaks retained inside each selected 1-Mb genomic window (default: 150).",
+    )
+    p_bench.add_argument(
+        "--target-k-per-sample",
+        type=int,
+        default=None,
+        help="Fixed metacell count K per sample (default: None, auto-scaled via --cells-per-metacell).",
+    )
+    p_bench.add_argument(
+        "--cells-per-metacell",
+        type=int,
+        default=80,
+        help="Target RNA cells per metacell for adaptive K sizing when --target-k-per-sample is unset (default: 80).",
+    )
+    p_bench.add_argument(
+        "--min-k-per-sample",
+        type=int,
+        default=8,
+        help="Lower bound on adaptive metacells K per sample (default: 8).",
+    )
+    p_bench.add_argument(
+        "--max-k-per-sample",
+        type=int,
+        default=30,
+        help="Upper bound on adaptive metacells K per sample (default: 30).",
+    )
+    p_bench.add_argument(
+        "--min-cells-per-metacell",
+        type=int,
+        default=15,
+        help="Minimum cells per metacell before kNN cluster merging (default: 15).",
+    )
+    p_bench.add_argument(
+        "--sampling",
+        default="core",
+        choices=["core", "random"],
+        help="How to sample <=256 conditioning cells per metacell: 'core' (nearest centroid) or 'random'.",
+    )
     p_bench.add_argument(
         "--weight-method",
         default="knn_diffusion",
         choices=["knn_diffusion", "topk_rbf", "gmm", "hard"],
+        help="Soft cell-to-metacell propagation weight method (default: knn_diffusion).",
     )
-    p_bench.add_argument("--top-m", type=int, default=4)
-    p_bench.add_argument("--protocol", default="10x_scatac")
-    p_bench.add_argument("--no-denoise", action="store_true")
-    p_bench.add_argument("--include-raw-atac", action="store_true")
+    p_bench.add_argument(
+        "--top-m",
+        type=int,
+        default=4,
+        help="Max metacells contributing soft weight per single cell (default: 4).",
+    )
+    p_bench.add_argument(
+        "--protocol",
+        default="10x_scatac",
+        help="AlphaGenome 2 SC_ATAC protocol channel (default: 10x_scatac).",
+    )
+    p_bench.add_argument(
+        "--no-denoise",
+        action="store_true",
+        help="Disable ATAC-only weighted-kNN diffusion denoising prior to integration.",
+    )
+    p_bench.add_argument(
+        "--include-raw-atac",
+        action="store_true",
+        help="Also run all integration strategies on raw un-denoised ATAC alongside denoised ATAC.",
+    )
     p_bench.add_argument(
         "--feature-scaling",
         default="per_modality",
         choices=["per_modality", "per_batch"],
+        help="Z-score feature scaling scope before SVD/CCA/Harmony (default: per_modality).",
     )
-    p_bench.add_argument("--n-components", type=int, default=20)
-    p_bench.add_argument("--harmony-theta", type=float, default=2.0)
-    p_bench.add_argument("--no-snapatac2", action="store_true")
-    p_bench.add_argument("--no-ot", action="store_true")
-    p_bench.add_argument("--include-glue", action="store_true")
-    p_bench.add_argument("--glue-max-epochs", type=int, default=80)
-    p_bench.add_argument("--run-open-ccre", action="store_true")
-    p_bench.add_argument("--open-ccre-chroms", default="chr22")
-    p_bench.add_argument("--open-ccre-max-windows", type=int, default=None)
+    p_bench.add_argument(
+        "--n-components",
+        type=int,
+        default=20,
+        help="Latent embedding dimensionality for PCA/LSI/CCA/SVD/Spectral (default: 20).",
+    )
+    p_bench.add_argument(
+        "--harmony-theta",
+        type=float,
+        default=2.0,
+        help="Harmony diversity clustering penalty theta (default: 2.0).",
+    )
+    p_bench.add_argument(
+        "--no-snapatac2",
+        action="store_true",
+        help="Skip SnapATAC2 cosine spectral embedding methods.",
+    )
+    p_bench.add_argument(
+        "--no-ot",
+        action="store_true",
+        help="Skip POT Sinkhorn Optimal Transport alignment methods.",
+    )
+    p_bench.add_argument(
+        "--include-glue",
+        action="store_true",
+        help="Include Strategy 4 scglue (GLUE) neural baseline (slower; requires torch + scglue).",
+    )
+    p_bench.add_argument(
+        "--glue-max-epochs",
+        type=int,
+        default=80,
+        help="Max training epochs for GLUE when --include-glue is set (default: 80).",
+    )
+    p_bench.add_argument(
+        "--run-open-ccre",
+        action="store_true",
+        help="Also run unbiased open-vs-closed ENCODE cCRE peak-overlap & cross-CT specificity benchmark.",
+    )
+    p_bench.add_argument(
+        "--open-ccre-chroms",
+        default="chr22",
+        help="Comma-separated chromosomes for --run-open-ccre (default: chr22).",
+    )
+    p_bench.add_argument(
+        "--open-ccre-max-windows",
+        type=int,
+        default=None,
+        help="Optional cap on 1-Mb windows evaluated in --run-open-ccre (default: all windows on --open-ccre-chroms).",
+    )
     p_bench.add_argument(
         "--run-ablations",
         action="store_true",
@@ -616,8 +786,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="Optional comma-separated metacell counts per sample for a K-sweep ablation (e.g. '7,15,30').",
     )
-    p_bench.add_argument("--cache-dir", default="cache/multiome_benchmark_v3")
-    p_bench.add_argument("--output-dir", default="results/multiome_benchmark")
+    p_bench.add_argument(
+        "--cache-dir",
+        default="cache/multiome_benchmark_v3",
+        help="Content-addressed disk cache directory shared across samples/reruns (default: cache/multiome_benchmark_v3).",
+    )
+    p_bench.add_argument(
+        "--output-dir",
+        default="results/multiome_benchmark",
+        help="Output directory for CSV tables, embeddings .npz, HTML report, and slide PNGs.",
+    )
     p_bench.add_argument(
         "--html-report",
         default=None,
@@ -640,9 +818,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip computing UMAP plots inside the HTML web report.",
     )
     p_bench.add_argument("--report-title", default=None, help="Custom HTML web report title.")
-    p_bench.add_argument("--max-workers", type=int, default=4)
-    p_bench.add_argument("--dry-run", action="store_true")
-    p_bench.add_argument("--seed", type=int, default=42)
+    p_bench.add_argument(
+        "--max-workers",
+        type=int,
+        default=4,
+        help="Concurrent AG2 API worker threads per sample (default: 4).",
+    )
+    p_bench.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview metacells, selected 1-Mb windows, and exact AG2 API call budget without making API calls.",
+    )
+    p_bench.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
     p_bench.set_defaults(func=_cmd_benchmark)
 
     return parser

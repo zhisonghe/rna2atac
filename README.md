@@ -175,6 +175,7 @@ Remove `--dry-run` and specify `--cache-dir` and `--output-dir`. By default, the
 ```
 
 **Useful optional flags:**
+* `--max-windows 6` (and `--max-ccres-per-window 150`) — maximum number of **1-Mb AlphaGenome 2 genomic windows** selected across the genome by ATAC-only differential enhancer density (`select_da_ccre_windows`). Each AG2 API call scores one 1-Mb window for one metacell (up to 150 enhancers per window), so **total AG2 API calls $= (\sum_s K_s) \times \text{windows}$** (default `6` ≈ 600–900 enhancers; increase to `8–12` for very complex multi-tissue atlases, or lower to `3–4` for fast pilot runs).
 * `--wnn-resolution 0.6` / `--no-wnn-clusters` — controls unbiased **Paired Multiome WNN** gold-standard clustering (enabled by default: rescores every method's exact embeddings on paired WNN clusters, computes `gold_standard_wnn.csv`, and adds Column 1 `★ Gold Std (Paired WNN)` to the UMAP grid).
 * `--auto-cluster-cell-types --auto-cluster-modality wnn --auto-cluster-resolution 0.6` — for **single-sample** datasets with no cell-type labels, clusters the paired multiome (`wnn` via Muon WNN default, or `joint`, `rna`, `atac` Leiden) prior to the 50/50 split as proxy primary labels.
 * `--run-open-ccre --open-ccre-chroms chr22` — also runs the unbiased open-vs-closed ENCODE4 cCRE peak-overlap benchmark (adds ROC/PR curves, N×N cross-cell-type AUROC specificity heatmap, and class-stratified overlap tables).
