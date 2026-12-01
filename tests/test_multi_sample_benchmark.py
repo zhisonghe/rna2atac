@@ -1048,3 +1048,183 @@ def test_slide_ready_complete_benchmark_outputs_and_ablations(tmp_path: Path) ->
     assert parsed.run_ablations is True
     assert parsed.ablation_k_values == "7,15,30"
     assert parsed.no_save_figures is True
+
+
+def test_dry_run_prep_cache_reused_by_real_run_and_bit_identical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify --dry-run caches windows & metacells so the real run skips redundant prep bit-identically."""
+    import rna2atac.benchmark_suite as bs_mod
+
+    rna, atac, mock = _make_three_sample_mock_multiome(seed=83)
+    cache_cached = tmp_path / "cache_with_dry_run"
+    cache_fresh = tmp_path / "cache_fresh"
+
+    pred_cached = rna2atac.MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        cache_dir=cache_cached,
+        seed=83,
+    )
+
+    # 1. Dry-run populates <cache_dir>/prep_cache/ (windows + per-sample metacells) with 0 API calls.
+    dry_cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        evaluate_wnn_clusters=False,
+        setups=("per_sample",),
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=3,
+        min_cells_per_metacell=8,
+        denoise_k=10,
+        n_components=8,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=False,
+        cache_dir=cache_cached,
+        generate_html_report=False,
+        dry_run=True,
+        seed=83,
+    )
+    dry_res = rna2atac.run_multiome_benchmark(rna, atac, config=dry_cfg, predictor=pred_cached)
+    assert pred_cached.api_calls_made == 0
+    assert dry_res.metadata["window_prep_cache_hits"] == 0
+    assert dry_res.metadata["metacell_prep_cache_hits"] == 0
+    prep_dir = cache_cached / "prep_cache"
+    assert len(list(prep_dir.glob("da_windows_*.parquet"))) == 1
+    assert len(list(prep_dir.glob("metacells_*.npz"))) == 3
+
+    # 2. Subsequent real run MUST skip both select_da_ccre_windows AND RNA2ATAC.build_metacells!
+    def _must_not_run_da(*args: object, **kwargs: object) -> object:
+        raise AssertionError("select_da_ccre_windows should have been skipped via prep_cache!")
+
+    def _must_not_run_mc(*args: object, **kwargs: object) -> object:
+        raise AssertionError("RNA2ATAC.build_metacells should have been skipped via prep_cache!")
+
+    monkeypatch.setattr(bs_mod, "select_da_ccre_windows", _must_not_run_da)
+    monkeypatch.setattr(rna2atac.RNA2ATAC, "build_metacells", _must_not_run_mc)
+
+    real_cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        evaluate_wnn_clusters=False,
+        setups=("per_sample",),
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=3,
+        min_cells_per_metacell=8,
+        denoise_k=10,
+        n_components=8,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=False,
+        cache_dir=cache_cached,
+        generate_html_report=False,
+        dry_run=False,
+        seed=83,
+    )
+    res_from_cache = rna2atac.run_multiome_benchmark(
+        rna, atac, config=real_cfg, predictor=pred_cached
+    )
+    assert res_from_cache.metadata["window_prep_cache_hits"] == 1
+    assert res_from_cache.metadata["metacell_prep_cache_hits"] == 3
+    assert res_from_cache.setup1_summary is not None
+
+    # 3. Restore real functions and confirm fresh uncached run matches bit-identically!
+    monkeypatch.undo()
+    pred_fresh = rna2atac.MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        cache_dir=cache_fresh,
+        seed=83,
+    )
+    fresh_cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        evaluate_wnn_clusters=False,
+        setups=("per_sample",),
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=3,
+        min_cells_per_metacell=8,
+        denoise_k=10,
+        n_components=8,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=False,
+        cache_dir=cache_fresh,
+        generate_html_report=False,
+        dry_run=False,
+        seed=83,
+    )
+    res_fresh = rna2atac.run_multiome_benchmark(rna, atac, config=fresh_cfg, predictor=pred_fresh)
+    assert res_fresh.setup1_summary is not None
+    pd.testing.assert_frame_equal(res_from_cache.setup1_summary, res_fresh.setup1_summary)
+
+    # 4. Changing max_windows invalidates window cache while still reusing metacell cache!
+    changed_cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        evaluate_wnn_clusters=False,
+        setups=("per_sample",),
+        use_encode_ccres=False,
+        max_windows=2,
+        target_k_per_sample=3,
+        min_cells_per_metacell=8,
+        cache_dir=cache_cached,
+        generate_html_report=False,
+        dry_run=True,
+        seed=83,
+    )
+    res_changed = rna2atac.run_multiome_benchmark(
+        rna, atac, config=changed_cfg, predictor=pred_cached
+    )
+    assert res_changed.metadata["window_prep_cache_hits"] == 0
+    assert res_changed.metadata["metacell_prep_cache_hits"] == 3
+
+
+def test_ensembl_var_col_auto_detection_and_partial_valid_warning() -> None:
+    """Verify auto-detection of Ensembl `.var` column & warning when genes lack valid Ensembl IDs."""
+    from rna2atac.prep import prepare_raw_rna_counts, prepare_rna_anndata
+
+    mock = rna2atac.generate_mock_multiome(n_cells=60, n_genes=40, n_peaks=30, seed=91)
+    rna_sym = mock.rna.copy()
+
+    # Replace var_names with gene symbols, stash Ensembl IDs in var['gene_id'],
+    # and make 6 genes lack valid Ensembl IDs (NaN, empty string, non-ENSG symbol).
+    orig_ens = rna_sym.var_names.astype(str).tolist()
+    mixed_ens: list[object] = list(orig_ens)
+    mixed_ens[0] = np.nan
+    mixed_ens[1] = ""
+    mixed_ens[2] = "NOT_AN_ENSEMBL_ID"
+    mixed_ens[3] = None
+    mixed_ens[4] = "MT-CO1"
+    mixed_ens[5] = "NA"
+    rna_sym.var["gene_id"] = mixed_ens
+    rna_sym.var_names = pd.Index([f"SYM_{i}" for i in range(rna_sym.n_vars)])
+
+    # 1. gene_id_col=None auto-detects var['gene_id'], warns about both auto-detection & dropped genes.
+    with warnings.catch_warnings(record=True) as caught_auto:
+        warnings.simplefilter("always")
+        prep = prepare_rna_anndata(rna_sym, gene_id_col=None, n_pcs=5, n_neighbors=5)
+    assert prep.raw_counts_adata.n_vars == 34
+    assert all(g.startswith("ENSG") for g in prep.raw_counts_adata.var_names)
+    msgs_auto = [str(w.message) for w in caught_auto]
+    assert any("auto-detected" in m and "gene_id" in m for m in msgs_auto)
+    assert any("34 / 40 genes" in m and "dropping 6" in m for m in msgs_auto)
+
+    # 2. Explicit gene_id_col='gene_id' emits ONLY the dropped-gene warning (no auto-detect warning).
+    with warnings.catch_warnings(record=True) as caught_exp:
+        warnings.simplefilter("always")
+        raw_exp = prepare_raw_rna_counts(rna_sym, gene_id_col="gene_id")
+    assert raw_exp.n_vars == 34
+    msgs_exp = [str(w.message) for w in caught_exp]
+    assert not any("auto-detected" in m for m in msgs_exp)
+    assert any("34 / 40 genes" in m and "dropping 6" in m for m in msgs_exp)
+
+    # 3. Missing explicit gene_id_col raises a clear KeyError.
+    with pytest.raises(KeyError, match="nonexistent_col"):
+        prepare_raw_rna_counts(rna_sym, gene_id_col="nonexistent_col")

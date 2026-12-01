@@ -18,8 +18,11 @@ setups:
 from __future__ import annotations
 
 import contextlib
+import gc
+import hashlib
 import importlib
 import json
+import os
 import time
 import warnings
 from collections.abc import Sequence
@@ -31,9 +34,11 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 import scanpy as sc
+import scipy.sparse as sp
+from alphagenome.models.v2 import dna_client
 
 from rna2atac._matrix import as_csr_matrix, as_dataframe, l2_normalize_rows, valid_label_mask
-from rna2atac.ag2_client import BaseATACPredictor
+from rna2atac.ag2_client import AlphaGenome2Predictor, BaseATACPredictor
 from rna2atac.api import RNA2ATAC
 from rna2atac.ccres import (
     CCREVersion,
@@ -53,8 +58,15 @@ from rna2atac.disjoint_benchmark import (
 )
 from rna2atac.evaluate import OpenCCRERecoveryResult, evaluate_open_ccre_recovery
 from rna2atac.integrate import run_cross_modal_integration_benchmark
-from rna2atac.intervals import GRCH38_CHROM_LENGTHS, parse_peaks
+from rna2atac.intervals import (
+    GRCH38_CHROM_LENGTHS,
+    estimate_api_budget,
+    pack_peaks_into_intervals,
+    parse_peaks,
+)
 from rna2atac.metacells import SamplingMethod, WeightMethod
+from rna2atac.prep import _ENSEMBL_VAR_COL_CANDIDATES, prepare_raw_rna_counts
+from rna2atac.propagate import propagate_to_single_cells
 
 BenchmarkSetup = Literal["per_sample", "all_independent"]
 WindowSelectionMode = Literal["shared_atac", "per_sample_for_setup1"]
@@ -655,10 +667,16 @@ def _ensure_rna_gene_intervals(
 
     if gene_annotation_path is not None:
         ens_map, sym_map = _load_gene_intervals_from_annotation(Path(gene_annotation_path))
+        ens_col = (
+            gene_id_col if (gene_id_col is not None and gene_id_col in rna_var.columns) else None
+        )
+        if ens_col is None:
+            for cand in _ENSEMBL_VAR_COL_CANDIDATES:
+                if cand in rna_var.columns:
+                    ens_col = cand
+                    break
         ids_series = (
-            rna_var[gene_id_col].astype(str)
-            if gene_id_col is not None and gene_id_col in rna_var.columns
-            else rna.var_names.astype(str)
+            rna_var[ens_col].astype(str) if ens_col is not None else rna.var_names.astype(str)
         )
         sym_series = (
             rna_var["gene_symbol"].astype(str)
@@ -703,6 +721,8 @@ def load_multiome_input(
     mdata_obj: Any = None
     resolved_rna_key: str | None = None
     resolved_atac_key: str | None = None
+    rna_from_disk = False
+    atac_from_disk = False
 
     if atac is None and isinstance(data, tuple) and len(data) == 2:
         data, atac = data[0], data[1]
@@ -718,6 +738,8 @@ def load_multiome_input(
                     "Reading .h5mu files requires `mudata`. Install with `uv sync --extra integration`."
                 ) from exc
             mdata_obj = mudata.read_h5mu(path)
+            rna_from_disk = True
+            atac_from_disk = True
         else:
             raise ValueError(
                 f"Single path input {path} must be an `.h5mu` file; for `.h5ad`, pass both "
@@ -743,8 +765,16 @@ def load_multiome_input(
                 "Pass either a MuData/.h5mu object in `data`, or both `rna` (`data`) and `atac` "
                 "(AnnData objects or `.h5ad` paths)."
             )
-        rna_raw = ad.read_h5ad(data) if isinstance(data, (str, Path)) else data
-        atac_raw = ad.read_h5ad(atac) if isinstance(atac, (str, Path)) else atac
+        if isinstance(data, (str, Path)):
+            rna_from_disk = True
+            rna_raw = ad.read_h5ad(data)
+        else:
+            rna_raw = data
+        if isinstance(atac, (str, Path)):
+            atac_from_disk = True
+            atac_raw = ad.read_h5ad(atac)
+        else:
+            atac_raw = atac
         if not isinstance(rna_raw, ad.AnnData) or not isinstance(atac_raw, ad.AnnData):
             raise TypeError(
                 "Expected AnnData objects (or paths to .h5ad files) for `rna` and `atac`."
@@ -756,10 +786,15 @@ def load_multiome_input(
             f"Need at least 10 shared cell barcodes across RNA and ATAC `.obs_names`, "
             f"found {len(common_cells)}."
         )
-    rna_out = rna_raw[common_cells].copy()
-    atac_out = atac_raw[common_cells].copy()
 
-    # Copy requested raw count layers into `.X` on the aligned copies.
+    identical_cells = len(common_cells) == rna_raw.n_obs == atac_raw.n_obs and bool(
+        rna_raw.obs_names.equals(atac_raw.obs_names)
+    )
+    # Reuse freshly loaded disk objects directly when cells already match to halve peak RAM.
+    rna_out = rna_raw if (identical_cells and rna_from_disk) else rna_raw[common_cells].copy()
+    atac_out = atac_raw if (identical_cells and atac_from_disk) else atac_raw[common_cells].copy()
+
+    # Copy requested raw count layers into `.X`, then drop unused layers & `.raw` to save RAM.
     if rna_counts_layer is not None:
         if rna_counts_layer not in rna_out.layers:
             raise KeyError(
@@ -774,6 +809,15 @@ def load_multiome_input(
                 f"(available: {list(atac_out.layers.keys())})."
             )
         atac_out.X = as_csr_matrix(atac_out.layers[atac_counts_layer], copy=True)
+
+    for layer_name in list(rna_out.layers.keys()):
+        if layer_name is not None:
+            del rna_out.layers[layer_name]
+    for layer_name in list(atac_out.layers.keys()):
+        if layer_name is not None:
+            del atac_out.layers[layer_name]
+    rna_out.raw = None
+    atac_out.raw = None
 
     # Propagate sample_key & cell_type_key from MuData.obs or across modalities.
     if mdata_obj is not None and resolved_rna_key is not None and resolved_atac_key is not None:
@@ -790,12 +834,229 @@ def load_multiome_input(
             elif col in atac_out.obs.columns and col not in rna_out.obs.columns:
                 rna_out.obs[col] = atac_out.obs[col].to_numpy()
 
+    # Release container references before validation/coordinate parsing.
+    mdata_obj = None
+    del rna_raw, atac_raw
+    gc.collect()
+
     _validate_atac_counts(atac_out)
     atac_out = _ensure_atac_coordinates(atac_out)
     rna_out = _ensure_rna_gene_intervals(
         rna_out, gene_id_col=gene_id_col, gene_annotation_path=gene_annotation_path
     )
     return rna_out, atac_out
+
+
+def _fingerprint_anndata_for_cache(
+    adata: ad.AnnData,
+    *,
+    extra_var_cols: Sequence[str] = (),
+    params: dict[str, Any],
+) -> str:
+    """Compute a fast, bit-exact SHA-256 cache key over an AnnData matrix, names, and params."""
+    h = hashlib.sha256()
+    h.update(f"shape:{adata.n_obs}x{adata.n_vars}\x00".encode())
+    h.update("\x00".join(adata.obs_names.astype(str).tolist()).encode("utf-8"))
+    h.update(b"\x01")
+    h.update("\x00".join(adata.var_names.astype(str).tolist()).encode("utf-8"))
+    h.update(b"\x01")
+
+    var_df = as_dataframe(adata.var)
+    for col in extra_var_cols:
+        if col in var_df.columns:
+            h.update(f"var:{col}:".encode())
+            h.update("\x00".join(var_df[col].astype(str).tolist()).encode("utf-8"))
+            h.update(b"\x01")
+
+    csr = as_csr_matrix(adata.X)
+    h.update(f"nnz:{csr.nnz}:{csr.data.dtype.str}\x00".encode())
+    h.update(memoryview(np.ascontiguousarray(csr.indptr)))
+    h.update(memoryview(np.ascontiguousarray(csr.indices)))
+    h.update(memoryview(np.ascontiguousarray(csr.data)))
+    h.update(b"\x02")
+    h.update(json.dumps(params, sort_keys=True, default=str).encode("utf-8"))
+    return h.hexdigest()[:20]
+
+
+def _da_windows_cache_key(
+    atac_half: ad.AnnData,
+    *,
+    ccres_df: pd.DataFrame | None,
+    config: BenchmarkConfig,
+    seed: int,
+) -> str:
+    """Build a collision-proof cache key for ATAC-only target cCRE/peak window selection."""
+    ccre_sig = "default_encode"
+    if ccres_df is not None:
+        ch = hashlib.sha256()
+        ch.update(f"n:{len(ccres_df)}\x00".encode())
+        for col in ("chrom", "start", "end", "peak_id"):
+            if col in ccres_df.columns:
+                ch.update("\x00".join(ccres_df[col].astype(str).tolist()).encode("utf-8"))
+                ch.update(b"\x01")
+        ccre_sig = ch.hexdigest()[:16]
+    params = {
+        "v": 1,
+        "use_encode_ccres": bool(config.use_encode_ccres),
+        "encode_ccre_version": str(config.encode_ccre_version),
+        "ccre_classes": list(config.ccre_classes),
+        "max_windows": int(config.max_windows),
+        "max_ccres_per_window": config.max_ccres_per_window,
+        "min_ccres_per_window": int(config.min_ccres_per_window),
+        "min_overlap_bp": int(config.min_overlap_bp),
+        "ccre_sig": ccre_sig,
+        "seed": int(seed),
+    }
+    return _fingerprint_anndata_for_cache(
+        atac_half,
+        extra_var_cols=("chrom", "start", "end", "peak_id"),
+        params=params,
+    )
+
+
+def _metacell_cache_key(
+    sub_rna: ad.AnnData,
+    *,
+    gene_id_col: str | None,
+    require_ensembl_ids: bool,
+    target_k: int,
+    min_cells_per_metacell: int,
+    max_cells_per_metacell: int | None,
+    sampling: SamplingMethod,
+    weight_method: WeightMethod,
+    top_m: int | None,
+    n_pcs: int,
+    n_neighbors: int,
+    seed: int,
+) -> str:
+    """Build a collision-proof cache key for per-sample RNA metacells and soft weights."""
+    extra_cols: tuple[str, ...]
+    if gene_id_col is not None:
+        extra_cols = (gene_id_col,)
+    elif require_ensembl_ids:
+        var_cols = set(as_dataframe(sub_rna.var).columns.astype(str).tolist())
+        extra_cols = tuple(c for c in _ENSEMBL_VAR_COL_CANDIDATES if c in var_cols)
+    else:
+        extra_cols = ()
+    params = {
+        "v": 1,
+        "gene_id_col": gene_id_col,
+        "require_ensembl_ids": bool(require_ensembl_ids),
+        "target_k": int(target_k),
+        "min_cells_per_metacell": int(min_cells_per_metacell),
+        "max_cells_per_metacell": max_cells_per_metacell,
+        "sampling": str(sampling),
+        "weight_method": str(weight_method),
+        "top_m": top_m,
+        "n_pcs": int(n_pcs),
+        "n_neighbors": int(n_neighbors),
+        "seed": int(seed),
+    }
+    return _fingerprint_anndata_for_cache(sub_rna, extra_var_cols=extra_cols, params=params)
+
+
+def _save_cached_metacells(
+    cache_dir: Path,
+    mc_key: str,
+    model: RNA2ATAC,
+) -> None:
+    """Atomically persist per-sample metacell labels, conditioning indices, and soft weights."""
+    if model.metacells is None:
+        return
+    prep_dir = cache_dir / "prep_cache"
+    prep_dir.mkdir(parents=True, exist_ok=True)
+    npz_path = prep_dir / f"metacells_{mc_key}.npz"
+    meta_path = prep_dir / f"metacells_{mc_key}.json"
+
+    kept_names = model.raw_counts_adata.obs_names.astype(str).to_numpy(dtype=str)
+    name_to_pos = {name: i for i, name in enumerate(kept_names.tolist())}
+    mc = model.metacells
+    w_csr = mc.weights.tocsr()
+
+    payload: dict[str, Any] = {
+        "kept_cell_names": kept_names,
+        "labels": np.asarray(mc.labels, dtype=str),
+        "metacell_names": np.asarray(mc.metacell_names, dtype=str),
+        "weights_data": np.asarray(w_csr.data, dtype=np.float64),
+        "weights_indices": np.asarray(w_csr.indices, dtype=np.int32),
+        "weights_indptr": np.asarray(w_csr.indptr, dtype=np.int32),
+        "weights_shape": np.asarray(w_csr.shape, dtype=np.int64),
+    }
+    for i, mc_name in enumerate(mc.metacell_names):
+        cond_names = mc.conditioning_adatas[mc_name].obs_names.astype(str).tolist()
+        payload[f"cond_idx_{i}"] = np.asarray([name_to_pos[n] for n in cond_names], dtype=np.int32)
+
+    pid = os.getpid()
+    tmp_npz = prep_dir / f"metacells_{mc_key}.{pid}.tmp.npz"
+    tmp_meta = prep_dir / f"metacells_{mc_key}.{pid}.tmp.json"
+    try:
+        np.savez_compressed(tmp_npz, **payload)
+        tmp_meta.write_text(
+            json.dumps(
+                {
+                    "v": 1,
+                    "resolution_used": float(mc.resolution_used),
+                    "weight_method": str(mc.weight_method),
+                    "n_metacells": len(mc.metacell_names),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        tmp_npz.replace(npz_path)
+        tmp_meta.replace(meta_path)
+    except Exception as exc:
+        tmp_npz.unlink(missing_ok=True)
+        tmp_meta.unlink(missing_ok=True)
+        warnings.warn(
+            f"Could not write metacell prep cache ({type(exc).__name__}: {exc}); continuing uncached.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+def _load_cached_metacells(
+    cache_dir: Path,
+    mc_key: str,
+    expected_kept_names: np.ndarray,
+) -> tuple[list[str], np.ndarray, sp.csr_matrix, list[np.ndarray], str] | None:
+    """Load cached metacells safely (`allow_pickle=False`), returning None on miss or mismatch."""
+    prep_dir = cache_dir / "prep_cache"
+    npz_path = prep_dir / f"metacells_{mc_key}.npz"
+    meta_path = prep_dir / f"metacells_{mc_key}.json"
+    if not (npz_path.exists() and meta_path.exists()):
+        return None
+    try:
+        meta_doc = json.loads(meta_path.read_text(encoding="utf-8"))
+        if int(meta_doc.get("v", 0)) != 1:
+            return None
+        with np.load(npz_path, allow_pickle=False) as data:
+            kept = np.asarray(data["kept_cell_names"], dtype=str)
+            if not np.array_equal(kept, expected_kept_names):
+                return None
+            mc_names = [str(x) for x in np.asarray(data["metacell_names"], dtype=str).tolist()]
+            labels = np.asarray(data["labels"], dtype=str)
+            w_shape_arr = np.asarray(data["weights_shape"], dtype=np.int64)
+            w_csr = sp.csr_matrix(
+                (
+                    np.asarray(data["weights_data"], dtype=np.float64),
+                    np.asarray(data["weights_indices"], dtype=np.int32),
+                    np.asarray(data["weights_indptr"], dtype=np.int32),
+                ),
+                shape=(int(w_shape_arr[0]), int(w_shape_arr[1])),
+            )
+            cond_indices = [
+                np.asarray(data[f"cond_idx_{i}"], dtype=np.int32) for i in range(len(mc_names))
+            ]
+        return (
+            mc_names,
+            labels,
+            w_csr,
+            cond_indices,
+            str(meta_doc.get("weight_method", "knn_diffusion")),
+        )
+    except Exception:
+        return None
 
 
 def _resolve_sample_target_k(
@@ -902,6 +1163,22 @@ def predict_per_sample(
     total_calls_made = 0
     total_cache_hits = 0
 
+    cache_path = Path(cache_dir) if cache_dir is not None else None
+    peaks_df_parsed = parse_peaks(peaks_df)
+    requires_windows = predictor.requires_windows if predictor is not None else True
+    require_ensembl_ids = predictor.requires_ensembl_ids if predictor is not None else True
+    effective_max_cells = (
+        predictor.max_conditioning_cells
+        if predictor is not None
+        else dna_client.MAX_CONDITIONING_CELLS
+    )
+    active_protocol = (
+        protocol
+        if protocol is not None
+        else (predictor.default_protocol if predictor is not None else "10x_scatac")
+    )
+    packed_windows_shared = pack_peaks_into_intervals(peaks_df_parsed) if requires_windows else []
+
     for s_idx, sample_name in enumerate(unique_samples):
         cell_idx = np.flatnonzero(sample_series == sample_name)
         sub_rna = rna_adata[cell_idx].copy()
@@ -914,55 +1191,150 @@ def predict_per_sample(
             max_k_per_sample=max_k_per_sample,
             min_cells_per_metacell=min_cells_per_metacell,
         )
+        n_pcs_s = min(30, max(2, n_s - 2))
+        n_nbrs_s = min(15, max(2, n_s - 1))
 
-        model = RNA2ATAC(
-            sub_rna,
-            peaks=peaks_df,
-            gene_id_col=gene_id_col,
-            protocol=protocol,
-            cache_dir=cache_dir,
-            predictor=predictor,
-            n_pcs=min(30, max(2, n_s - 2)),
-            n_neighbors=min(15, max(2, n_s - 1)),
-            seed=seed + s_idx,
-        )
-        model.build_metacells(
-            target_k=k_s,
-            min_cells_per_metacell=eff_min_cells,
-            sampling=sampling,
-            weight_method=weight_method,
-            top_m=top_m,
-        )
-        if predictor is None or predictor.requires_windows:
-            model.pack_windows()
-
-        budget = model.budget_summary()
-        n_mc = int(budget["n_metacells"])
-        n_win = int(budget.get("n_windows", 0))
-        planned_calls = int(budget.get("total_api_calls", 0))
-        total_calls_planned += planned_calls
+        mc_key: str | None = None
+        cached_mc: tuple[list[str], np.ndarray, sp.csr_matrix, list[np.ndarray], str] | None = None
+        raw_counts_cached: ad.AnnData | None = None
+        if cache_path is not None:
+            mc_key = _metacell_cache_key(
+                sub_rna,
+                gene_id_col=gene_id_col,
+                require_ensembl_ids=require_ensembl_ids,
+                target_k=k_s,
+                min_cells_per_metacell=eff_min_cells,
+                max_cells_per_metacell=effective_max_cells,
+                sampling=sampling,
+                weight_method=weight_method,
+                top_m=top_m,
+                n_pcs=n_pcs_s,
+                n_neighbors=n_nbrs_s,
+                seed=seed + s_idx,
+            )
+            prep_npz = cache_path / "prep_cache" / f"metacells_{mc_key}.npz"
+            if prep_npz.exists():
+                raw_counts_cached = prepare_raw_rna_counts(
+                    sub_rna,
+                    gene_id_col=gene_id_col,
+                    require_ensembl_ids=require_ensembl_ids,
+                )
+                cached_mc = _load_cached_metacells(
+                    cache_path,
+                    mc_key,
+                    raw_counts_cached.obs_names.astype(str).to_numpy(dtype=str),
+                )
 
         calls_made_s = 0
         cache_hits_s = 0
-        if not dry_run:
-            pred_s = model.predict(max_workers=max_workers, show_progress=show_progress)
-            if model.metacell_predictions is None:
-                raise RuntimeError(
-                    "Metacell predictions unexpectedly missing after `model.predict()`."
-                )
-            calls_made_s = int(model.metacell_predictions.api_calls_made)
-            cache_hits_s = int(model.metacell_predictions.cache_hits)
-            total_calls_made += calls_made_s
-            total_cache_hits += cache_hits_s
+        used_prep_cache = cached_mc is not None
 
-            # Prefix metacell IDs with sample name so IDs are unique across samples.
-            if "metacell_id" in pred_s.obs.columns:
-                pred_s.obs["metacell_id"] = [
-                    f"{sample_name}__{mc}" for mc in pred_s.obs["metacell_id"].astype(str)
-                ]
-            if sample_key is not None and sample_key not in pred_s.obs.columns:
-                pred_s.obs[sample_key] = sample_name
-            pred_chunks.append(pred_s)
+        if cached_mc is not None and raw_counts_cached is not None:
+            mc_names, mc_labels, w_csr, cond_indices, cached_w_method = cached_mc
+            n_mc = len(mc_names)
+            if requires_windows:
+                budget_d = estimate_api_budget(n_mc, packed_windows_shared)
+                n_win = int(budget_d["n_windows"])
+                planned_calls = int(budget_d["total_api_calls"])
+            else:
+                n_win = 0
+                planned_calls = 0
+            total_calls_planned += planned_calls
+
+            if not dry_run:
+                cond_adatas = {
+                    mc_name: raw_counts_cached[cond_indices[i]].copy()
+                    for i, mc_name in enumerate(mc_names)
+                }
+                active_predictor: BaseATACPredictor = (
+                    predictor
+                    if predictor is not None
+                    else AlphaGenome2Predictor(
+                        protocol=active_protocol,
+                        cache_dir=cache_path,
+                    )
+                )
+                mc_preds = active_predictor.predict_metacell_peaks_all_channels(
+                    conditioning_adatas=cond_adatas,
+                    metacell_names=mc_names,
+                    windows=packed_windows_shared,
+                    peaks_df=peaks_df_parsed,
+                    show_progress=show_progress,
+                    max_workers=max_workers,
+                )
+                calls_made_s = int(mc_preds.api_calls_made)
+                cache_hits_s = int(mc_preds.cache_hits)
+                total_calls_made += calls_made_s
+                total_cache_hits += cache_hits_s
+
+                mc_atac = mc_preds.select_protocol(active_protocol)
+                pred_s = propagate_to_single_cells(
+                    metacell_atac=mc_atac,
+                    weights=w_csr,
+                    peaks_df=peaks_df_parsed,
+                    cell_obs=raw_counts_cached.obs,
+                    metacell_names=mc_names,
+                    metacell_labels=mc_labels,
+                    scale="linear",
+                    protocol=str(active_protocol),
+                    weight_method=cached_w_method,
+                )
+                if "metacell_id" in pred_s.obs.columns:
+                    pred_s.obs["metacell_id"] = [
+                        f"{sample_name}__{mc}" for mc in pred_s.obs["metacell_id"].astype(str)
+                    ]
+                if sample_key is not None and sample_key not in pred_s.obs.columns:
+                    pred_s.obs[sample_key] = sample_name
+                pred_chunks.append(pred_s)
+        else:
+            model = RNA2ATAC(
+                sub_rna,
+                peaks=peaks_df_parsed,
+                gene_id_col=gene_id_col,
+                protocol=protocol,
+                cache_dir=cache_dir,
+                predictor=predictor,
+                n_pcs=n_pcs_s,
+                n_neighbors=n_nbrs_s,
+                seed=seed + s_idx,
+            )
+            model.build_metacells(
+                target_k=k_s,
+                min_cells_per_metacell=eff_min_cells,
+                sampling=sampling,
+                weight_method=weight_method,
+                top_m=top_m,
+            )
+            if cache_path is not None and mc_key is not None:
+                _save_cached_metacells(cache_path, mc_key, model)
+            if requires_windows:
+                model.pack_windows()
+
+            budget = model.budget_summary()
+            n_mc = int(budget["n_metacells"])
+            n_win = int(budget.get("n_windows", 0))
+            planned_calls = int(budget.get("total_api_calls", 0))
+            total_calls_planned += planned_calls
+
+            if not dry_run:
+                pred_s = model.predict(max_workers=max_workers, show_progress=show_progress)
+                if model.metacell_predictions is None:
+                    raise RuntimeError(
+                        "Metacell predictions unexpectedly missing after `model.predict()`."
+                    )
+                calls_made_s = int(model.metacell_predictions.api_calls_made)
+                cache_hits_s = int(model.metacell_predictions.cache_hits)
+                total_calls_made += calls_made_s
+                total_cache_hits += cache_hits_s
+
+                # Prefix metacell IDs with sample name so IDs are unique across samples.
+                if "metacell_id" in pred_s.obs.columns:
+                    pred_s.obs["metacell_id"] = [
+                        f"{sample_name}__{mc}" for mc in pred_s.obs["metacell_id"].astype(str)
+                    ]
+                if sample_key is not None and sample_key not in pred_s.obs.columns:
+                    pred_s.obs[sample_key] = sample_name
+                pred_chunks.append(pred_s)
 
         budget_rows.append(
             {
@@ -970,11 +1342,12 @@ def predict_per_sample(
                 "n_rna_cells": int(n_s),
                 "target_k": int(k_s),
                 "actual_k": n_mc,
-                "n_peaks": int(len(peaks_df)),
+                "n_peaks": int(len(peaks_df_parsed)),
                 "n_windows": n_win,
                 "planned_api_calls": planned_calls,
                 "api_calls_made": calls_made_s,
                 "cache_hits": cache_hits_s,
+                "prep_cache_hit": bool(used_prep_cache),
             }
         )
 
@@ -1024,8 +1397,39 @@ def _select_target_features_from_atac(
     ccres_df: pd.DataFrame | None,
     config: BenchmarkConfig,
     seed: int,
-) -> tuple[ad.AnnData, pd.DataFrame]:
-    """Map Half B ATAC to ENCODE cCREs (or keep native peaks) and select DA target windows."""
+    dry_run: bool = False,
+) -> tuple[ad.AnnData | None, pd.DataFrame, bool]:
+    """Map Half B ATAC to ENCODE cCREs (or keep native peaks) and select DA target windows.
+
+    When `config.cache_dir` is set, caches the selected `peaks_df` under
+    `<cache_dir>/prep_cache/da_windows_<hash>.parquet` so a subsequent real run after
+    `--dry-run` skips loading the full 2.35M ENCODE cCRE catalog, ATAC TF-IDF LSI, and ATAC
+    Leiden clustering completely.
+    """
+    cache_file: Path | None = None
+    if config.cache_dir is not None:
+        win_key = _da_windows_cache_key(atac_half, ccres_df=ccres_df, config=config, seed=seed)
+        cache_file = Path(config.cache_dir) / "prep_cache" / f"da_windows_{win_key}.parquet"
+        if cache_file.exists():
+            try:
+                cached_df = pd.read_parquet(cache_file)
+                if len(cached_df) > 0 and {"chrom", "start", "end", "peak_id"}.issubset(
+                    cached_df.columns
+                ):
+                    if dry_run:
+                        return None, cached_df, True
+                    if config.use_encode_ccres:
+                        atac_mapped_fast = map_atac_to_ccres(
+                            atac_half,
+                            cached_df,
+                            min_overlap_bp=config.min_overlap_bp,
+                            drop_empty_ccres=False,
+                        )
+                        return atac_mapped_fast, cached_df, True
+                    return atac_half, cached_df, True
+            except Exception:
+                pass
+
     if config.use_encode_ccres:
         active_ccres = (
             ccres_df
@@ -1035,7 +1439,7 @@ def _select_target_features_from_atac(
                 data_dir=config.encode_ccre_dir,
             )
         )
-        atac_mapped = map_atac_to_ccres(
+        atac_mapped: ad.AnnData = map_atac_to_ccres(
             atac_half, active_ccres, min_overlap_bp=config.min_overlap_bp
         )
         selected_df = select_da_ccre_windows(
@@ -1047,18 +1451,35 @@ def _select_target_features_from_atac(
             min_ccres_per_window=min(config.min_ccres_per_window, max(5, atac_mapped.n_vars // 4)),
             seed=seed,
         )
-        return atac_mapped, selected_df
+        out_atac: ad.AnnData | None = None if dry_run else atac_mapped
+    else:
+        selected_df = select_da_ccre_windows(
+            atac_half,
+            lsi_source_atac=atac_half,
+            ccre_classes=(),
+            max_windows=config.max_windows,
+            max_ccres_per_window=config.max_ccres_per_window,
+            min_ccres_per_window=min(config.min_ccres_per_window, max(5, atac_half.n_vars // 4)),
+            seed=seed,
+        )
+        out_atac = None if dry_run else atac_half
 
-    selected_df = select_da_ccre_windows(
-        atac_half,
-        lsi_source_atac=atac_half,
-        ccre_classes=(),
-        max_windows=config.max_windows,
-        max_ccres_per_window=config.max_ccres_per_window,
-        min_ccres_per_window=min(config.min_ccres_per_window, max(5, atac_half.n_vars // 4)),
-        seed=seed,
-    )
-    return atac_half, selected_df
+    if cache_file is not None:
+        tmp_pq = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.tmp")
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            selected_df.to_parquet(tmp_pq, index=False)
+            tmp_pq.replace(cache_file)
+        except Exception as exc:
+            tmp_pq.unlink(missing_ok=True)
+            warnings.warn(
+                f"Could not write window-selection prep cache ({type(exc).__name__}: {exc}); "
+                "continuing uncached.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+    return out_atac, selected_df, False
 
 
 def _aggregate_setup1_tables(per_sample_df: pd.DataFrame) -> pd.DataFrame:
@@ -1941,14 +2362,21 @@ def run_multiome_benchmark(
             )
 
     # Stratified 50/50 split per sample so Setup 1 and Setup 2 share identical cell partitions.
+    n_cells_total = int(rna_full.n_obs)
     split_all = split_multiome_disjoint(
         rna_full,
         atac_full,
         atac_fraction=cfg.atac_fraction,
         stratify_key=active_cell_type_key,
         sample_key=active_sample_key,
+        include_heldout=not cfg.dry_run,
         seed=cfg.seed,
     )
+    if cfg.dry_run and not cfg.run_open_ccre_recovery:
+        # Release full-dataset matrices immediately during dry-run to cut peak RAM in half.
+        rna_full = ad.AnnData()
+        atac_full = ad.AnnData()
+        gc.collect()
 
     run_setup1 = "per_sample" in cfg.setups
     run_setup2 = ("all_independent" in cfg.setups) and (active_sample_key is not None)
@@ -1980,6 +2408,7 @@ def run_multiome_benchmark(
     shared_atac_mapped: ad.AnnData | None = None
     shared_peaks_df: pd.DataFrame | None = None
     shared_pred_res: PerSamplePredictionResult | None = None
+    window_prep_cache_hits = 0
 
     need_shared = (
         target_peaks_df is not None
@@ -2003,19 +2432,23 @@ def run_multiome_benchmark(
                     stacklevel=2,
                 )
             shared_peaks_df = parsed_targets.loc[primary_t].reset_index(drop=True)
-            shared_atac_mapped = map_atac_to_ccres(
-                split_all.atac_half,
-                shared_peaks_df,
-                min_overlap_bp=cfg.min_overlap_bp,
-                drop_empty_ccres=False,
-            )
+            if not cfg.dry_run:
+                shared_atac_mapped = map_atac_to_ccres(
+                    split_all.atac_half,
+                    shared_peaks_df,
+                    min_overlap_bp=cfg.min_overlap_bp,
+                    drop_empty_ccres=False,
+                )
         else:
-            shared_atac_mapped, shared_peaks_df = _select_target_features_from_atac(
+            shared_atac_mapped, shared_peaks_df, win_hit = _select_target_features_from_atac(
                 split_all.atac_half,
                 ccres_df=ccres_df,
                 config=cfg,
                 seed=cfg.seed,
+                dry_run=cfg.dry_run,
             )
+            if win_hit:
+                window_prep_cache_hits += 1
         shared_pred_res = predict_per_sample(
             split_all.rna_half,
             shared_peaks_df,
@@ -2050,12 +2483,15 @@ def run_multiome_benchmark(
     ):
         for s_idx, s_name in enumerate(sample_names):
             split_s = _slice_disjoint_split(split_all, active_sample_key, s_name)
-            mapped_s, peaks_s = _select_target_features_from_atac(
+            mapped_s, peaks_s, win_hit_s = _select_target_features_from_atac(
                 split_s.atac_half,
                 ccres_df=ccres_df,
                 config=cfg,
                 seed=cfg.seed + s_idx,
+                dry_run=cfg.dry_run,
             )
+            if win_hit_s:
+                window_prep_cache_hits += 1
             pred_s_res = predict_per_sample(
                 split_s.rna_half,
                 peaks_s,
@@ -2080,7 +2516,7 @@ def run_multiome_benchmark(
             b_s["sample"] = s_name
             b_s.insert(0, "scope", "setup1_per_sample_windows")
             budget_frames.append(b_s)
-            if not cfg.dry_run and pred_s_res.pred_atac is not None:
+            if not cfg.dry_run and pred_s_res.pred_atac is not None and mapped_s is not None:
                 selected_ids = peaks_s["peak_id"].tolist()
                 per_sample_setup1_inputs[s_name] = (
                     split_s,
@@ -2171,6 +2607,11 @@ def run_multiome_benchmark(
                 k_sweep_preds[int(k_val)] = k_res.pred_atac
 
     budget_table = pd.concat(budget_frames, ignore_index=True) if budget_frames else pd.DataFrame()
+    metacell_prep_cache_hits = (
+        int(budget_table["prep_cache_hit"].astype(bool).sum())
+        if "prep_cache_hit" in budget_table.columns
+        else 0
+    )
 
     if cfg.dry_run:
         return MultiomeBenchmarkResult(
@@ -2179,13 +2620,15 @@ def run_multiome_benchmark(
             budget_table=budget_table,
             metadata={
                 "dry_run": True,
-                "n_cells_total": int(rna_full.n_obs),
+                "n_cells_total": n_cells_total,
                 "n_rna_half": int(split_all.rna_half.n_obs),
                 "n_atac_half": int(split_all.atac_half.n_obs),
                 "n_samples": int(len(sample_names)),
                 "planned_api_calls_total": int(budget_table["planned_api_calls"].sum())
                 if "planned_api_calls" in budget_table.columns
                 else 0,
+                "window_prep_cache_hits": window_prep_cache_hits,
+                "metacell_prep_cache_hits": metacell_prep_cache_hits,
             },
         )
 
@@ -2572,6 +3015,8 @@ def run_multiome_benchmark(
             "total_cache_hits": int(budget_table["cache_hits"].sum())
             if "cache_hits" in budget_table.columns
             else 0,
+            "window_prep_cache_hits": window_prep_cache_hits,
+            "metacell_prep_cache_hits": metacell_prep_cache_hits,
             "elapsed_total_s": round(time.perf_counter() - t_total, 2),
         },
     )

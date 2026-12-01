@@ -265,6 +265,12 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
             f"\nDry run complete. Planned total AG2 API calls: "
             f"{report.metadata.get('planned_api_calls_total', 0)}"
         )
+        if args.cache_dir:
+            print(
+                f"Saved selected windows & per-sample metacells to "
+                f"{Path(args.cache_dir).expanduser() / 'prep_cache'} "
+                "(reused automatically when running without --dry-run using the same --cache-dir)."
+            )
         return
 
     if report.setup1_summary is not None:

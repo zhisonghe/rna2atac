@@ -99,7 +99,7 @@ The benchmark accepts **two native input formats**:
 | :--- | :--- | :--- |
 | **Modality keys (`.h5mu` only)** | Auto-detects `rna`/`RNA`/`GEX` and `atac`/`ATAC`/`peaks` inside `mdata.mod`. | `--rna-mod-key`, `--atac-mod-key` |
 | **Raw integer counts (`.X` or `.layers`)** | **Required (not log-normalized):** non-negative integer UMI counts for RNA (whole-number floats accepted; non-integer values raise `ValueError`) and non-negative raw fragment/peak counts for ATAC (non-integer floats emit a `UserWarning`; negative/NaN values raise `ValueError`). | `.X` does **not** need to be raw counts: if `.X` stores log-normalized / TF-IDF values, pass `--rna-counts-layer <layer>` and/or `--atac-counts-layer <layer>` (or `rna_counts_layer` / `atac_counts_layer` in `BenchmarkConfig`, `counts_layer` in `RNA2ATAC`). |
-| **RNA gene IDs (AG2)** | Human Ensembl gene IDs (`ENSG...`, version suffixes stripped automatically) in `rna.var_names`. | If `rna.var_names` are gene symbols, pass `--gene-id-col <ensembl_col>` (e.g. `gene_ids`). |
+| **RNA gene IDs (AG2)** | Human Ensembl gene IDs (`ENSG...`, version suffixes stripped automatically) in `rna.var_names` or in a `.var` column. | If `rna.var_names` are gene symbols, `rna2atac` auto-detects Ensembl `.var` columns (`gene_id`, `gene_ids`, `ensembl_id`, etc.) with a warning — or specify explicitly with `--gene-id-col <col>`. Genes lacking valid `ENSG...` IDs are dropped with a warning reporting the exact valid/dropped counts. |
 | **ATAC peak coordinates** | GRCh38 `chrom`, `start`, `end` columns in `atac.var` **or** coordinate strings (`chr1:1000-1500` / `chr1-1000-1500`) in `atac.var_names` (auto-parsed). | Automatic; non-primary contigs are dropped with a warning. |
 | **RNA gene intervals *(for Strategy 1 GeneActivity & Strategy 4 GLUE)*** | `rna.var["interval"]` (`"chr1:start-end"`) **or** `chrom`/`start`/`end` columns in `rna.var`. | If absent, pass `--gene-annotation genes.gtf` (GTF/GFF/BED/TSV) to map by Ensembl ID or symbol; otherwise Strategy 1 & GLUE are skipped gracefully. |
 | **Sample / donor column *(optional)*** | `.obs` column identifying samples (on `mdata.obs` or either modality's `.obs`). | `--sample-key sample`. Omit for single-sample datasets. |
@@ -109,7 +109,7 @@ The benchmark accepts **two native input formats**:
 
 ### Step 3 — Preview Metacell & AG2 API Budget (`--dry-run`, 0 API Calls)
 
-Always run `--dry-run` first to verify input parsing, per-sample metacell counts, and exact AlphaGenome 2 API call budget before sending any remote requests:
+Always run `--dry-run` first (with the **same `--cache-dir`** you plan to use for the real run) to verify input parsing, per-sample metacell counts, and exact AlphaGenome 2 API call budget before sending any remote requests. `--dry-run` automatically caches the ATAC-selected target windows and per-sample RNA metacells + soft weights under `<cache-dir>/prep_cache/`, so the subsequent real run **skips ATAC LSI/Leiden and RNA PCA/Leiden** completely and jumps straight to prediction:
 
 ```bash
 # Format (1): Muon / MuData .h5mu file (multi-sample; omit --*-counts-layer if .X is already raw counts)
@@ -122,6 +122,7 @@ Always run `--dry-run` first to verify input parsing, per-sample metacell counts
   --setups both \
   --max-windows 6 \
   --cells-per-metacell 80 \
+  --cache-dir cache/my_multiome_v3 \
   --dry-run
 
 # Format (2): Two .h5ad files linked via .obs_names (example with counts layer & gene_id column)

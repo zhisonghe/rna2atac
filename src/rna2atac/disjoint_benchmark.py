@@ -160,6 +160,7 @@ def split_multiome_disjoint(
     atac_fraction: float = 0.5,
     stratify_key: str | None = "cell_type",
     sample_key: str | None = None,
+    include_heldout: bool = True,
     seed: int = 42,
 ) -> DisjointMultiomeSplit:
     """Split paired multiome cells into two strictly disjoint halves (RNA-only vs. ATAC-only).
@@ -233,11 +234,25 @@ def split_multiome_disjoint(
             n_total, atac_fraction=atac_fraction, stratify_labels=strat_all, seed=seed
         )
 
+    rna_half = rna_aligned[rna_idx].copy()
+    atac_half = atac_aligned[atac_idx].copy()
+    if include_heldout:
+        rna_half_heldout_atac = atac_aligned[rna_idx].copy()
+        atac_half_heldout_rna = rna_aligned[atac_idx].copy()
+    else:
+        rna_half_heldout_atac = ad.AnnData(
+            X=sp.csr_matrix((rna_half.n_obs, 0), dtype=np.float32),
+            obs=as_dataframe(rna_half.obs).copy(),
+        )
+        atac_half_heldout_rna = ad.AnnData(
+            X=sp.csr_matrix((atac_half.n_obs, 0), dtype=np.float32),
+            obs=as_dataframe(atac_half.obs).copy(),
+        )
     return DisjointMultiomeSplit(
-        rna_half=rna_aligned[rna_idx].copy(),
-        atac_half=atac_aligned[atac_idx].copy(),
-        rna_half_heldout_atac=atac_aligned[rna_idx].copy(),
-        atac_half_heldout_rna=rna_aligned[atac_idx].copy(),
+        rna_half=rna_half,
+        atac_half=atac_half,
+        rna_half_heldout_atac=rna_half_heldout_atac,
+        atac_half_heldout_rna=atac_half_heldout_rna,
     )
 
 
