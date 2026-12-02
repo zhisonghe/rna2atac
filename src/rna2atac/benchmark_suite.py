@@ -162,6 +162,7 @@ class BenchmarkConfig:
     report_title: str | None = None
     max_workers: int = 4
     dry_run: bool = False
+    resume: bool = False
     verbose: bool = True
     seed: int = 42
 
@@ -2205,6 +2206,211 @@ def _rescore_results_with_labels(
     return pd.DataFrame(rows).set_index("method")
 
 
+def _expected_required_methods(
+    cfg: BenchmarkConfig,
+    *,
+    has_gene_intervals: bool,
+) -> set[str]:
+    """Minimal method names required to accept a resumed Setup 1 / Setup 2 checkpoint."""
+    required: set[str] = {"S2_AG2_SVD_Harmony"}
+    if cfg.include_snapatac2:
+        required.add("S2_AG2_Spectral_Harmony")
+    if cfg.include_ot:
+        required.add("S4_AG2_Sinkhorn_OT")
+    if has_gene_intervals:
+        required.add("S1_GA_CCA_Harmony")
+        required.add("S3_Hybrid_CCA_SVD_Harmony")
+        if cfg.include_glue:
+            required.add("S4_GLUE")
+    return required
+
+
+def _csv_counts_match(df: pd.DataFrame, n_rna: int, n_atac: int) -> bool:
+    """Verify checkpointed `n_rna_cells` / `n_atac_cells` columns match the active split."""
+    if "n_rna_cells" in df.columns:
+        vals_r = pd.to_numeric(df["n_rna_cells"], errors="coerce").dropna()
+        if len(vals_r) == 0 or not np.all(np.round(vals_r.to_numpy()).astype(int) == n_rna):
+            return False
+    if "n_atac_cells" in df.columns:
+        vals_a = pd.to_numeric(df["n_atac_cells"], errors="coerce").dropna()
+        if len(vals_a) == 0 or not np.all(np.round(vals_a.to_numpy()).astype(int) == n_atac):
+            return False
+    return True
+
+
+def _reconstruct_results_from_checkpoint(
+    summary_df: pd.DataFrame,
+    emb_npz_path: Path,
+    *,
+    n_rna: int,
+    n_atac: int,
+    rna_cell_names: list[str],
+    atac_cell_names: list[str],
+) -> dict[str, DisjointIntegrationResult] | None:
+    """Reload `DisjointIntegrationResult` objects from a summary table + `.npz` embeddings file."""
+    if not emb_npz_path.is_file():
+        return None
+    try:
+        with np.load(emb_npz_path, allow_pickle=False) as zf:
+            reconstructed: dict[str, DisjointIntegrationResult] = {}
+            for method_name, row in summary_df.iterrows():
+                m_str = str(method_name)
+                k_r = f"{m_str}__rna"
+                k_a = f"{m_str}__atac"
+                if k_r not in zf.files or k_a not in zf.files:
+                    return None
+                emb_r = np.asarray(zf[k_r], dtype=np.float64)
+                emb_a = np.asarray(zf[k_a], dtype=np.float64)
+                if emb_r.ndim != 2 or emb_a.ndim != 2:
+                    return None
+                if emb_r.shape[0] != n_rna or emb_a.shape[0] != n_atac:
+                    return None
+                if emb_r.shape[1] != emb_a.shape[1]:
+                    return None
+                metrics_dict: dict[str, float] = {}
+                for col, val in row.items():
+                    if str(col) in {"strategy", "sample", "method"}:
+                        continue
+                    try:
+                        fval = float(val)
+                        if np.isfinite(fval):
+                            metrics_dict[str(col)] = fval
+                    except (TypeError, ValueError):
+                        continue
+                reconstructed[m_str] = DisjointIntegrationResult(
+                    method_name=m_str,
+                    strategy_group=str(row["strategy"]) if "strategy" in row.index else "other",
+                    emb_rna=emb_r,
+                    emb_atac=emb_a,
+                    rna_cell_names=rna_cell_names,
+                    atac_cell_names=atac_cell_names,
+                    metrics=metrics_dict,
+                )
+            return reconstructed if reconstructed else None
+    except Exception:
+        return None
+
+
+def _save_embeddings_npz_atomic(
+    target_path: Path,
+    results: dict[str, DisjointIntegrationResult],
+) -> None:
+    """Atomically write method embeddings (`<method>__rna` / `<method>__atac`) to `.npz`."""
+    payload: dict[str, Any] = {}
+    for method_name, res in results.items():
+        payload[f"{method_name}__rna"] = res.emb_rna.astype(np.float32)
+        payload[f"{method_name}__atac"] = res.emb_atac.astype(np.float32)
+    tmp_path = target_path.with_suffix(".tmp.npz")
+    try:
+        np.savez_compressed(tmp_path, **payload)
+        tmp_path.replace(target_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _load_resumed_setup1_samples(
+    ckpt_dir: Path,
+    sample_names: list[str],
+    expected_counts: dict[str, tuple[int, int]],
+    required_methods: set[str],
+    *,
+    require_raw: bool,
+) -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
+    """Load validated per-sample Setup 1 checkpoint tables from `ckpt_dir`."""
+    resumed_main: dict[str, pd.DataFrame] = {}
+    resumed_raw: dict[str, pd.DataFrame] = {}
+    resumed_wnn: dict[str, pd.DataFrame] = {}
+
+    main_path = ckpt_dir / "setup1_per_sample.csv"
+    if not main_path.is_file():
+        return resumed_main, resumed_raw, resumed_wnn
+    try:
+        main_df = pd.read_csv(main_path)
+    except Exception:
+        return resumed_main, resumed_raw, resumed_wnn
+    if "sample" not in main_df.columns or "method" not in main_df.columns:
+        return resumed_main, resumed_raw, resumed_wnn
+
+    raw_df: pd.DataFrame | None = None
+    raw_path = ckpt_dir / "setup1_raw_per_sample.csv"
+    if raw_path.is_file():
+        with contextlib.suppress(Exception):
+            cand_raw = pd.read_csv(raw_path)
+            if "sample" in cand_raw.columns and "method" in cand_raw.columns:
+                raw_df = cand_raw
+
+    wnn_df: pd.DataFrame | None = None
+    wnn_path = ckpt_dir / "setup1_wnn_per_sample.csv"
+    if wnn_path.is_file():
+        with contextlib.suppress(Exception):
+            cand_wnn = pd.read_csv(wnn_path)
+            if "sample" in cand_wnn.columns and "method" in cand_wnn.columns:
+                wnn_df = cand_wnn
+
+    for s_name in sample_names:
+        sub = main_df[main_df["sample"].astype(str) == s_name].copy()
+        if len(sub) == 0:
+            continue
+        present_methods = set(sub["method"].astype(str).tolist())
+        if not required_methods.issubset(present_methods):
+            continue
+        n_r_exp, n_a_exp = expected_counts[s_name]
+        if not _csv_counts_match(sub, n_r_exp, n_a_exp):
+            continue
+        if require_raw:
+            if raw_df is None:
+                continue
+            sub_raw = raw_df[raw_df["sample"].astype(str) == s_name].copy()
+            if len(sub_raw) == 0 or not _csv_counts_match(sub_raw, n_r_exp, n_a_exp):
+                continue
+            resumed_raw[s_name] = sub_raw
+        resumed_main[s_name] = sub
+        if wnn_df is not None:
+            sub_wnn = wnn_df[wnn_df["sample"].astype(str) == s_name].copy()
+            if len(sub_wnn) > 0:
+                resumed_wnn[s_name] = sub_wnn
+
+    return resumed_main, resumed_raw, resumed_wnn
+
+
+def _load_resumed_setup2(
+    ckpt_dir: Path,
+    *,
+    n_rna: int,
+    n_atac: int,
+    rna_cell_names: list[str],
+    atac_cell_names: list[str],
+    required_methods: set[str],
+) -> tuple[pd.DataFrame, dict[str, DisjointIntegrationResult]] | None:
+    """Load validated Setup 2 checkpoint summary + embeddings from `ckpt_dir`."""
+    csv_path = ckpt_dir / "setup2_all_independent.csv"
+    npz_path = ckpt_dir / "setup2_embeddings.npz"
+    if not csv_path.is_file() or not npz_path.is_file():
+        return None
+    try:
+        summary = pd.read_csv(csv_path, index_col=0)
+    except Exception:
+        return None
+    summary.index.name = "method"
+    present_methods = set(summary.index.astype(str).tolist())
+    if not required_methods.issubset(present_methods):
+        return None
+    if not _csv_counts_match(summary, n_rna, n_atac):
+        return None
+    results = _reconstruct_results_from_checkpoint(
+        summary,
+        npz_path,
+        n_rna=n_rna,
+        n_atac=n_atac,
+        rna_cell_names=rna_cell_names,
+        atac_cell_names=atac_cell_names,
+    )
+    if results is None:
+        return None
+    return summary, results
+
+
 def _slice_disjoint_split(
     split: DisjointMultiomeSplit,
     sample_key: str,
@@ -2716,6 +2922,26 @@ def _run_multiome_benchmark_body(
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         budget_table.to_csv(ckpt_dir / "budget_summary.csv", index=False)
 
+    rna_var_all = as_dataframe(split_all.rna_half.var)
+    has_gene_intervals = "interval" in rna_var_all.columns and bool(
+        rna_var_all["interval"].astype(str).str.contains(r"^chr[^:]+:\d+-\d+$", regex=True).sum()
+        >= 5
+    )
+    required_resume_methods = _expected_required_methods(
+        cfg, has_gene_intervals=has_gene_intervals
+    )
+    if active_sample_key is not None:
+        rna_s_arr = as_dataframe(split_all.rna_half.obs)[active_sample_key].astype(str).to_numpy()
+        atac_s_arr = as_dataframe(split_all.atac_half.obs)[active_sample_key].astype(str).to_numpy()
+        expected_s1_counts = {
+            s_name: (int(np.sum(rna_s_arr == s_name)), int(np.sum(atac_s_arr == s_name)))
+            for s_name in sample_names
+        }
+    else:
+        expected_s1_counts = {
+            sample_names[0]: (int(split_all.rna_half.n_obs), int(split_all.atac_half.n_obs))
+        }
+
     # =========================================================================
     # SETUP 1: Benchmark every sample separately
     # =========================================================================
@@ -2724,12 +2950,51 @@ def _run_multiome_benchmark_body(
     setup1_results: dict[str, dict[str, DisjointIntegrationResult]] = {}
     setup1_raw_per_sample: pd.DataFrame | None = None
     setup1_raw_summary: pd.DataFrame | None = None
+    resumed_s1_main: dict[str, pd.DataFrame] = {}
+    resumed_s1_raw: dict[str, pd.DataFrame] = {}
+    resumed_s1_wnn: dict[str, pd.DataFrame] = {}
 
     if run_setup1:
+        if cfg.resume and ckpt_dir is not None:
+            resumed_s1_main, resumed_s1_raw, resumed_s1_wnn = _load_resumed_setup1_samples(
+                ckpt_dir,
+                sample_names,
+                expected_s1_counts,
+                required_resume_methods,
+                require_raw=bool(cfg.include_raw_atac and cfg.denoise_atac),
+            )
+            if resumed_s1_main:
+                n_rem = len(sample_names) - len(resumed_s1_main)
+                _log_progress(
+                    f"[Setup 1] Resumed {len(resumed_s1_main)}/{len(sample_names)} completed "
+                    f"sample(s) from {ckpt_dir / 'setup1_per_sample.csv'} ({n_rem} remaining).",
+                    enabled=v_log,
+                )
+                # For single-sample resume, also reload setup1_embeddings.npz if present.
+                if len(sample_names) == 1 and sample_names[0] in resumed_s1_main:
+                    s0 = sample_names[0]
+                    s0_df = resumed_s1_main[s0].set_index("method")
+                    s0_res = _reconstruct_results_from_checkpoint(
+                        s0_df,
+                        ckpt_dir / "setup1_embeddings.npz",
+                        n_rna=int(split_all.rna_half.n_obs),
+                        n_atac=int(split_all.atac_half.n_obs),
+                        rna_cell_names=split_all.rna_half.obs_names.astype(str).tolist(),
+                        atac_cell_names=split_all.atac_half.obs_names.astype(str).tolist(),
+                    )
+                    if s0_res is not None:
+                        setup1_results[s0] = s0_res
+
         s1_rows: list[pd.DataFrame] = []
         s1_raw_rows: list[pd.DataFrame] = []
 
         for s_idx, s_name in enumerate(sample_names):
+            if s_name in resumed_s1_main:
+                s1_rows.append(resumed_s1_main[s_name])
+                if s_name in resumed_s1_raw:
+                    s1_raw_rows.append(resumed_s1_raw[s_name])
+                continue
+
             t_s1 = time.perf_counter()
             if s_name in per_sample_setup1_inputs:
                 split_s, pred_s, atac_ccre_raw_s = per_sample_setup1_inputs[s_name]
@@ -2844,80 +3109,118 @@ def _run_multiome_benchmark_body(
     setup2_summary: pd.DataFrame | None = None
     setup2_results: dict[str, DisjointIntegrationResult] = {}
     setup2_raw_summary: pd.DataFrame | None = None
+    resumed_s2 = False
 
     if run_setup2:
-        t_s2 = time.perf_counter()
-        assert (
-            active_sample_key is not None
-            and shared_pred_res is not None
-            and shared_pred_res.pred_atac is not None
-            and shared_atac_mapped is not None
-            and shared_peaks_df is not None
-        )
-        _log_progress(
-            f"[Setup 2] Integrating {2 * len(sample_names)} independent batches "
-            f"({split_all.rna_half.n_obs:,} RNA + {split_all.atac_half.n_obs:,} ATAC cells, "
-            f"ot={cfg.include_ot}, glue={cfg.include_glue})...",
-            enabled=v_log,
-        )
-        selected_ids = shared_peaks_df["peak_id"].tolist()
-        atac_ccre_raw_all = shared_atac_mapped[:, selected_ids].copy()
-
-        # Denoise strictly per ATAC sample (block-diagonal transition matrix -> 0 cross-sample leakage).
-        if cfg.denoise_atac:
-            atac_ccre_target_all = denoise_atac_wknn(
-                atac_ccre_raw_all,
-                lsi_source_atac=split_all.atac_half,
-                batch_key=active_sample_key,
-                k=cfg.denoise_k,
-                n_steps=cfg.denoise_steps,
-                kernel=cfg.denoise_kernel,
-                library_norm=True,
-                seed=cfg.seed,
+        resumed_s2_loaded: tuple[pd.DataFrame, dict[str, DisjointIntegrationResult]] | None = None
+        if cfg.resume and ckpt_dir is not None:
+            resumed_s2_loaded = _load_resumed_setup2(
+                ckpt_dir,
+                n_rna=int(split_all.rna_half.n_obs),
+                n_atac=int(split_all.atac_half.n_obs),
+                rna_cell_names=split_all.rna_half.obs_names.astype(str).tolist(),
+                atac_cell_names=split_all.atac_half.obs_names.astype(str).tolist(),
+                required_methods=required_resume_methods,
             )
+
+        if resumed_s2_loaded is not None and ckpt_dir is not None:
+            setup2_summary, setup2_results = resumed_s2_loaded
+            resumed_s2 = True
+            _log_progress(
+                f"[Setup 2] Resumed {len(setup2_results)} method(s) from "
+                f"{ckpt_dir / 'setup2_all_independent.csv'} & setup2_embeddings.npz.",
+                enabled=v_log,
+            )
+            if cfg.include_raw_atac and cfg.denoise_atac:
+                raw_s2_path = ckpt_dir / "setup2_raw_all_independent.csv"
+                if raw_s2_path.is_file():
+                    with contextlib.suppress(Exception):
+                        cand_raw_s2 = pd.read_csv(raw_s2_path, index_col=0)
+                        cand_raw_s2.index.name = "method"
+                        if _csv_counts_match(
+                            cand_raw_s2,
+                            int(split_all.rna_half.n_obs),
+                            int(split_all.atac_half.n_obs),
+                        ):
+                            setup2_raw_summary = cand_raw_s2
         else:
-            atac_ccre_target_all = atac_ccre_raw_all
+            t_s2 = time.perf_counter()
+            assert (
+                active_sample_key is not None
+                and shared_pred_res is not None
+                and shared_pred_res.pred_atac is not None
+                and shared_atac_mapped is not None
+                and shared_peaks_df is not None
+            )
+            _log_progress(
+                f"[Setup 2] Integrating {2 * len(sample_names)} independent batches "
+                f"({split_all.rna_half.n_obs:,} RNA + {split_all.atac_half.n_obs:,} ATAC cells, "
+                f"ot={cfg.include_ot}, glue={cfg.include_glue})...",
+                enabled=v_log,
+            )
+            selected_ids = shared_peaks_df["peak_id"].tolist()
+            atac_ccre_raw_all = shared_atac_mapped[:, selected_ids].copy()
 
-        setup2_summary, setup2_results = run_disjoint_vertical_benchmark(
-            split_all,
-            shared_pred_res.pred_atac,
-            atac_ccre_target_all,
-            cell_type_key=active_cell_type_key,
-            sample_key=active_sample_key,
-            feature_scaling=cfg.feature_scaling,
-            n_components=cfg.n_components,
-            harmony_theta=cfg.harmony_theta,
-            denoise_gene_activity=cfg.denoise_atac,
-            include_snapatac2=cfg.include_snapatac2,
-            include_ot=cfg.include_ot,
-            include_glue=cfg.include_glue,
-            glue_max_epochs=cfg.glue_max_epochs,
-            seed=cfg.seed,
-        )
-        _log_progress(
-            f"[Setup 2] Done in {time.perf_counter() - t_s2:.1f}s.",
-            enabled=v_log,
-        )
-        if ckpt_dir is not None:
-            setup2_summary.to_csv(ckpt_dir / "setup2_all_independent.csv")
-            _log_progress(f"Checkpointed Setup 2 table to {ckpt_dir}", enabled=v_log)
+            # Denoise strictly per ATAC sample (block-diagonal transition matrix -> 0 cross-sample leakage).
+            if cfg.denoise_atac:
+                atac_ccre_target_all = denoise_atac_wknn(
+                    atac_ccre_raw_all,
+                    lsi_source_atac=split_all.atac_half,
+                    batch_key=active_sample_key,
+                    k=cfg.denoise_k,
+                    n_steps=cfg.denoise_steps,
+                    kernel=cfg.denoise_kernel,
+                    library_norm=True,
+                    seed=cfg.seed,
+                )
+            else:
+                atac_ccre_target_all = atac_ccre_raw_all
 
-        if cfg.include_raw_atac and cfg.denoise_atac:
-            setup2_raw_summary, _ = run_disjoint_vertical_benchmark(
+            setup2_summary, setup2_results = run_disjoint_vertical_benchmark(
                 split_all,
                 shared_pred_res.pred_atac,
-                atac_ccre_raw_all,
+                atac_ccre_target_all,
                 cell_type_key=active_cell_type_key,
                 sample_key=active_sample_key,
                 feature_scaling=cfg.feature_scaling,
                 n_components=cfg.n_components,
                 harmony_theta=cfg.harmony_theta,
-                denoise_gene_activity=False,
+                denoise_gene_activity=cfg.denoise_atac,
                 include_snapatac2=cfg.include_snapatac2,
                 include_ot=cfg.include_ot,
-                include_glue=False,
+                include_glue=cfg.include_glue,
+                glue_max_epochs=cfg.glue_max_epochs,
                 seed=cfg.seed,
             )
+            _log_progress(
+                f"[Setup 2] Done in {time.perf_counter() - t_s2:.1f}s.",
+                enabled=v_log,
+            )
+            if ckpt_dir is not None:
+                setup2_summary.to_csv(ckpt_dir / "setup2_all_independent.csv")
+                _save_embeddings_npz_atomic(ckpt_dir / "setup2_embeddings.npz", setup2_results)
+                _log_progress(
+                    f"Checkpointed Setup 2 table & embeddings to {ckpt_dir}", enabled=v_log
+                )
+
+            if cfg.include_raw_atac and cfg.denoise_atac:
+                setup2_raw_summary, _ = run_disjoint_vertical_benchmark(
+                    split_all,
+                    shared_pred_res.pred_atac,
+                    atac_ccre_raw_all,
+                    cell_type_key=active_cell_type_key,
+                    sample_key=active_sample_key,
+                    feature_scaling=cfg.feature_scaling,
+                    n_components=cfg.n_components,
+                    harmony_theta=cfg.harmony_theta,
+                    denoise_gene_activity=False,
+                    include_snapatac2=cfg.include_snapatac2,
+                    include_ot=cfg.include_ot,
+                    include_glue=False,
+                    seed=cfg.seed,
+                )
+                if ckpt_dir is not None:
+                    setup2_raw_summary.to_csv(ckpt_dir / "setup2_raw_all_independent.csv")
 
     # =========================================================================
     # OPTIONAL TRACK: Unbiased Paired Multiome WNN Cluster-Label Evaluation
@@ -2958,9 +3261,12 @@ def _run_multiome_benchmark_body(
             rna_obs_eval[wnn_cluster_key] = wnn_series.loc[rna_obs_eval.index].to_numpy()
             atac_obs_eval[wnn_cluster_key] = wnn_series.loc[atac_obs_eval.index].to_numpy()
 
-            if run_setup1 and setup1_results:
+            if run_setup1 and (setup1_results or resumed_s1_wnn):
                 s1_wnn_rows: list[pd.DataFrame] = []
                 for s_idx, s_name in enumerate(sample_names):
+                    if s_name in resumed_s1_wnn and s_name not in setup1_results:
+                        s1_wnn_rows.append(resumed_s1_wnn[s_name])
+                        continue
                     res_s_wnn = setup1_results.get(s_name)
                     if not res_s_wnn:
                         continue
@@ -3154,6 +3460,9 @@ def _run_multiome_benchmark_body(
             else 0,
             "window_prep_cache_hits": window_prep_cache_hits,
             "metacell_prep_cache_hits": metacell_prep_cache_hits,
+            "resumed": bool(cfg.resume),
+            "resumed_setup1_samples": int(len(resumed_s1_main)),
+            "resumed_setup2": bool(resumed_s2),
             "log_file": str(active_log_path) if active_log_path is not None else None,
             "elapsed_total_s": round(time.perf_counter() - t_total, 2),
         },

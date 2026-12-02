@@ -247,6 +247,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
         report_title=args.report_title,
         max_workers=args.max_workers,
         dry_run=args.dry_run,
+        resume=args.resume,
         seed=args.seed,
     )
 
@@ -841,6 +842,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Preview metacells, selected 1-Mb windows, and exact AG2 API call budget without making API calls.",
+    )
+    p_bench.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from completed Setup 1 sample checkpoints (setup1_per_sample.csv) and/or Setup 2 "
+        "checkpoints (setup2_all_independent.csv + setup2_embeddings.npz) in --output-dir, skipping "
+        "finished stages while still producing the full combined HTML report and figures.",
     )
     p_bench.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
     p_bench.set_defaults(func=_cmd_benchmark)

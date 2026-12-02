@@ -1284,3 +1284,144 @@ def test_dual_console_and_file_logging_redirects_noisy_loggers(
         ["benchmark", "--h5mu", "x.h5mu", "--log-file", str(log_path)]
     )
     assert parsed.log_file == str(log_path)
+
+
+def test_resume_skips_completed_setup1_and_setup2_and_renders_html(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `--resume` skips completed Setup 1 samples / Setup 2 and renders combined HTML report."""
+    import rna2atac.benchmark_suite as bs
+    from rna2atac.cli import build_parser
+
+    # 0. CLI --resume flag parses cleanly.
+    parsed = build_parser().parse_args(["benchmark", "--h5mu", "x.h5mu", "--resume"])
+    assert parsed.resume is True
+
+    rna, atac, mock = _make_three_sample_mock_multiome(seed=53)
+    mdata = md.MuData({"rna": rna, "atac": atac})
+    mdata.obs["sample"] = rna.obs["sample"].to_numpy()
+    mdata.obs["cell_type"] = rna.obs["cell_type"].to_numpy()
+
+    cache_dir = tmp_path / "cache"
+    out_dir = tmp_path / "out"
+    predictor = rna2atac.MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        cache_dir=cache_dir,
+        seed=53,
+    )
+
+    # 1. Run Setup 1 only first (simulating a crash right after Setup 1 finished).
+    cfg_s1_only = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        setups=("per_sample",),
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=4,
+        min_cells_per_metacell=8,
+        denoise_atac=True,
+        denoise_k=8,
+        n_components=8,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=False,
+        evaluate_wnn_clusters=False,
+        include_umap_in_report=False,
+        save_figures=False,
+        generate_html_report=False,
+        cache_dir=cache_dir,
+        output_dir=out_dir,
+        seed=53,
+    )
+    res_s1 = rna2atac.run_multiome_benchmark(mdata, config=cfg_s1_only, predictor=predictor)
+    assert res_s1.setup1_per_sample is not None
+    assert (out_dir / "setup1_per_sample.csv").is_file()
+    assert not (out_dir / "setup2_all_independent.csv").is_file()
+
+    # Keep only 2 of the 3 samples in setup1_per_sample.csv to test partial Setup 1 resume!
+    partial_df = res_s1.setup1_per_sample[
+        res_s1.setup1_per_sample["sample"].astype(str).isin(["S1", "S2"])
+    ].copy()
+    partial_df.to_csv(out_dir / "setup1_per_sample.csv", index=False)
+
+    # Spy on run_disjoint_vertical_benchmark to count exact calls during resume.
+    calls: list[tuple[int, str | None]] = []
+    orig_fn = bs.run_disjoint_vertical_benchmark
+
+    def _spy_disjoint(*args: object, **kwargs: object) -> object:
+        split_arg = args[0]
+        calls.append((int(split_arg.rna_half.n_obs), kwargs.get("sample_key")))  # type: ignore[attr-defined, arg-type]
+        return orig_fn(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bs, "run_disjoint_vertical_benchmark", _spy_disjoint)
+
+    # 2. Resume with setups=("per_sample", "all_independent"):
+    #    - Must skip S1 and S2 (resumed from CSV),
+    #    - Run ONLY S3 in Setup 1 + Setup 2 (2 total calls, not 4!),
+    #    - Save setup2_embeddings.npz and render combined Setup 1 + Setup 2 HTML report!
+    cfg_resume = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        setups=("per_sample", "all_independent"),
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=4,
+        min_cells_per_metacell=8,
+        denoise_atac=True,
+        denoise_k=8,
+        n_components=8,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=False,
+        evaluate_wnn_clusters=False,
+        include_umap_in_report=False,
+        save_figures=False,
+        generate_html_report=True,
+        cache_dir=cache_dir,
+        output_dir=out_dir,
+        resume=True,
+        seed=53,
+    )
+    res_r1 = rna2atac.run_multiome_benchmark(mdata, config=cfg_resume, predictor=predictor)
+    assert res_r1.metadata["resumed"] is True
+    assert res_r1.metadata["resumed_setup1_samples"] == 2
+    assert res_r1.metadata["resumed_setup2"] is False
+    # Exactly 2 calls: S3 (sample_key=None) + Setup 2 (sample_key='sample').
+    assert len(calls) == 2
+    assert calls[0][1] is None
+    assert calls[1][1] == "sample"
+    assert res_r1.setup1_per_sample is not None
+    assert set(res_r1.setup1_per_sample["sample"].astype(str).unique()) == {"S1", "S2", "S3"}
+    assert res_r1.setup1_summary is not None and res_r1.setup2_summary is not None
+    assert (out_dir / "setup2_all_independent.csv").is_file()
+    assert (out_dir / "setup2_embeddings.npz").is_file()
+    assert (out_dir / "benchmark_report.html").is_file()
+    html_text = (out_dir / "benchmark_report.html").read_text(encoding="utf-8")
+    assert "Setup 1" in html_text and "Setup 2" in html_text
+
+    # 3. Second resume pass: ALL 3 Setup 1 samples AND Setup 2 must be skipped (0 calls!).
+    calls.clear()
+    res_r2 = rna2atac.run_multiome_benchmark(mdata, config=cfg_resume, predictor=predictor)
+    assert len(calls) == 0
+    assert res_r2.metadata["resumed_setup1_samples"] == 3
+    assert res_r2.metadata["resumed_setup2"] is True
+    assert res_r2.setup2_summary is not None
+    assert len(res_r2.setup2_results) == len(res_r2.setup2_summary)
+
+    # 4. Guardrail: requesting an uncomputed strategy (include_ot=True) must NOT silently reuse
+    #    a checkpoint lacking S4_AG2_Sinkhorn_OT.
+    req_ot = bs._expected_required_methods(
+        rna2atac.BenchmarkConfig(include_snapatac2=False, include_ot=True, include_glue=False),
+        has_gene_intervals=True,
+    )
+    resumed_s1_ot, _, _ = bs._load_resumed_setup1_samples(
+        out_dir,
+        ["S1", "S2", "S3"],
+        {"S1": (90, 90), "S2": (90, 90), "S3": (90, 90)},
+        req_ot,
+        require_raw=False,
+    )
+    assert resumed_s1_ot == {}
+
