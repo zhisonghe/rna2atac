@@ -1777,3 +1777,114 @@ def run_disjoint_vertical_benchmark(
     ]
     summary_df = pd.DataFrame(summary_rows).set_index("method")
     return summary_df, results
+
+
+def run_disjoint_glue_only(
+    split: DisjointMultiomeSplit,
+    *,
+    rna_obs_names: pd.Index | None = None,
+    atac_obs_names: pd.Index | None = None,
+    cell_type_key: str | None = "cell_type",
+    sample_key: str | None = None,
+    n_components: int = 25,
+    glue_max_epochs: int = 80,
+    seed: int = 42,
+) -> tuple[pd.DataFrame, DisjointIntegrationResult]:
+    """Run and score ONLY `S4_GLUE` on a disjoint split (used by additive `--resume --include-glue`).
+
+    Uses the exact same barcode alignment, withheld-modality ground-truth spaces, and
+    `evaluate_disjoint_integration` call as `run_disjoint_vertical_benchmark`, so the resulting
+    `S4_GLUE` row and embeddings can be merged seamlessly into existing Setup 1 / Setup 2 results.
+    """
+    ensure_runtime_blas_cap()
+
+    rna_cells = (
+        split.rna_half.obs_names.intersection(rna_obs_names)
+        if rna_obs_names is not None
+        else split.rna_half.obs_names
+    )
+    atac_cells = (
+        split.atac_half.obs_names.intersection(atac_obs_names)
+        if atac_obs_names is not None
+        else split.atac_half.obs_names
+    )
+    if len(rna_cells) < 10 or len(atac_cells) < 10:
+        raise ValueError("Insufficient aligned cells for S4_GLUE disjoint benchmark.")
+
+    rna_a = split.rna_half[rna_cells]
+    atac_b_full = split.atac_half[atac_cells]
+    rna_obs_df = as_dataframe(rna_a.obs)
+    atac_obs_df = as_dataframe(atac_b_full.obs)
+
+    ct_rna = (
+        rna_obs_df[cell_type_key].to_numpy(dtype=object)
+        if cell_type_key is not None and cell_type_key in rna_obs_df.columns
+        else None
+    )
+    ct_atac = (
+        atac_obs_df[cell_type_key].to_numpy(dtype=object)
+        if cell_type_key is not None and cell_type_key in atac_obs_df.columns
+        else None
+    )
+    if ct_rna is not None and ct_atac is not None:
+        valid_r, clean_r = valid_label_mask(ct_rna)
+        valid_a, clean_a = valid_label_mask(ct_atac)
+        valid_classes = np.unique(np.concatenate([clean_r[valid_r], clean_a[valid_a]]))
+        if len(valid_classes) < 2 or int(valid_r.sum()) < 2 or int(valid_a.sum()) < 2:
+            ct_rna = None
+            ct_atac = None
+
+    rna_samples: np.ndarray | None = None
+    atac_samples: np.ndarray | None = None
+    active_sample_key: str | None = None
+    if (
+        sample_key is not None
+        and sample_key in rna_obs_df.columns
+        and sample_key in atac_obs_df.columns
+    ):
+        cand_r = rna_obs_df[sample_key].astype(str).to_numpy()
+        cand_a = atac_obs_df[sample_key].astype(str).to_numpy()
+        if len(np.unique(np.concatenate([cand_r, cand_a]))) >= 2:
+            rna_samples = cand_r
+            atac_samples = cand_a
+            active_sample_key = sample_key
+
+    aligned_split = DisjointMultiomeSplit(
+        rna_half=rna_a,
+        atac_half=atac_b_full,
+        rna_half_heldout_atac=split.rna_half_heldout_atac[rna_cells],
+        atac_half_heldout_rna=split.atac_half_heldout_rna[atac_cells],
+    )
+    gt_rna_a, gt_rna_b, gt_atac_a, gt_atac_b = _build_ground_truth_eval_spaces(
+        aligned_split, n_pcs=min(20, n_components), sample_key=active_sample_key, seed=seed
+    )
+
+    glue_r, glue_a = _run_scglue(
+        rna_a,
+        atac_b_full,
+        sample_key=active_sample_key,
+        latent_dim=min(30, n_components + 5),
+        max_epochs=glue_max_epochs,
+        seed=seed,
+    )
+    res = evaluate_disjoint_integration(
+        glue_r,
+        glue_a,
+        rna_cell_types=ct_rna,
+        atac_cell_types=ct_atac,
+        rna_samples=rna_samples,
+        atac_samples=atac_samples,
+        gt_rna_a=gt_rna_a,
+        gt_rna_b=gt_rna_b,
+        gt_atac_a=gt_atac_a,
+        gt_atac_b=gt_atac_b,
+        method_name="S4_GLUE",
+        strategy_group="4_Other",
+        rna_cell_names=rna_cells.astype(str).tolist(),
+        atac_cell_names=atac_cells.astype(str).tolist(),
+        seed=seed,
+    )
+    summary_df = pd.DataFrame(
+        [{"method": "S4_GLUE", "strategy": res.strategy_group, **res.metrics}]
+    ).set_index("method")
+    return summary_df, res

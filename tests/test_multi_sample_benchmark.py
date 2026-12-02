@@ -1425,3 +1425,141 @@ def test_resume_skips_completed_setup1_and_setup2_and_renders_html(
     )
     assert resumed_s1_ot == {}
 
+
+def test_resume_additive_glue_only_merges_into_existing_setup1_and_setup2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `--resume --include-glue` skips existing methods, runs ONLY S4_GLUE, and updates HTML."""
+    import rna2atac.benchmark_suite as bs
+    import rna2atac.disjoint_benchmark as db
+    from rna2atac._matrix import l2_normalize_rows
+
+    rna, atac, mock = _make_three_sample_mock_multiome(seed=61)
+    mdata = md.MuData({"rna": rna, "atac": atac})
+    mdata.obs["sample"] = rna.obs["sample"].to_numpy()
+    mdata.obs["cell_type"] = rna.obs["cell_type"].to_numpy()
+
+    cache_dir = tmp_path / "cache"
+    out_dir = tmp_path / "out"
+    predictor = rna2atac.MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        cache_dir=cache_dir,
+        seed=61,
+    )
+
+    # 1. Initial complete run WITHOUT GLUE (both Setup 1 and Setup 2).
+    base_cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        setups=("per_sample", "all_independent"),
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=4,
+        min_cells_per_metacell=8,
+        denoise_atac=True,
+        denoise_k=8,
+        n_components=8,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=False,
+        evaluate_wnn_clusters=False,
+        include_umap_in_report=False,
+        save_figures=False,
+        generate_html_report=True,
+        cache_dir=cache_dir,
+        output_dir=out_dir,
+        seed=61,
+    )
+    res_base = rna2atac.run_multiome_benchmark(mdata, config=base_cfg, predictor=predictor)
+    assert res_base.setup1_summary is not None and "S4_GLUE" not in res_base.setup1_summary.index
+    assert res_base.setup2_summary is not None and "S4_GLUE" not in res_base.setup2_summary.index
+    n_base_methods = len(res_base.setup2_summary)
+
+    # 2. Spy on full benchmark runner (must NOT be called!) and mock _run_scglue (fast deterministic).
+    full_calls: list[object] = []
+    glue_calls: list[tuple[int, int, str | None]] = []
+
+    def _forbid_full(*args: object, **kwargs: object) -> object:
+        full_calls.append((args, kwargs))
+        raise AssertionError("run_disjoint_vertical_benchmark should not be called during additive GLUE resume!")
+
+    def _fake_scglue(
+        rna_half: object,
+        atac_half: object,
+        *,
+        sample_key: str | None = None,
+        latent_dim: int = 30,
+        max_epochs: int = 80,
+        seed: int = 42,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        n_r = int(rna_half.n_obs)  # type: ignore[attr-defined]
+        n_a = int(atac_half.n_obs)  # type: ignore[attr-defined]
+        glue_calls.append((n_r, n_a, sample_key))
+        rng = np.random.default_rng(seed)
+        return (
+            l2_normalize_rows(rng.standard_normal((n_r, latent_dim))),
+            l2_normalize_rows(rng.standard_normal((n_a, latent_dim))),
+        )
+
+    monkeypatch.setattr(bs, "run_disjoint_vertical_benchmark", _forbid_full)
+    monkeypatch.setattr(db, "_run_scglue", _fake_scglue)
+
+    # 3. Re-run with --resume --include-glue: must run ONLY S4_GLUE (3 Setup 1 samples + 1 Setup 2).
+    glue_cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        setups=("per_sample", "all_independent"),
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=4,
+        min_cells_per_metacell=8,
+        denoise_atac=True,
+        denoise_k=8,
+        n_components=8,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=True,
+        evaluate_wnn_clusters=False,
+        include_umap_in_report=False,
+        save_figures=False,
+        generate_html_report=True,
+        cache_dir=cache_dir,
+        output_dir=out_dir,
+        resume=True,
+        seed=61,
+    )
+    res_glue = rna2atac.run_multiome_benchmark(mdata, config=glue_cfg, predictor=predictor)
+    assert len(full_calls) == 0
+    assert len(glue_calls) == 4  # 3 Setup 1 samples + 1 Setup 2
+    assert [c[2] for c in glue_calls] == [None, None, None, "sample"]
+    assert res_glue.metadata["resumed_setup1_additive_glue_samples"] == 3
+    assert res_glue.metadata["resumed_setup2"] is True
+
+    # Setup 1 & Setup 2 now contain ALL previous methods PLUS S4_GLUE.
+    assert res_glue.setup1_summary is not None
+    assert "S4_GLUE" in res_glue.setup1_summary.index
+    assert len(res_glue.setup1_summary) == n_base_methods + 1
+    assert res_glue.setup2_summary is not None
+    assert "S4_GLUE" in res_glue.setup2_summary.index
+    assert len(res_glue.setup2_summary) == n_base_methods + 1
+    assert "S4_GLUE" in res_glue.setup2_results
+    assert len(res_glue.setup2_results) == n_base_methods + 1
+
+    # Persisted setup2_embeddings.npz & HTML report include S4_GLUE.
+    with np.load(out_dir / "setup2_embeddings.npz", allow_pickle=False) as zf:
+        assert "S4_GLUE__rna" in zf.files and "S4_GLUE__atac" in zf.files
+    html_text = (out_dir / "benchmark_report.html").read_text(encoding="utf-8")
+    assert "S4_GLUE" in html_text
+
+    # 4. Running --resume --include-glue a second time skips EVERYTHING (0 GLUE calls, 0 full calls).
+    glue_calls.clear()
+    res_again = rna2atac.run_multiome_benchmark(mdata, config=glue_cfg, predictor=predictor)
+    assert len(full_calls) == 0
+    assert len(glue_calls) == 0
+    assert res_again.metadata["resumed_setup1_samples"] == 3
+    assert res_again.metadata["resumed_setup1_additive_glue_samples"] == 0
+    assert res_again.metadata["resumed_setup2"] is True
+
+

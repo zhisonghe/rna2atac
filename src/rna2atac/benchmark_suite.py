@@ -57,6 +57,7 @@ from rna2atac.disjoint_benchmark import (
     _log_progress,
     _redirect_noisy_block_to_log,
     evaluate_disjoint_integration,
+    run_disjoint_glue_only,
     run_disjoint_vertical_benchmark,
     split_multiome_disjoint,
 )
@@ -2930,6 +2931,8 @@ def _run_multiome_benchmark_body(
     required_resume_methods = _expected_required_methods(
         cfg, has_gene_intervals=has_gene_intervals
     )
+    required_resume_base = required_resume_methods - {"S4_GLUE"}
+    can_additive_glue = bool(cfg.include_glue and has_gene_intervals)
     if active_sample_key is not None:
         rna_s_arr = as_dataframe(split_all.rna_half.obs)[active_sample_key].astype(str).to_numpy()
         atac_s_arr = as_dataframe(split_all.atac_half.obs)[active_sample_key].astype(str).to_numpy()
@@ -2951,6 +2954,7 @@ def _run_multiome_benchmark_body(
     setup1_raw_per_sample: pd.DataFrame | None = None
     setup1_raw_summary: pd.DataFrame | None = None
     resumed_s1_main: dict[str, pd.DataFrame] = {}
+    resumed_s1_needs_glue: dict[str, pd.DataFrame] = {}
     resumed_s1_raw: dict[str, pd.DataFrame] = {}
     resumed_s1_wnn: dict[str, pd.DataFrame] = {}
 
@@ -2963,27 +2967,51 @@ def _run_multiome_benchmark_body(
                 required_resume_methods,
                 require_raw=bool(cfg.include_raw_atac and cfg.denoise_atac),
             )
-            if resumed_s1_main:
-                n_rem = len(sample_names) - len(resumed_s1_main)
+            if can_additive_glue:
+                remaining_for_glue = [s for s in sample_names if s not in resumed_s1_main]
+                if remaining_for_glue:
+                    glue_base, glue_raw, glue_wnn = _load_resumed_setup1_samples(
+                        ckpt_dir,
+                        remaining_for_glue,
+                        expected_s1_counts,
+                        required_resume_base,
+                        require_raw=bool(cfg.include_raw_atac and cfg.denoise_atac),
+                    )
+                    resumed_s1_needs_glue.update(glue_base)
+                    resumed_s1_raw.update(glue_raw)
+                    resumed_s1_wnn.update(glue_wnn)
+
+            if resumed_s1_main or resumed_s1_needs_glue:
+                n_full_rem = len(sample_names) - len(resumed_s1_main) - len(resumed_s1_needs_glue)
+                glue_note = (
+                    f", {len(resumed_s1_needs_glue)} additive S4_GLUE-only"
+                    if resumed_s1_needs_glue
+                    else ""
+                )
                 _log_progress(
                     f"[Setup 1] Resumed {len(resumed_s1_main)}/{len(sample_names)} completed "
-                    f"sample(s) from {ckpt_dir / 'setup1_per_sample.csv'} ({n_rem} remaining).",
+                    f"sample(s){glue_note} from {ckpt_dir / 'setup1_per_sample.csv'} "
+                    f"({n_full_rem} full run(s) remaining).",
                     enabled=v_log,
                 )
                 # For single-sample resume, also reload setup1_embeddings.npz if present.
-                if len(sample_names) == 1 and sample_names[0] in resumed_s1_main:
+                if len(sample_names) == 1:
                     s0 = sample_names[0]
-                    s0_df = resumed_s1_main[s0].set_index("method")
-                    s0_res = _reconstruct_results_from_checkpoint(
-                        s0_df,
-                        ckpt_dir / "setup1_embeddings.npz",
-                        n_rna=int(split_all.rna_half.n_obs),
-                        n_atac=int(split_all.atac_half.n_obs),
-                        rna_cell_names=split_all.rna_half.obs_names.astype(str).tolist(),
-                        atac_cell_names=split_all.atac_half.obs_names.astype(str).tolist(),
-                    )
-                    if s0_res is not None:
-                        setup1_results[s0] = s0_res
+                    s0_src = resumed_s1_main.get(s0)
+                    if s0_src is None:
+                        s0_src = resumed_s1_needs_glue.get(s0)
+                    if s0_src is not None:
+                        s0_df = s0_src.set_index("method")
+                        s0_res = _reconstruct_results_from_checkpoint(
+                            s0_df,
+                            ckpt_dir / "setup1_embeddings.npz",
+                            n_rna=int(split_all.rna_half.n_obs),
+                            n_atac=int(split_all.atac_half.n_obs),
+                            rna_cell_names=split_all.rna_half.obs_names.astype(str).tolist(),
+                            atac_cell_names=split_all.atac_half.obs_names.astype(str).tolist(),
+                        )
+                        if s0_res is not None:
+                            setup1_results[s0] = s0_res
 
         s1_rows: list[pd.DataFrame] = []
         s1_raw_rows: list[pd.DataFrame] = []
@@ -3019,6 +3047,56 @@ def _run_multiome_benchmark_body(
                     split_s = split_all
                     pred_s = shared_pred_res.pred_atac
                     atac_ccre_raw_s = shared_atac_mapped[:, selected_ids].copy()
+
+            if s_name in resumed_s1_needs_glue:
+                base_df_s = resumed_s1_needs_glue[s_name].copy()
+                base_df_s = base_df_s[base_df_s["method"].astype(str) != "S4_GLUE"].copy()
+                _log_progress(
+                    f"[Setup 1 {s_idx + 1}/{len(sample_names)}] {s_name}: resuming "
+                    f"{len(base_df_s)} existing method(s) and running S4_GLUE only "
+                    f"({split_s.rna_half.n_obs:,} RNA + {split_s.atac_half.n_obs:,} ATAC cells)...",
+                    enabled=v_log,
+                )
+                df_glue_s, res_glue_s = run_disjoint_glue_only(
+                    split_s,
+                    rna_obs_names=pred_s.obs_names,
+                    atac_obs_names=atac_ccre_raw_s.obs_names,
+                    cell_type_key=active_cell_type_key,
+                    sample_key=None,
+                    n_components=cfg.n_components,
+                    glue_max_epochs=cfg.glue_max_epochs,
+                    seed=cfg.seed + s_idx,
+                )
+                df_glue_out = df_glue_s.reset_index()
+                df_glue_out.insert(0, "sample", s_name)
+                merged_s = pd.concat([base_df_s, df_glue_out], ignore_index=True, sort=False)
+                s1_rows.append(merged_s)
+                if s_name in resumed_s1_raw:
+                    s1_raw_rows.append(resumed_s1_raw[s_name])
+                if s_name in setup1_results:
+                    setup1_results[s_name]["S4_GLUE"] = res_glue_s
+                else:
+                    setup1_results[s_name] = {"S4_GLUE": res_glue_s}
+                _log_progress(
+                    f"[Setup 1 {s_idx + 1}/{len(sample_names)}] {s_name} (S4_GLUE only) done in "
+                    f"{time.perf_counter() - t_s1:.1f}s.",
+                    enabled=v_log,
+                )
+                if ckpt_dir is not None:
+                    # Include remaining untouched resumed samples so checkpoint stays complete.
+                    remaining_resumed = [
+                        resumed_s1_main[r]
+                        for r in sample_names[s_idx + 1 :]
+                        if r in resumed_s1_main
+                    ] + [
+                        resumed_s1_needs_glue[r]
+                        for r in sample_names[s_idx + 1 :]
+                        if r in resumed_s1_needs_glue
+                    ]
+                    pd.concat([*s1_rows, *remaining_resumed], ignore_index=True, sort=False).to_csv(
+                        ckpt_dir / "setup1_per_sample.csv", index=False
+                    )
+                continue
 
             _log_progress(
                 f"[Setup 1 {s_idx + 1}/{len(sample_names)}] {s_name} "
@@ -3086,7 +3164,16 @@ def _run_multiome_benchmark_body(
             )
             # Incremental checkpoint save so partial Setup 1 progress is never lost.
             if ckpt_dir is not None:
-                pd.concat(s1_rows, ignore_index=True).to_csv(
+                remaining_resumed = [
+                    resumed_s1_main[r]
+                    for r in sample_names[s_idx + 1 :]
+                    if r in resumed_s1_main
+                ] + [
+                    resumed_s1_needs_glue[r]
+                    for r in sample_names[s_idx + 1 :]
+                    if r in resumed_s1_needs_glue
+                ]
+                pd.concat([*s1_rows, *remaining_resumed], ignore_index=True, sort=False).to_csv(
                     ckpt_dir / "setup1_per_sample.csv", index=False
                 )
 
@@ -3113,6 +3200,7 @@ def _run_multiome_benchmark_body(
 
     if run_setup2:
         resumed_s2_loaded: tuple[pd.DataFrame, dict[str, DisjointIntegrationResult]] | None = None
+        resumed_s2_base: tuple[pd.DataFrame, dict[str, DisjointIntegrationResult]] | None = None
         if cfg.resume and ckpt_dir is not None:
             resumed_s2_loaded = _load_resumed_setup2(
                 ckpt_dir,
@@ -3122,6 +3210,15 @@ def _run_multiome_benchmark_body(
                 atac_cell_names=split_all.atac_half.obs_names.astype(str).tolist(),
                 required_methods=required_resume_methods,
             )
+            if resumed_s2_loaded is None and can_additive_glue:
+                resumed_s2_base = _load_resumed_setup2(
+                    ckpt_dir,
+                    n_rna=int(split_all.rna_half.n_obs),
+                    n_atac=int(split_all.atac_half.n_obs),
+                    rna_cell_names=split_all.rna_half.obs_names.astype(str).tolist(),
+                    atac_cell_names=split_all.atac_half.obs_names.astype(str).tolist(),
+                    required_methods=required_resume_base,
+                )
 
         if resumed_s2_loaded is not None and ckpt_dir is not None:
             setup2_summary, setup2_results = resumed_s2_loaded
@@ -3130,6 +3227,60 @@ def _run_multiome_benchmark_body(
                 f"[Setup 2] Resumed {len(setup2_results)} method(s) from "
                 f"{ckpt_dir / 'setup2_all_independent.csv'} & setup2_embeddings.npz.",
                 enabled=v_log,
+            )
+            if cfg.include_raw_atac and cfg.denoise_atac:
+                raw_s2_path = ckpt_dir / "setup2_raw_all_independent.csv"
+                if raw_s2_path.is_file():
+                    with contextlib.suppress(Exception):
+                        cand_raw_s2 = pd.read_csv(raw_s2_path, index_col=0)
+                        cand_raw_s2.index.name = "method"
+                        if _csv_counts_match(
+                            cand_raw_s2,
+                            int(split_all.rna_half.n_obs),
+                            int(split_all.atac_half.n_obs),
+                        ):
+                            setup2_raw_summary = cand_raw_s2
+        elif resumed_s2_base is not None and ckpt_dir is not None:
+            t_s2 = time.perf_counter()
+            base_s2_df, base_s2_res = resumed_s2_base
+            base_s2_df = base_s2_df.loc[base_s2_df.index.astype(str) != "S4_GLUE"].copy()
+            base_s2_res.pop("S4_GLUE", None)
+            _log_progress(
+                f"[Setup 2] Resumed {len(base_s2_res)} existing method(s) from "
+                f"{ckpt_dir / 'setup2_all_independent.csv'} & setup2_embeddings.npz; "
+                f"running S4_GLUE only ({split_all.rna_half.n_obs:,} RNA + "
+                f"{split_all.atac_half.n_obs:,} ATAC cells)...",
+                enabled=v_log,
+            )
+            df_glue_s2, res_glue_s2 = run_disjoint_glue_only(
+                split_all,
+                rna_obs_names=(
+                    shared_pred_res.pred_atac.obs_names
+                    if shared_pred_res is not None and shared_pred_res.pred_atac is not None
+                    else None
+                ),
+                atac_obs_names=(
+                    shared_atac_mapped.obs_names if shared_atac_mapped is not None else None
+                ),
+                cell_type_key=active_cell_type_key,
+                sample_key=active_sample_key,
+                n_components=cfg.n_components,
+                glue_max_epochs=cfg.glue_max_epochs,
+                seed=cfg.seed,
+            )
+            setup2_summary = pd.concat([base_s2_df, df_glue_s2], sort=False)
+            setup2_summary.index.name = "method"
+            setup2_results = {**base_s2_res, "S4_GLUE": res_glue_s2}
+            resumed_s2 = True
+            _log_progress(
+                f"[Setup 2] S4_GLUE additive resume done in {time.perf_counter() - t_s2:.1f}s "
+                f"({len(setup2_results)} total methods).",
+                enabled=v_log,
+            )
+            setup2_summary.to_csv(ckpt_dir / "setup2_all_independent.csv")
+            _save_embeddings_npz_atomic(ckpt_dir / "setup2_embeddings.npz", setup2_results)
+            _log_progress(
+                f"Checkpointed merged Setup 2 table & embeddings to {ckpt_dir}", enabled=v_log
             )
             if cfg.include_raw_atac and cfg.denoise_atac:
                 raw_s2_path = ckpt_dir / "setup2_raw_all_independent.csv"
@@ -3311,6 +3462,14 @@ def _run_multiome_benchmark_body(
                     )
                     df_wnn_out = df_wnn_s.reset_index()
                     df_wnn_out.insert(0, "sample", s_name)
+                    if s_name in resumed_s1_wnn and s_name in resumed_s1_needs_glue:
+                        # Merge newly scored S4_GLUE WNN row(s) with previously checkpointed methods.
+                        prev_wnn = resumed_s1_wnn[s_name].copy()
+                        new_methods = set(df_wnn_out["method"].astype(str).tolist())
+                        prev_wnn = prev_wnn[~prev_wnn["method"].astype(str).isin(new_methods)]
+                        df_wnn_out = pd.concat(
+                            [prev_wnn, df_wnn_out], ignore_index=True, sort=False
+                        )
                     s1_wnn_rows.append(df_wnn_out)
 
                 if s1_wnn_rows:
@@ -3462,6 +3621,7 @@ def _run_multiome_benchmark_body(
             "metacell_prep_cache_hits": metacell_prep_cache_hits,
             "resumed": bool(cfg.resume),
             "resumed_setup1_samples": int(len(resumed_s1_main)),
+            "resumed_setup1_additive_glue_samples": int(len(resumed_s1_needs_glue)),
             "resumed_setup2": bool(resumed_s2),
             "log_file": str(active_log_path) if active_log_path is not None else None,
             "elapsed_total_s": round(time.perf_counter() - t_total, 2),

@@ -848,7 +848,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Resume from completed Setup 1 sample checkpoints (setup1_per_sample.csv) and/or Setup 2 "
         "checkpoints (setup2_all_independent.csv + setup2_embeddings.npz) in --output-dir, skipping "
-        "finished stages while still producing the full combined HTML report and figures.",
+        "finished stages while still producing the full combined HTML report and figures. "
+        "When combined with --include-glue against a non-GLUE checkpoint, runs ONLY S4_GLUE and "
+        "merges it into existing Setup 1/2 results.",
     )
     p_bench.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
     p_bench.set_defaults(func=_cmd_benchmark)
