@@ -157,7 +157,14 @@ class BenchmarkConfig:
     report_title: str | None = None
     max_workers: int = 4
     dry_run: bool = False
+    verbose: bool = True
     seed: int = 42
+
+
+def _log_progress(msg: str, *, enabled: bool = True) -> None:
+    """Emit a timestamped, line-flushed progress message for long-running benchmarks."""
+    if enabled:
+        print(f"[{time.strftime('%H:%M:%S')}] [rna2atac] {msg}", flush=True)
 
 
 @dataclass
@@ -2252,11 +2259,13 @@ def run_multiome_benchmark(
     """
     t_total = time.perf_counter()
     cfg = config if config is not None else BenchmarkConfig()
+    v_log = bool(cfg.verbose)
 
     # Validate optional integration packages upfront before paying any API calls.
     if not cfg.dry_run:
         _validate_optional_integration_deps(cfg)
 
+    _log_progress("Loading paired multiome input...", enabled=v_log)
     rna_full, atac_full = load_multiome_input(
         data,
         atac,
@@ -2363,6 +2372,12 @@ def run_multiome_benchmark(
 
     # Stratified 50/50 split per sample so Setup 1 and Setup 2 share identical cell partitions.
     n_cells_total = int(rna_full.n_obs)
+    _log_progress(
+        f"Loaded {n_cells_total:,} paired cells across {len(sample_names)} sample(s) "
+        f"(cell_type={active_cell_type_key!r}, source={cell_type_source}); "
+        f"splitting disjointly (atac_fraction={cfg.atac_fraction})...",
+        enabled=v_log,
+    )
     split_all = split_multiome_disjoint(
         rna_full,
         atac_full,
@@ -2449,6 +2464,17 @@ def run_multiome_benchmark(
             )
             if win_hit:
                 window_prep_cache_hits += 1
+            _log_progress(
+                f"Target features ready: {len(shared_peaks_df):,} peaks/cCREs "
+                f"({'prep_cache HIT' if win_hit else 'freshly selected'}).",
+                enabled=v_log,
+            )
+        t_pred = time.perf_counter()
+        _log_progress(
+            f"Running per-sample {'dry-run budget planning' if cfg.dry_run else 'ATAC prediction'} "
+            f"across {len(sample_names)} sample(s)...",
+            enabled=v_log,
+        )
         shared_pred_res = predict_per_sample(
             split_all.rna_half,
             shared_peaks_df,
@@ -2472,6 +2498,18 @@ def run_multiome_benchmark(
         b_shared = shared_pred_res.budget_table.copy()
         b_shared.insert(0, "scope", "shared_windows")
         budget_frames.append(b_shared)
+        mc_hits_sh = (
+            int(b_shared["prep_cache_hit"].astype(bool).sum())
+            if "prep_cache_hit" in b_shared.columns
+            else 0
+        )
+        _log_progress(
+            f"Per-sample {'planning' if cfg.dry_run else 'prediction'} complete in "
+            f"{time.perf_counter() - t_pred:.1f}s "
+            f"(api_calls={shared_pred_res.api_calls_made}, api_cache_hits={shared_pred_res.cache_hits}, "
+            f"metacell_prep_hits={mc_hits_sh}/{len(b_shared)}).",
+            enabled=v_log,
+        )
 
     # Optional per-sample window selection for Setup 1 (skipped when external target_peaks_df is given).
     per_sample_setup1_inputs: dict[str, tuple[DisjointMultiomeSplit, ad.AnnData, ad.AnnData]] = {}
@@ -2632,6 +2670,11 @@ def run_multiome_benchmark(
             },
         )
 
+    ckpt_dir = Path(cfg.output_dir) if cfg.output_dir is not None else None
+    if ckpt_dir is not None:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        budget_table.to_csv(ckpt_dir / "budget_summary.csv", index=False)
+
     # =========================================================================
     # SETUP 1: Benchmark every sample separately
     # =========================================================================
@@ -2646,6 +2689,7 @@ def run_multiome_benchmark(
         s1_raw_rows: list[pd.DataFrame] = []
 
         for s_idx, s_name in enumerate(sample_names):
+            t_s1 = time.perf_counter()
             if s_name in per_sample_setup1_inputs:
                 split_s, pred_s, atac_ccre_raw_s = per_sample_setup1_inputs[s_name]
             else:
@@ -2669,6 +2713,13 @@ def run_multiome_benchmark(
                     split_s = split_all
                     pred_s = shared_pred_res.pred_atac
                     atac_ccre_raw_s = shared_atac_mapped[:, selected_ids].copy()
+
+            _log_progress(
+                f"[Setup 1 {s_idx + 1}/{len(sample_names)}] {s_name} "
+                f"({split_s.rna_half.n_obs:,} RNA + {split_s.atac_half.n_obs:,} ATAC cells, "
+                f"glue={cfg.include_glue})...",
+                enabled=v_log,
+            )
 
             if cfg.denoise_atac:
                 atac_ccre_target_s = denoise_atac_wknn(
@@ -2722,11 +2773,29 @@ def run_multiome_benchmark(
                 df_raw_out.insert(0, "sample", s_name)
                 s1_raw_rows.append(df_raw_out)
 
+            _log_progress(
+                f"[Setup 1 {s_idx + 1}/{len(sample_names)}] {s_name} done in "
+                f"{time.perf_counter() - t_s1:.1f}s.",
+                enabled=v_log,
+            )
+            # Incremental checkpoint save so partial Setup 1 progress is never lost.
+            if ckpt_dir is not None:
+                pd.concat(s1_rows, ignore_index=True).to_csv(
+                    ckpt_dir / "setup1_per_sample.csv", index=False
+                )
+
         setup1_per_sample = pd.concat(s1_rows, ignore_index=True)
         setup1_summary = _aggregate_setup1_tables(setup1_per_sample)
         if s1_raw_rows:
             setup1_raw_per_sample = pd.concat(s1_raw_rows, ignore_index=True)
             setup1_raw_summary = _aggregate_setup1_tables(setup1_raw_per_sample)
+        if ckpt_dir is not None:
+            setup1_summary.to_csv(ckpt_dir / "setup1_summary.csv")
+            if setup1_raw_per_sample is not None:
+                setup1_raw_per_sample.to_csv(ckpt_dir / "setup1_raw_per_sample.csv", index=False)
+            if setup1_raw_summary is not None:
+                setup1_raw_summary.to_csv(ckpt_dir / "setup1_raw_summary.csv")
+            _log_progress(f"Checkpointed Setup 1 tables to {ckpt_dir}", enabled=v_log)
 
     # =========================================================================
     # SETUP 2: Treat all S RNA halves and all S ATAC halves as 2S independent samples
@@ -2736,12 +2805,19 @@ def run_multiome_benchmark(
     setup2_raw_summary: pd.DataFrame | None = None
 
     if run_setup2:
+        t_s2 = time.perf_counter()
         assert (
             active_sample_key is not None
             and shared_pred_res is not None
             and shared_pred_res.pred_atac is not None
             and shared_atac_mapped is not None
             and shared_peaks_df is not None
+        )
+        _log_progress(
+            f"[Setup 2] Integrating {2 * len(sample_names)} independent batches "
+            f"({split_all.rna_half.n_obs:,} RNA + {split_all.atac_half.n_obs:,} ATAC cells, "
+            f"ot={cfg.include_ot}, glue={cfg.include_glue})...",
+            enabled=v_log,
         )
         selected_ids = shared_peaks_df["peak_id"].tolist()
         atac_ccre_raw_all = shared_atac_mapped[:, selected_ids].copy()
@@ -2777,6 +2853,13 @@ def run_multiome_benchmark(
             glue_max_epochs=cfg.glue_max_epochs,
             seed=cfg.seed,
         )
+        _log_progress(
+            f"[Setup 2] Done in {time.perf_counter() - t_s2:.1f}s.",
+            enabled=v_log,
+        )
+        if ckpt_dir is not None:
+            setup2_summary.to_csv(ckpt_dir / "setup2_all_independent.csv")
+            _log_progress(f"Checkpointed Setup 2 table to {ckpt_dir}", enabled=v_log)
 
         if cfg.include_raw_atac and cfg.denoise_atac:
             setup2_raw_summary, _ = run_disjoint_vertical_benchmark(
@@ -2811,6 +2894,12 @@ def run_multiome_benchmark(
     atac_obs_eval = as_dataframe(split_all.atac_half.obs).copy()
 
     if cfg.evaluate_wnn_clusters:
+        t_wnn = time.perf_counter()
+        _log_progress(
+            f"[Paired WNN] Computing unbiased paired multiome WNN clusters & gold-standard "
+            f"reference ({n_cells_total:,} cells)...",
+            enabled=v_log,
+        )
         wnn_labels_all, wnn_cluster_backend = cluster_paired_multiome_wnn(
             rna_full,
             atac_full,
@@ -2913,6 +3002,11 @@ def run_multiome_benchmark(
                 UserWarning,
                 stacklevel=2,
             )
+        _log_progress(
+            f"[Paired WNN] Done in {time.perf_counter() - t_wnn:.1f}s "
+            f"({n_wnn_clusters} clusters, backend={wnn_cluster_backend}).",
+            enabled=v_log,
+        )
 
     dataset_summary = _build_dataset_summary_table(
         rna_full,
@@ -3022,6 +3116,15 @@ def run_multiome_benchmark(
     )
 
     if cfg.output_dir is not None:
+        _log_progress(
+            f"Saving complete benchmark tables, embeddings, HTML report & slide figures to "
+            f"{cfg.output_dir}...",
+            enabled=v_log,
+        )
         result.save(cfg.output_dir)
+        _log_progress(
+            f"All done in {time.perf_counter() - t_total:.1f}s.",
+            enabled=v_log,
+        )
 
     return result

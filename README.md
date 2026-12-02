@@ -243,6 +243,15 @@ open results/my_multiome/benchmark_report.html       # macOS
 # xdg-open results/my_multiome/benchmark_report.html # Linux
 ```
 
+### Scaling to Large Multi-Sample Cohorts (50k–200k+ Cells)
+
+`rna2atac benchmark` includes built-in memory and runtime guards for large cohorts:
+- **Zero-copy loading & dry-run prep cache (`<cache-dir>/prep_cache/`):** When loading `.h5mu`/`.h5ad` from disk with matching barcodes, `load_multiome_input()` avoids duplicating full matrices and drops unused `.layers`/`.raw` immediately. Passing the same `--cache-dir` to `--dry-run` caches both ATAC-selected target windows (`da_windows_*.parquet`) and per-sample RNA metacells + soft weights (`metacells_*.npz`), so the subsequent real run skips ATAC LSI/Leiden and RNA PCA/Leiden completely.
+- **Stratified-subsampled ASW (`silhouette_score` / `silhouette_samples`):** Automatically caps cell-type ASW at `10,000` stratified cells and per-cell-type batch/modality ASW at `4,000` cells per class (deterministic `seed`) to avoid $O(N^2)$ memory/runtime explosions on 100k+ cells.
+- **Scalable Landmark Sinkhorn OT & safe Spectral fallback:** When either modality exceeds `4,000` cells, `_sinkhorn_barycentric_align()` switches from exact $N \times N$ Sinkhorn OT to `MiniBatchKMeans` landmark OT (`<= 1,500` prototypes/modality + chunked top-5 softmax barycentric displacement, keeping RAM `< 60 MB` instead of tens of GB). SnapATAC2's spectral fallback likewise uses `TruncatedSVD` above `8,000` cells.
+- **Live timestamped progress logs & incremental checkpointing:** Prints `[HH:MM:SS] [rna2atac] ...` stage progress (flushed immediately for cluster/SLURM logs) and writes `budget_summary.csv`, `setup1_per_sample.csv` (after every sample), `setup1_summary.csv`, and `setup2_all_independent.csv` incrementally to `--output-dir`.
+- **Controlling GLUE runtime (`--include-glue`):** On CPU with 100k+ cells across many samples, PyTorch `scglue` is by far the slowest step (~10–15 min per sample in Setup 1 + several hours in Setup 2). For faster runs, either omit `--include-glue` on initial passes, lower `--glue-max-epochs 40`, or run on a GPU node (all cached AG2 predictions are reused automatically with 0 extra API calls).
+
 ---
 
 ## Quickstart (Interactive Notebook Python API)

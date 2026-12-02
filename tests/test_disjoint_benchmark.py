@@ -173,3 +173,56 @@ def test_partial_nan_cell_types_and_singleton_stratification() -> None:
     assert "withheld_atac_lsi_cos_random" in res.metrics
     assert res.metrics["withheld_atac_lsi_cos_gain"] > 0.40
     assert res.metrics["withheld_rna_pca_cos_gain"] > 0.40
+
+
+def test_large_cohort_landmark_sinkhorn_ot_and_subsampled_asw() -> None:
+    """Verify Landmark Sinkhorn OT & stratified-subsampled ASW closely match exact computations."""
+    from rna2atac.disjoint_benchmark import (
+        _compute_batch_asw_per_cell_type,
+        _sinkhorn_barycentric_align,
+        _stratified_subsample_indices,
+    )
+
+    rng = np.random.default_rng(77)
+    # 3 well-separated clusters across 300 RNA and 300 ATAC cells with a constant modality offset.
+    centers = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]])
+    cts = np.repeat(["T", "B", "Mono"], 100)
+    emb_atac = np.vstack([centers[i] + rng.normal(0.0, 0.08, (100, 4)) for i in range(3)])
+    emb_rna = np.vstack(
+        [
+            centers[i] + np.array([0.0, 0.0, 0.0, 0.6]) + rng.normal(0.0, 0.08, (100, 4))
+            for i in range(3)
+        ]
+    )
+
+    # 1. Stratified subsampling preserves all classes and stays strictly <= max_cells.
+    sub_idx = _stratified_subsample_indices(cts, max_cells=60, seed=77)
+    assert len(sub_idx) <= 60
+    assert set(cts[sub_idx].tolist()) == {"T", "B", "Mono"}
+
+    # 2. Subsampled batch ASW stays finite in [0, 1] and close to exact ASW.
+    joint_emb = np.vstack([emb_rna, emb_atac])
+    mods = np.array(["RNA"] * 300 + ["ATAC"] * 300)
+    cts_all = np.concatenate([cts, cts])
+    asw_exact = _compute_batch_asw_per_cell_type(
+        joint_emb, mods, cts_all, max_cells_per_ct=10_000, seed=77
+    )
+    asw_sub = _compute_batch_asw_per_cell_type(
+        joint_emb, mods, cts_all, max_cells_per_ct=80, seed=77
+    )
+    assert 0.0 <= asw_sub <= 1.0
+    assert abs(asw_sub - asw_exact) < 0.05
+
+    # 3. Landmark Sinkhorn OT removes modality shift and matches exact OT high label-transfer accuracy.
+    pytest.importorskip("ot")
+    lm_r, lm_a = _sinkhorn_barycentric_align(
+        emb_rna, emb_atac, reg=0.05, max_exact_cells=100, n_landmarks=30, seed=77
+    )
+    assert lm_r.shape == emb_rna.shape and lm_a.shape == emb_atac.shape
+    assert np.allclose(np.linalg.norm(lm_r, axis=1), 1.0, atol=1e-6)
+    res_lm = rna2atac.evaluate_disjoint_integration(
+        lm_r, lm_a, rna_cell_types=cts, atac_cell_types=cts, seed=77
+    )
+    assert res_lm.metrics["lt_acc_rna2atac"] > 0.95
+    assert res_lm.metrics["asw_modality"] > asw_exact + 0.30
+    assert res_lm.metrics["ilisi_norm"] > 0.70

@@ -29,6 +29,7 @@ import numpy as np
 import pandas as pd
 import scanpy as sc
 import scipy.sparse as sp
+from sklearn.cluster import MiniBatchKMeans
 from sklearn.decomposition import TruncatedSVD
 from sklearn.metrics import (
     accuracy_score,
@@ -313,20 +314,82 @@ def _compute_lisi_scores(
     return lisi_vals
 
 
+def _stratified_subsample_indices(
+    labels: np.ndarray,
+    *,
+    max_cells: int,
+    seed: int = 42,
+) -> np.ndarray:
+    """Return sorted deterministic stratified subsample indices capped at `max_cells`."""
+    n_total = len(labels)
+    if n_total <= max_cells:
+        return np.arange(n_total, dtype=np.int64)
+    rng = np.random.default_rng(seed)
+    labels_str = labels.astype(str)
+    unique_cls, counts = np.unique(labels_str, return_counts=True)
+    # Allocate proportional budget per class, reserving >= min(2, count) per class when possible.
+    raw_alloc = counts.astype(np.float64) * (float(max_cells) / float(n_total))
+    alloc = np.minimum(counts, np.maximum(np.minimum(counts, 2), np.floor(raw_alloc).astype(int)))
+    # Trim or top-up to stay strictly <= max_cells.
+    if int(alloc.sum()) > max_cells:
+        excess = int(alloc.sum()) - max_cells
+        order = np.argsort(-alloc)
+        for idx in order:
+            take = min(excess, max(0, int(alloc[idx]) - min(int(counts[idx]), 2)))
+            alloc[idx] -= take
+            excess -= take
+            if excess <= 0:
+                break
+    elif int(alloc.sum()) < max_cells:
+        rem = max_cells - int(alloc.sum())
+        frac = raw_alloc - np.floor(raw_alloc)
+        for idx in np.argsort(-frac):
+            if alloc[idx] < counts[idx]:
+                alloc[idx] += 1
+                rem -= 1
+                if rem <= 0:
+                    break
+    chosen_parts: list[np.ndarray] = []
+    for cls_name, k_take in zip(unique_cls, alloc, strict=True):
+        pos = np.flatnonzero(labels_str == cls_name)
+        if k_take >= len(pos):
+            chosen_parts.append(pos)
+        elif k_take > 0:
+            chosen_parts.append(rng.choice(pos, size=int(k_take), replace=False))
+    return np.sort(np.concatenate(chosen_parts).astype(np.int64))
+
+
 def _compute_batch_asw_per_cell_type(
     embedding: Float64Array,
     modality_labels: np.ndarray,
     cell_types: np.ndarray,
+    *,
+    max_cells_per_ct: int = 4_000,
+    seed: int = 42,
 ) -> float:
-    """Standard scIB batch ASW: mean over cell types of `mean(1 - |s_batch(i)|)` in `[0, 1]`."""
+    """Standard scIB batch ASW: mean over cell types of `mean(1 - |s_batch(i)|)` in `[0, 1]`.
+
+    Uses deterministic stratified subsampling per cell type when `n_ct > max_cells_per_ct`
+    to avoid O(N^2) memory spikes on 100k+ cell cohorts.
+    """
     per_ct_scores: list[float] = []
-    for ct in np.unique(cell_types):
+    for ct_idx, ct in enumerate(np.unique(cell_types)):
         ct_mask = cell_types == ct
         ct_mods = modality_labels[ct_mask]
         unique_mods, mod_counts = np.unique(ct_mods, return_counts=True)
         if len(unique_mods) < 2 or int(np.min(mod_counts)) < 2:
             continue
-        sil_vals = silhouette_samples(embedding[ct_mask], ct_mods, metric="cosine")
+        emb_ct = embedding[ct_mask]
+        if len(ct_mods) > max_cells_per_ct:
+            sub_idx = _stratified_subsample_indices(
+                ct_mods, max_cells=max_cells_per_ct, seed=seed + ct_idx
+            )
+            emb_ct = emb_ct[sub_idx]
+            ct_mods = ct_mods[sub_idx]
+            u_sub, c_sub = np.unique(ct_mods, return_counts=True)
+            if len(u_sub) < 2 or int(np.min(c_sub)) < 2:
+                continue
+        sil_vals = silhouette_samples(emb_ct, ct_mods, metric="cosine")
         per_ct_scores.append(float(np.mean(1.0 - np.abs(sil_vals))))
     return float(np.mean(per_ct_scores)) if per_ct_scores else float("nan")
 
@@ -574,14 +637,19 @@ def evaluate_disjoint_integration(
             metrics["lt_acc_atac2rna"] = acc_a2r
             metrics["lt_f1_atac2rna"] = f1_a2r
 
-            raw_asw_ct = float(silhouette_score(joint_emb_v, all_cts, metric="cosine"))
+            sil_idx = _stratified_subsample_indices(all_cts, max_cells=10_000, seed=seed)
+            raw_asw_ct = float(
+                silhouette_score(joint_emb_v[sil_idx], all_cts[sil_idx], metric="cosine")
+            )
             asw_ct = 0.5 * (raw_asw_ct + 1.0)
             perplexity_v = float(min(30, max(5, len(all_cts) // 10)))
             clisi = _compute_lisi_scores(joint_emb_v, all_cts, perplexity=perplexity_v)
             clisi_norm = float(
                 np.clip((n_classes - np.median(clisi)) / max(n_classes - 1, 1), 0.0, 1.0)
             )
-            asw_mod = _compute_batch_asw_per_cell_type(joint_emb_v, modality_labels_v, all_cts)
+            asw_mod = _compute_batch_asw_per_cell_type(
+                joint_emb_v, modality_labels_v, all_cts, seed=seed
+            )
 
             # Unsupervised Leiden clustering on integrated space -> ARI & NMI vs. cell types.
             tmp_ad = ad.AnnData(X=np.zeros((len(all_cts), 1), dtype=np.float32))
@@ -620,7 +688,7 @@ def evaluate_disjoint_integration(
 
             if batch_labels is not None:
                 asw_batch = _compute_batch_asw_per_cell_type(
-                    joint_emb_v, batch_labels[valid_joint], all_cts
+                    joint_emb_v, batch_labels[valid_joint], all_cts, seed=seed
                 )
                 metrics["asw_batch"] = asw_batch
                 if np.isfinite(asw_batch):
@@ -708,9 +776,15 @@ def _compute_seurat_cca(
 def _dense_cosine_spectral_fallback(
     joint_nonneg: Float64Array,
     n_comps: int,
+    *,
+    seed: int = 42,
 ) -> Float64Array:
-    """Exact dense cosine-Laplacian spectral embedding fallback when ARPACK does not converge."""
+    """Cosine-Laplacian spectral fallback (uses TruncatedSVD above 8,000 cells to stay O(N))."""
     u = l2_normalize_rows(joint_nonneg)
+    if u.shape[0] > 8_000:
+        eff_comps = max(2, min(n_comps, u.shape[0] - 2, u.shape[1] - 1))
+        svd = TruncatedSVD(n_components=eff_comps, random_state=seed)
+        return l2_normalize_rows(np.asarray(svd.fit_transform(u), dtype=np.float64))
     sim = np.clip(u @ u.T, 0.0, 1.0)
     np.fill_diagonal(sim, 0.0)
     deg = np.maximum(sim.sum(axis=1), 1e-12)
@@ -787,7 +861,9 @@ def _compute_snapatac2_spectral(
             UserWarning,
             stacklevel=2,
         )
-        emb = _dense_cosine_spectral_fallback(joint_x.astype(np.float64), n_comps=n_comps)
+        emb = _dense_cosine_spectral_fallback(
+            joint_x.astype(np.float64), n_comps=n_comps, seed=seed
+        )
     return emb[:n_rna], emb[n_rna:]
 
 
@@ -796,8 +872,17 @@ def _sinkhorn_barycentric_align(
     emb_atac: Float64Array,
     *,
     reg: float = 0.05,
+    max_exact_cells: int = 4_000,
+    n_landmarks: int = 1_500,
+    seed: int = 42,
 ) -> tuple[Float64Array, Float64Array]:
-    """Align RNA cells onto the ATAC manifold via entropic Optimal Transport (POT Sinkhorn)."""
+    """Align RNA cells onto the ATAC manifold via entropic Optimal Transport (POT Sinkhorn).
+
+    Runs exact cell-level Sinkhorn OT when `max(n_rna, n_atac) <= max_exact_cells`. On larger
+    cohorts (e.g. 50k+ cells/modality), computes exact entropic OT between `MiniBatchKMeans`
+    landmark prototypes (`<= n_landmarks` per modality) and smoothly transports every RNA cell
+    via chunked top-5 softmax landmark displacement — reducing memory from O(N^2) to <60 MB.
+    """
     try:
         ot = importlib.import_module("ot")
     except ImportError as exc:
@@ -807,19 +892,82 @@ def _sinkhorn_barycentric_align(
 
     u_rna = l2_normalize_rows(emb_rna)
     u_atac = l2_normalize_rows(emb_atac)
-    cost = np.clip(1.0 - (u_rna @ u_atac.T), 0.0, 2.0)
-    cost_scale = float(np.median(cost))
-    if cost_scale > 1e-8:
-        cost = cost / cost_scale
+    n_rna = u_rna.shape[0]
+    n_atac = u_atac.shape[0]
 
-    a = np.full(u_rna.shape[0], 1.0 / u_rna.shape[0], dtype=np.float64)
-    b = np.full(u_atac.shape[0], 1.0 / u_atac.shape[0], dtype=np.float64)
-    coupling = np.asarray(
-        ot.bregman.sinkhorn_log(a, b, cost, reg=reg, numItermax=500, stopThr=1e-6),
+    if max(n_rna, n_atac) <= max_exact_cells:
+        cost = np.clip(1.0 - (u_rna @ u_atac.T), 0.0, 2.0)
+        cost_scale = float(np.median(cost))
+        if cost_scale > 1e-8:
+            cost = cost / cost_scale
+
+        a = np.full(n_rna, 1.0 / n_rna, dtype=np.float64)
+        b = np.full(n_atac, 1.0 / n_atac, dtype=np.float64)
+        coupling = np.asarray(
+            ot.bregman.sinkhorn_log(a, b, cost, reg=reg, numItermax=500, stopThr=1e-6),
+            dtype=np.float64,
+        )
+        row_sums = np.maximum(coupling.sum(axis=1, keepdims=True), 1e-12)
+        rna_aligned = l2_normalize_rows((coupling / row_sums) @ u_atac)
+        return rna_aligned, u_atac
+
+    # Scalable Landmark Sinkhorn OT for large datasets (> max_exact_cells per modality).
+    def _build_landmarks(
+        u_mat: Float64Array, n_lm: int, lm_seed: int
+    ) -> tuple[Float64Array, Float64Array]:
+        k_lm = min(n_lm, u_mat.shape[0])
+        km = MiniBatchKMeans(
+            n_clusters=k_lm,
+            batch_size=min(4_096, u_mat.shape[0]),
+            n_init=3,
+            max_iter=60,
+            random_state=lm_seed,
+        )
+        assign = km.fit_predict(u_mat.astype(np.float32))
+        counts = np.bincount(assign, minlength=k_lm).astype(np.float64)
+        non_empty = counts > 0
+        centers = l2_normalize_rows(np.asarray(km.cluster_centers_[non_empty], dtype=np.float64))
+        weights = counts[non_empty] / float(np.sum(counts[non_empty]))
+        return centers, weights
+
+    c_rna, a_lm = _build_landmarks(u_rna, n_landmarks, seed)
+    c_atac, b_lm = _build_landmarks(u_atac, n_landmarks, seed + 1)
+
+    cost_lm = np.clip(1.0 - (c_rna @ c_atac.T), 0.0, 2.0)
+    cost_scale = float(np.median(cost_lm))
+    if cost_scale > 1e-8:
+        cost_lm = cost_lm / cost_scale
+
+    coupling_lm = np.asarray(
+        ot.bregman.sinkhorn_log(a_lm, b_lm, cost_lm, reg=reg, numItermax=500, stopThr=1e-6),
         dtype=np.float64,
     )
-    row_sums = np.maximum(coupling.sum(axis=1, keepdims=True), 1e-12)
-    rna_aligned = l2_normalize_rows((coupling / row_sums) @ u_atac)
+    row_sums_lm = np.maximum(coupling_lm.sum(axis=1, keepdims=True), 1e-12)
+    t_rna_lm = l2_normalize_rows((coupling_lm / row_sums_lm) @ c_atac)
+    delta_lm = t_rna_lm - c_rna
+
+    # Smooth chunked top-k softmax landmark shift (preserves local cell-level variation).
+    k_blend = min(5, c_rna.shape[0])
+    temp = 0.1
+    rna_aligned = np.empty_like(u_rna, dtype=np.float64)
+    chunk_size = 4_096
+    c_rna_t = c_rna.T
+    for start in range(0, n_rna, chunk_size):
+        end = min(n_rna, start + chunk_size)
+        u_chunk = u_rna[start:end]
+        sim_chunk = u_chunk @ c_rna_t
+        if k_blend < c_rna.shape[0]:
+            top_idx = np.argpartition(-sim_chunk, kth=k_blend - 1, axis=1)[:, :k_blend]
+            top_sim = np.take_along_axis(sim_chunk, top_idx, axis=1)
+        else:
+            top_idx = np.broadcast_to(np.arange(c_rna.shape[0]), (end - start, c_rna.shape[0]))
+            top_sim = sim_chunk
+        logits = (top_sim - np.max(top_sim, axis=1, keepdims=True)) / temp
+        w_soft = np.exp(logits)
+        w_soft /= np.maximum(w_soft.sum(axis=1, keepdims=True), 1e-12)
+        shift_chunk = np.einsum("ij,ijd->id", w_soft, delta_lm[top_idx])
+        rna_aligned[start:end] = l2_normalize_rows(u_chunk + shift_chunk)
+
     return rna_aligned, u_atac
 
 
@@ -1438,7 +1586,9 @@ def run_disjoint_vertical_benchmark(
     # STRATEGY 4: Optimal Transport (Sinkhorn) & GLUE (scglue)
     # =========================================================================
     if include_ot:
-        ot_ag2_r, ot_ag2_a = _sinkhorn_barycentric_align(ag2_svd_harm_r, ag2_svd_harm_a, reg=0.05)
+        ot_ag2_r, ot_ag2_a = _sinkhorn_barycentric_align(
+            ag2_svd_harm_r, ag2_svd_harm_a, reg=0.05, seed=seed
+        )
         _record("S4_AG2_Sinkhorn_OT", "4_Other", ot_ag2_r, ot_ag2_a)
 
         if hyb_pre_r is not None and hyb_pre_a is not None:
@@ -1446,6 +1596,7 @@ def run_disjoint_vertical_benchmark(
                 results["S3_Hybrid_CCA_SVD_Harmony"].emb_rna,
                 results["S3_Hybrid_CCA_SVD_Harmony"].emb_atac,
                 reg=0.05,
+                seed=seed,
             )
             _record("S4_Hybrid_Sinkhorn_OT", "4_Other", ot_hyb_r, ot_hyb_a)
 
