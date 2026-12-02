@@ -240,6 +240,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
         ablation_k_values=ablation_k_vals,
         cache_dir=_expand_path(args.cache_dir),
         output_dir=_expand_path(args.output_dir),
+        log_file=_expand_path(args.log_file),
         generate_html_report=auto_render_in_output_dir,
         save_figures=not args.no_save_figures,
         include_umap_in_report=not args.no_umap,
@@ -801,6 +802,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-dir",
         default="results/multiome_benchmark",
         help="Output directory for CSV tables, embeddings .npz, HTML report, and slide PNGs.",
+    )
+    p_bench.add_argument(
+        "--log-file",
+        default=None,
+        help="Path for detailed execution log (scGLUE per-epoch output, Harmony, WNN). "
+        "Defaults to <output-dir>/benchmark.log during real runs; console shows concise timestamped milestones.",
     )
     p_bench.add_argument(
         "--html-report",

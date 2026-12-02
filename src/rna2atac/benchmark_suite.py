@@ -49,9 +49,12 @@ from rna2atac.ccres import (
 )
 from rna2atac.denoise import KernelType, compute_atac_lsi_embedding, denoise_atac_wknn
 from rna2atac.disjoint_benchmark import (
+    _ACTIVE_LOG_FILE,
     DisjointIntegrationResult,
     DisjointMultiomeSplit,
     _harmonize_embedding_across_batches,
+    _log_progress,
+    _redirect_noisy_block_to_log,
     evaluate_disjoint_integration,
     run_disjoint_vertical_benchmark,
     split_multiome_disjoint,
@@ -151,6 +154,7 @@ class BenchmarkConfig:
     )
     cache_dir: str | Path | None = None
     output_dir: str | Path | None = None
+    log_file: str | Path | None = None
     generate_html_report: bool = True
     save_figures: bool = True
     include_umap_in_report: bool = True
@@ -159,12 +163,6 @@ class BenchmarkConfig:
     dry_run: bool = False
     verbose: bool = True
     seed: int = 42
-
-
-def _log_progress(msg: str, *, enabled: bool = True) -> None:
-    """Emit a timestamped, line-flushed progress message for long-running benchmarks."""
-    if enabled:
-        print(f"[{time.strftime('%H:%M:%S')}] [rna2atac] {msg}", flush=True)
 
 
 @dataclass
@@ -2259,12 +2257,53 @@ def run_multiome_benchmark(
     """
     t_total = time.perf_counter()
     cfg = config if config is not None else BenchmarkConfig()
+    active_log_path: Path | None
+    if cfg.log_file is not None:
+        active_log_path = Path(cfg.log_file)
+    elif cfg.output_dir is not None and not cfg.dry_run:
+        active_log_path = Path(cfg.output_dir) / "benchmark.log"
+    else:
+        active_log_path = None
+
+    log_token = _ACTIVE_LOG_FILE.set(active_log_path)
+    try:
+        return _run_multiome_benchmark_body(
+            data,
+            atac,
+            cfg=cfg,
+            predictor=predictor,
+            ccres_df=ccres_df,
+            target_peaks_df=target_peaks_df,
+            active_log_path=active_log_path,
+            t_total=t_total,
+        )
+    finally:
+        _ACTIVE_LOG_FILE.reset(log_token)
+
+
+def _run_multiome_benchmark_body(
+    data: Any,
+    atac: ad.AnnData | str | Path | None,
+    *,
+    cfg: BenchmarkConfig,
+    predictor: BaseATACPredictor | None,
+    ccres_df: pd.DataFrame | None,
+    target_peaks_df: pd.DataFrame | None,
+    active_log_path: Path | None,
+    t_total: float,
+) -> MultiomeBenchmarkResult:
+    """Internal implementation of `run_multiome_benchmark` wrapped by `_ACTIVE_LOG_FILE` scope."""
     v_log = bool(cfg.verbose)
 
     # Validate optional integration packages upfront before paying any API calls.
     if not cfg.dry_run:
         _validate_optional_integration_deps(cfg)
 
+    if active_log_path is not None:
+        _log_progress(
+            f"Detailed logs (incl. scGLUE per-epoch output) -> {active_log_path}",
+            enabled=v_log,
+        )
     _log_progress("Loading paired multiome input...", enabled=v_log)
     rna_full, atac_full = load_multiome_input(
         data,
@@ -2900,15 +2939,16 @@ def run_multiome_benchmark(
             f"reference ({n_cells_total:,} cells)...",
             enabled=v_log,
         )
-        wnn_labels_all, wnn_cluster_backend = cluster_paired_multiome_wnn(
-            rna_full,
-            atac_full,
-            sample_key=active_sample_key,
-            modality="wnn",
-            resolution=cfg.wnn_cluster_resolution,
-            n_components=cfg.n_components,
-            seed=cfg.seed,
-        )
+        with _redirect_noisy_block_to_log("Paired Multiome WNN clustering"):
+            wnn_labels_all, wnn_cluster_backend = cluster_paired_multiome_wnn(
+                rna_full,
+                atac_full,
+                sample_key=active_sample_key,
+                modality="wnn",
+                resolution=cfg.wnn_cluster_resolution,
+                n_components=cfg.n_components,
+                seed=cfg.seed,
+            )
         n_wnn_clusters = int(len(np.unique(wnn_labels_all)))
         if n_wnn_clusters >= 2:
             wnn_cluster_key = "_wnn_cluster"
@@ -2981,20 +3021,21 @@ def run_multiome_benchmark(
 
         # Compute Paired Multiome WNN Gold-Standard reference embedding, UMAP & ceiling metrics.
         try:
-            gold_standard_wnn = compute_paired_wnn_gold_standard(
-                rna_full,
-                atac_full,
-                split_all.rna_half.obs_names.astype(str).tolist(),
-                split_all.atac_half.obs_names.astype(str).tolist(),
-                sample_key=active_sample_key,
-                cell_type_key=active_cell_type_key,
-                wnn_cluster_key=wnn_cluster_key,
-                rna_obs_eval=rna_obs_eval,
-                atac_obs_eval=atac_obs_eval,
-                n_components=cfg.n_components,
-                compute_umap=cfg.include_umap_in_report,
-                seed=cfg.seed,
-            )
+            with _redirect_noisy_block_to_log("Paired Multiome WNN Gold-Standard UMAP & ceiling"):
+                gold_standard_wnn = compute_paired_wnn_gold_standard(
+                    rna_full,
+                    atac_full,
+                    split_all.rna_half.obs_names.astype(str).tolist(),
+                    split_all.atac_half.obs_names.astype(str).tolist(),
+                    sample_key=active_sample_key,
+                    cell_type_key=active_cell_type_key,
+                    wnn_cluster_key=wnn_cluster_key,
+                    rna_obs_eval=rna_obs_eval,
+                    atac_obs_eval=atac_obs_eval,
+                    n_components=cfg.n_components,
+                    compute_umap=cfg.include_umap_in_report,
+                    seed=cfg.seed,
+                )
         except Exception as exc:
             warnings.warn(
                 f"Paired WNN gold-standard reference failed ({type(exc).__name__}: {exc}); "
@@ -3111,6 +3152,7 @@ def run_multiome_benchmark(
             else 0,
             "window_prep_cache_hits": window_prep_cache_hits,
             "metacell_prep_cache_hits": metacell_prep_cache_hits,
+            "log_file": str(active_log_path) if active_log_path is not None else None,
             "elapsed_total_s": round(time.perf_counter() - t_total, 2),
         },
     )

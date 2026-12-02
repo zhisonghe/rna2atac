@@ -1228,3 +1228,59 @@ def test_ensembl_var_col_auto_detection_and_partial_valid_warning() -> None:
     # 3. Missing explicit gene_id_col raises a clear KeyError.
     with pytest.raises(KeyError, match="nonexistent_col"):
         prepare_raw_rna_counts(rna_sym, gene_id_col="nonexistent_col")
+
+
+def test_dual_console_and_file_logging_redirects_noisy_loggers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify verbose third-party loggers (scglue/ignite) go to benchmark.log while console stays concise."""
+    import logging
+    import sys
+
+    from rna2atac.cli import build_parser
+    from rna2atac.disjoint_benchmark import (
+        _ACTIVE_LOG_FILE,
+        _log_progress,
+        _redirect_noisy_block_to_log,
+    )
+
+    log_path = tmp_path / "benchmark.log"
+    scglue_logger = logging.getLogger("scglue.test_dummy")
+    scglue_logger.setLevel(logging.INFO)
+    scglue_logger.propagate = False
+    stream_handler = logging.StreamHandler(sys.stdout)
+    scglue_logger.addHandler(stream_handler)
+
+    try:
+        tok = _ACTIVE_LOG_FILE.set(log_path)
+        try:
+            _log_progress("Starting sample 1/12")
+            with _redirect_noisy_block_to_log("S4_GLUE training"):
+                scglue_logger.info("[Epoch 40] train={'g_nll': 0.138}")
+                print("Ignite Epoch[40] Complete", flush=True)
+            _log_progress("Finished sample 1/12")
+        finally:
+            _ACTIVE_LOG_FILE.reset(tok)
+
+        # Handler stream MUST be restored cleanly after exiting the context manager.
+        assert stream_handler.stream is sys.stdout
+    finally:
+        scglue_logger.removeHandler(stream_handler)
+
+    captured = capsys.readouterr()
+    assert "Starting sample 1/12" in captured.out
+    assert "Finished sample 1/12" in captured.out
+    assert "[Epoch 40]" not in captured.out
+    assert "Ignite Epoch[40]" not in captured.out
+
+    file_text = log_path.read_text(encoding="utf-8")
+    assert "Starting sample 1/12" in file_text
+    assert "Finished sample 1/12" in file_text
+    assert "[Epoch 40] train={'g_nll': 0.138}" in file_text
+    assert "Ignite Epoch[40] Complete" in file_text
+
+    # CLI --log-file flag parses cleanly.
+    parsed = build_parser().parse_args(
+        ["benchmark", "--h5mu", "x.h5mu", "--log-file", str(log_path)]
+    )
+    assert parsed.log_file == str(log_path)

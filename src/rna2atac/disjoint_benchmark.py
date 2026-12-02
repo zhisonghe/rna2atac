@@ -19,9 +19,14 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import logging
 import tempfile
+import time
 import warnings
+from collections.abc import Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import anndata as ad
@@ -58,6 +63,72 @@ from rna2atac.integrate import (
     compute_gene_activity,
 )
 from rna2atac.intervals import GRCH38_CHROM_LENGTHS
+
+_ACTIVE_LOG_FILE: ContextVar[Path | None] = ContextVar("rna2atac_active_log_file", default=None)
+_NOISY_LOGGER_PREFIXES: tuple[str, ...] = (
+    "scglue",
+    "ignite",
+    "harmonypy",
+    "snapatac2",
+    "muon",
+    "mudata",
+    "scanpy",
+    "anndata",
+    "lightning",
+    "pytorch_lightning",
+)
+
+
+def _log_progress(msg: str, *, enabled: bool = True) -> None:
+    """Emit a concise timestamped milestone to console and append it to the active log file."""
+    log_path = _ACTIVE_LOG_FILE.get()
+    if log_path is not None:
+        with contextlib.suppress(OSError):
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [rna2atac] {msg}\n")
+    if enabled:
+        print(f"[{time.strftime('%H:%M:%S')}] [rna2atac] {msg}", flush=True)
+
+
+@contextlib.contextmanager
+def _redirect_noisy_block_to_log(section: str | None = None) -> Iterator[None]:
+    """Route verbose third-party stdout/stderr/logging (e.g. scGLUE epochs) to the active log file."""
+    log_path = _ACTIVE_LOG_FILE.get()
+    if log_path is None:
+        yield
+        return
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    saved_streams: list[tuple[logging.StreamHandler[Any], Any]] = []
+    with log_path.open("a", encoding="utf-8", buffering=1) as fh:
+        if section:
+            fh.write(f"\n--- [{time.strftime('%Y-%m-%d %H:%M:%S')}] {section} ---\n")
+        # Redirect already-instantiated StreamHandlers (e.g. scglue.utils.log, ignite, root).
+        candidate_loggers: list[logging.Logger] = [logging.getLogger()]
+        for name, obj in list(logging.Logger.manager.loggerDict.items()):
+            if isinstance(obj, logging.Logger) and (
+                name in _NOISY_LOGGER_PREFIXES
+                or any(name.startswith(f"{pfx}.") for pfx in _NOISY_LOGGER_PREFIXES)
+            ):
+                candidate_loggers.append(obj)
+        seen_handlers: set[int] = set()
+        for lg in candidate_loggers:
+            for handler in lg.handlers:
+                if (
+                    isinstance(handler, logging.StreamHandler)
+                    and not isinstance(handler, logging.FileHandler)
+                    and id(handler) not in seen_handlers
+                ):
+                    seen_handlers.add(id(handler))
+                    saved_streams.append((handler, handler.stream))
+                    handler.stream = fh
+        try:
+            with contextlib.redirect_stdout(fh), contextlib.redirect_stderr(fh):
+                yield
+        finally:
+            for handler, orig_stream in saved_streams:
+                handler.stream = orig_stream
 
 
 @dataclass
@@ -415,15 +486,16 @@ def _harmonize_embedding_across_batches(
     meta = pd.DataFrame({"batch": pd.Categorical(batch_labels.astype(str))})
     if meta["batch"].nunique() < 2:
         return normed
-    ho = harmonypy.run_harmony(
-        normed,
-        meta,
-        "batch",
-        theta=theta,
-        max_iter_harmony=max_iter,
-        random_state=seed,
-        verbose=False,
-    )
+    with _redirect_noisy_block_to_log():
+        ho = harmonypy.run_harmony(
+            normed,
+            meta,
+            "batch",
+            theta=theta,
+            max_iter_harmony=max_iter,
+            random_state=seed,
+            verbose=False,
+        )
     z_corr = np.asarray(ho.Z_corr, dtype=np.float64)
     # harmonypy 0.x returns (D, N); harmonypy 2.x returns (N, D).
     if z_corr.shape == (n_dims, n_cells) and n_dims != n_cells:
@@ -1164,10 +1236,22 @@ def _run_scglue(
         use_batch=atac_use_batch,
     )
 
-    # Suppress verbose GLUE training progress logs and isolate checkpoint artifacts in a temp dir.
+    # Route verbose per-epoch GLUE / ignite training logs to the active benchmark log file
+    # (keeping console output clean) and isolate checkpoint artifacts in a temp dir.
+    t_glue = time.perf_counter()
+    active_log = _ACTIVE_LOG_FILE.get()
+    log_hint = f"; detailed per-epoch logs -> {active_log}" if active_log is not None else ""
+    _log_progress(
+        f"Training S4_GLUE ({rna_half.n_obs:,} RNA + {atac_half.n_obs:,} ATAC cells, "
+        f"max_epochs={max_epochs}{log_hint})...",
+        enabled=active_log is not None,
+    )
     with (
         tempfile.TemporaryDirectory(prefix="rna2atac_glue_") as glue_tmp_dir,
         warnings.catch_warnings(),
+        _redirect_noisy_block_to_log(
+            f"S4_GLUE training ({rna_half.n_obs} RNA + {atac_half.n_obs} ATAC, max_epochs={max_epochs})"
+        ),
     ):
         warnings.simplefilter("ignore")
         glue_model = scglue.models.fit_SCGLUE(
@@ -1181,8 +1265,12 @@ def _run_scglue(
                 "directory": glue_tmp_dir,
             },
         )
-    emb_rna = np.asarray(glue_model.encode_data("rna", rna_g), dtype=np.float64)
-    emb_atac = np.asarray(glue_model.encode_data("atac", atac_g), dtype=np.float64)
+        emb_rna = np.asarray(glue_model.encode_data("rna", rna_g), dtype=np.float64)
+        emb_atac = np.asarray(glue_model.encode_data("atac", atac_g), dtype=np.float64)
+    _log_progress(
+        f"Finished S4_GLUE in {time.perf_counter() - t_glue:.1f}s.",
+        enabled=active_log is not None,
+    )
     return l2_normalize_rows(emb_rna), l2_normalize_rows(emb_atac)
 
 
