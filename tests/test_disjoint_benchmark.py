@@ -226,3 +226,55 @@ def test_large_cohort_landmark_sinkhorn_ot_and_subsampled_asw() -> None:
     assert res_lm.metrics["lt_acc_rna2atac"] > 0.95
     assert res_lm.metrics["asw_modality"] > asw_exact + 0.30
     assert res_lm.metrics["ilisi_norm"] > 0.70
+
+
+def test_matrix_free_cca_precomputed_lisi_and_blas_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify matrix-free Seurat CCA matches exact dense SVD, LISI reuse is exact, and BLAS guard works."""
+    import os
+
+    from sklearn.neighbors import NearestNeighbors
+
+    from rna2atac._blas_guard import apply_default_thread_caps
+    from rna2atac._matrix import l2_normalize_rows
+    from rna2atac.disjoint_benchmark import _compute_lisi_scores, _compute_seurat_cca
+
+    # 1. Matrix-free randomized SVD matches exact SVD of (Z1 @ Z2.T) / p.
+    rng = np.random.default_rng(123)
+    latent = rng.normal(0.0, 1.0, size=(80, 6))
+    loadings = rng.normal(0.0, 1.0, size=(6, 40))
+    z1 = latent @ loadings + rng.normal(0.0, 0.25, size=(80, 40))
+    z2 = (
+        rng.normal(0.0, 1.0, size=(95, 6)) @ loadings + rng.normal(0.0, 0.25, size=(95, 40))
+    )
+    u_mf, v_mf = _compute_seurat_cca(z1, z2, n_components=5, seed=123)
+    assert u_mf.shape == (80, 5) and v_mf.shape == (95, 5)
+
+    # Exact dense reference SVD.
+    cross_exact = (np.clip(z1, -10.0, 10.0) @ np.clip(z2, -10.0, 10.0).T) / z1.shape[1]
+    u_ref, s_ref, vt_ref = np.linalg.svd(cross_exact, full_matrices=False)
+    sqrt_s = np.sqrt(np.maximum(s_ref[:5], 1e-8))[None, :]
+    u_exact = l2_normalize_rows(u_ref[:, :5] * sqrt_s)
+    v_exact = l2_normalize_rows(vt_ref[:5, :].T * sqrt_s)
+    # Pairwise cosine Gram matrices are sign-invariant and must match closely.
+    assert np.allclose(u_mf @ u_mf.T, u_exact @ u_exact.T, atol=1e-4)
+    assert np.allclose(v_mf @ v_mf.T, v_exact @ v_exact.T, atol=1e-4)
+
+    # 2. Precomputed kNN reuse in _compute_lisi_scores is bit-identical to standalone call.
+    emb = l2_normalize_rows(np.vstack([u_mf, v_mf]))
+    labels = np.array(["RNA"] * 80 + ["ATAC"] * 95)
+    lisi_direct = _compute_lisi_scores(emb, labels, perplexity=15.0)
+    k_nbrs = min(int(round(3.0 * 15.0)), len(emb) - 1)
+    dists, idxs = NearestNeighbors(n_neighbors=k_nbrs + 1, metric="euclidean").fit(emb).kneighbors(emb)
+    lisi_reused = _compute_lisi_scores(
+        emb, labels, perplexity=15.0, precomputed_nbrs=(dists[:, 1:], idxs[:, 1:])
+    )
+    assert np.allclose(lisi_direct, lisi_reused, atol=1e-12)
+
+    # 3. BLAS guard sets unset env vars without overwriting explicit user overrides.
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    cap = apply_default_thread_caps(max_threads=12)
+    assert 1 <= cap <= 12
+    assert os.environ["OPENBLAS_NUM_THREADS"] == str(cap)
+    assert os.environ["OMP_NUM_THREADS"] == "4"
+

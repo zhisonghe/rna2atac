@@ -37,6 +37,7 @@ import scanpy as sc
 import scipy.sparse as sp
 from alphagenome.models.v2 import dna_client
 
+from rna2atac._blas_guard import ensure_runtime_blas_cap
 from rna2atac._matrix import as_csr_matrix, as_dataframe, l2_normalize_rows, valid_label_mask
 from rna2atac.ag2_client import AlphaGenome2Predictor, BaseATACPredictor
 from rna2atac.api import RNA2ATAC
@@ -2256,6 +2257,7 @@ def run_multiome_benchmark(
         `MultiomeBenchmarkResult` holding Setup 1, Setup 2, budget, and optional open-cCRE tables.
     """
     t_total = time.perf_counter()
+    ensure_runtime_blas_cap()
     cfg = config if config is not None else BenchmarkConfig()
     active_log_path: Path | None
     if cfg.log_file is not None:

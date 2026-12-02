@@ -212,9 +212,11 @@ def compute_gene_activity(
     all_peak_rows: list[np.ndarray] = []
     all_gene_cols: list[np.ndarray] = []
     all_weights: list[np.ndarray] = []
-    genes_by_chrom = {str(chrom): grp for chrom, grp in genes_df.groupby("chrom", sort=False)}
+    genes_by_chrom = {
+        str(chrom): grp for chrom, grp in genes_df.groupby("chrom", sort=False, observed=True)
+    }
 
-    for chrom_name, peak_group in peaks_df.groupby("chrom", sort=False):
+    for chrom_name, peak_group in peaks_df.groupby("chrom", sort=False, observed=True):
         gene_group = genes_by_chrom.get(str(chrom_name))
         if gene_group is None or len(gene_group) == 0:
             continue
@@ -473,7 +475,7 @@ def _select_normalized_rna_hvgs(
         )
         hvg_mask = as_dataframe(shared_view.var)["highly_variable"].to_numpy(dtype=bool)
         if int(hvg_mask.sum()) >= 5:
-            return shared_gene_indices[hvg_mask]
+            return np.asarray(shared_gene_indices[hvg_mask], dtype=np.int64)
     except Exception:
         pass
 

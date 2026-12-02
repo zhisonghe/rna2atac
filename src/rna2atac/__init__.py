@@ -1,5 +1,6 @@
 """RNA-to-ATAC prediction prototype supporting AlphaGenome 2 and Sequoia backends."""
 
+from rna2atac import _blas_guard as _blas_guard  # noqa: F401  # must precede numpy/scipy imports
 from rna2atac.ag2_client import (
     AlphaGenome2Predictor,
     BaseATACPredictor,
