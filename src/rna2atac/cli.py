@@ -11,7 +11,12 @@ import anndata as ad
 
 from rna2atac.ag2_client import BaseATACPredictor, MockAlphaGenome2Predictor
 from rna2atac.api import RNA2ATAC
-from rna2atac.benchmark_suite import BenchmarkConfig, BenchmarkSetup, run_multiome_benchmark
+from rna2atac.benchmark_suite import (
+    BenchmarkConfig,
+    BenchmarkSetup,
+    load_benchmark_result,
+    run_multiome_benchmark,
+)
 from rna2atac.mock_data import generate_mock_multiome
 from rna2atac.sequoia_client import MockSequoiaATACPredictor
 
@@ -140,7 +145,75 @@ def _cmd_predict(args: argparse.Namespace) -> None:
     print(f"Saved predicted single-cell ATAC AnnData to {out_path}")
 
 
+def _render_report_from_output_dir(
+    output_dir: Path,
+    *,
+    html_report: Path | None = None,
+    save_figures: bool = True,
+    include_umap: bool = True,
+    max_umap_cells: int = 8000,
+    report_title: str | None = None,
+    seed: int | None = None,
+) -> None:
+    """Reload saved CSVs + embeddings from `output_dir` and render only the HTML report & figures."""
+    report = load_benchmark_result(output_dir)
+    html_target = html_report if html_report is not None else (output_dir / "benchmark_report.html")
+    figs_dir = (output_dir / "figures") if save_figures else None
+    out_html = report.generate_html_report(
+        html_target,
+        title=report_title,
+        include_umaps=include_umap,
+        max_umap_cells=max_umap_cells,
+        figures_dir=figs_dir,
+        seed=seed,
+    )
+    meta_file = output_dir / "metadata.json"
+    if meta_file.is_file():
+        meta_json = json.loads(meta_file.read_text(encoding="utf-8"))
+        meta_json["html_report"] = str(out_html)
+        if report.figure_paths:
+            meta_json["figures"] = {k: str(v) for k, v in report.figure_paths.items()}
+        tmp_meta = meta_file.with_suffix(".json.tmp")
+        try:
+            tmp_meta.write_text(json.dumps(meta_json, indent=2), encoding="utf-8")
+            tmp_meta.replace(meta_file)
+        except Exception:
+            tmp_meta.unlink(missing_ok=True)
+            raise
+    print(f"Loaded saved benchmark outputs from {output_dir} (skipped benchmark execution).")
+    print(f"Saved self-contained HTML web report to {out_html}")
+    if report.figure_paths:
+        fig_parent = next(iter(report.figure_paths.values())).parent
+        print(f"Saved {len(report.figure_paths)} standalone slide PNG figure(s) to {fig_parent}")
+
+
+def _cmd_report(args: argparse.Namespace) -> None:
+    out_dir = Path(args.output_dir).expanduser()
+    _render_report_from_output_dir(
+        out_dir,
+        html_report=_expand_path(args.html_report),
+        save_figures=not args.no_save_figures,
+        include_umap=not args.no_umap,
+        max_umap_cells=args.max_umap_cells,
+        report_title=args.report_title,
+        seed=args.seed,
+    )
+
+
 def _cmd_benchmark(args: argparse.Namespace) -> None:
+    if args.report_only:
+        if not args.output_dir:
+            raise SystemExit("Error: --output-dir is required with --report-only.")
+        _render_report_from_output_dir(
+            Path(args.output_dir).expanduser(),
+            html_report=_expand_path(args.html_report),
+            save_figures=not args.no_save_figures,
+            include_umap=not args.no_umap,
+            report_title=args.report_title,
+            seed=args.seed,
+        )
+        return
+
     if args.h5mu and (args.rna_h5ad or args.atac_h5ad):
         raise SystemExit("Error: pass either --h5mu OR (--rna-h5ad and --atac-h5ad), not both.")
     if not args.h5mu and not (args.rna_h5ad and args.atac_h5ad):
@@ -852,8 +925,48 @@ def build_parser() -> argparse.ArgumentParser:
         "When combined with --include-glue against a non-GLUE checkpoint, runs ONLY S4_GLUE and "
         "merges it into existing Setup 1/2 results.",
     )
+    p_bench.add_argument(
+        "--report-only",
+        action="store_true",
+        help="Skip all data loading and benchmark runs; reload saved tables & embeddings from "
+        "--output-dir and regenerate benchmark_report.html and standalone PNG figures only.",
+    )
     p_bench.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
     p_bench.set_defaults(func=_cmd_benchmark)
+
+    p_rep = sub.add_parser(
+        "report",
+        help="Regenerate HTML report & 220-DPI slide PNGs from an existing benchmark --output-dir.",
+    )
+    p_rep.add_argument(
+        "--output-dir",
+        required=True,
+        help="Existing benchmark output directory containing CSV tables, embeddings .npz, and metadata.json.",
+    )
+    p_rep.add_argument(
+        "--html-report",
+        default=None,
+        help="Optional custom path for the HTML web report (defaults to <output-dir>/benchmark_report.html).",
+    )
+    p_rep.add_argument(
+        "--no-save-figures",
+        action="store_true",
+        help="Skip exporting standalone 220-DPI PNG slide figures into <output-dir>/figures/.",
+    )
+    p_rep.add_argument(
+        "--no-umap",
+        action="store_true",
+        help="Skip computing UMAP plots inside the HTML web report.",
+    )
+    p_rep.add_argument(
+        "--max-umap-cells",
+        type=int,
+        default=8000,
+        help="Maximum cells subsampled per UMAP panel (default: 8000).",
+    )
+    p_rep.add_argument("--report-title", default=None, help="Custom HTML web report title.")
+    p_rep.add_argument("--seed", type=int, default=None, help="Optional UMAP random seed override.")
+    p_rep.set_defaults(func=_cmd_report)
 
     return parser
 

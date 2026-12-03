@@ -1563,3 +1563,123 @@ def test_resume_additive_glue_only_merges_into_existing_setup1_and_setup2(
     assert res_again.metadata["resumed_setup2"] is True
 
 
+def test_strategy_balanced_umap_flagships_and_report_only_regeneration(tmp_path: Path) -> None:
+    """Verify S4 is always included in 5-slot UMAP flagships and report-only CLI works from disk."""
+    from rna2atac.cli import build_parser
+    from rna2atac.report_html import _pick_flagships
+
+    # 1. With all 15 methods (including S4_GLUE), 5-slot selection covers S1, S2, S3, and S4_GLUE.
+    all_15 = [
+        "S1_GA_CCA",
+        "S1_GA_CCA_Harmony",
+        "S1_GA_PCA_Harmony",
+        "S2_AG2_SVD_Direct",
+        "S2_AG2_SVD_Harmony",
+        "S2_AG2_SVD_MNN",
+        "S2_AG2_Spectral_SnapATAC2",
+        "S2_AG2_Spectral_Harmony",
+        "S3_Hybrid_CCA_SVD_Harmony",
+        "S3_Hybrid_CCA_Spectral_Harmony",
+        "S3_Hybrid_PostHarmony_Concat",
+        "S4_GA_CCA_MNN",
+        "S4_AG2_Sinkhorn_OT",
+        "S4_Hybrid_Sinkhorn_OT",
+        "S4_GLUE",
+    ]
+    picked_with_glue = [m for m, _ in _pick_flagships(all_15, max_n=5)]
+    assert picked_with_glue == [
+        "S1_GA_CCA_Harmony",
+        "S2_AG2_Spectral_Harmony",
+        "S3_Hybrid_CCA_SVD_Harmony",
+        "S3_Hybrid_CCA_Spectral_Harmony",
+        "S4_GLUE",
+    ]
+
+    # 2. Without S4_GLUE, 5-slot selection falls back to S4_Hybrid_Sinkhorn_OT (never drops S4!).
+    no_glue = [m for m in all_15 if m != "S4_GLUE"]
+    picked_no_glue = [m for m, _ in _pick_flagships(no_glue, max_n=5)]
+    assert picked_no_glue == [
+        "S1_GA_CCA_Harmony",
+        "S2_AG2_Spectral_Harmony",
+        "S3_Hybrid_CCA_SVD_Harmony",
+        "S3_Hybrid_CCA_Spectral_Harmony",
+        "S4_Hybrid_Sinkhorn_OT",
+    ]
+
+    # 3. Save a benchmark run, then reload from disk via load_benchmark_result & CLI report-only!
+    rna, atac, mock = _make_three_sample_mock_multiome(seed=71)
+    mdata = md.MuData({"rna": rna, "atac": atac})
+    mdata.obs["sample"] = rna.obs["sample"].to_numpy()
+    mdata.obs["cell_type"] = rna.obs["cell_type"].to_numpy()
+    out_dir = tmp_path / "saved_run"
+    predictor = rna2atac.MockAlphaGenome2Predictor(
+        peaks_df=mock.peaks_df,
+        tf_to_peak_weights=mock.tf_to_peak_weights,
+        constitutive_baseline=mock.atac.var["constitutive_baseline"].to_numpy(),
+        cache_dir=tmp_path / "cache",
+        seed=71,
+    )
+    cfg = rna2atac.BenchmarkConfig(
+        sample_key="sample",
+        cell_type_key="cell_type",
+        setups=("per_sample", "all_independent"),
+        use_encode_ccres=False,
+        max_windows=3,
+        target_k_per_sample=4,
+        min_cells_per_metacell=8,
+        denoise_atac=True,
+        denoise_k=8,
+        n_components=8,
+        include_snapatac2=False,
+        include_ot=False,
+        include_glue=False,
+        evaluate_wnn_clusters=False,
+        include_umap_in_report=False,
+        save_figures=False,
+        generate_html_report=False,
+        cache_dir=tmp_path / "cache",
+        output_dir=out_dir,
+        seed=71,
+    )
+    rna2atac.run_multiome_benchmark(mdata, config=cfg, predictor=predictor)
+    assert not (out_dir / "benchmark_report.html").exists()
+
+    reloaded = rna2atac.load_benchmark_result(out_dir)
+    assert reloaded.setup1_summary is not None
+    assert reloaded.setup2_summary is not None
+    assert len(reloaded.setup2_results) == len(reloaded.setup2_summary)
+    assert reloaded.rna_obs_eval is not None and "cell_type" in reloaded.rna_obs_eval.columns
+    assert "sample" in reloaded.rna_obs_eval.columns
+
+    # Test `rna2atac report --output-dir ...`
+    parser = build_parser()
+    rep_args = parser.parse_args(
+        ["report", "--output-dir", str(out_dir), "--no-umap", "--report-title", "Regen Test"]
+    )
+    rep_args.func(rep_args)
+    html_path = out_dir / "benchmark_report.html"
+    assert html_path.is_file()
+    html_text = html_path.read_text(encoding="utf-8")
+    assert "Regen Test" in html_text
+    assert "Setup 1" in html_text and "Setup 2" in html_text
+    assert (out_dir / "figures").is_dir()
+
+    # Test `rna2atac benchmark --report-only --output-dir ...` (without needing --h5mu!).
+    custom_html = tmp_path / "custom_only.html"
+    bench_rep_args = parser.parse_args(
+        [
+            "benchmark",
+            "--report-only",
+            "--output-dir",
+            str(out_dir),
+            "--html-report",
+            str(custom_html),
+            "--no-umap",
+            "--no-save-figures",
+        ]
+    )
+    bench_rep_args.func(bench_rep_args)
+    assert custom_html.is_file()
+
+
+

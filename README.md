@@ -241,6 +241,12 @@ Open the generated report directly in any browser:
 ```bash
 open results/my_multiome/benchmark_report.html       # macOS
 # xdg-open results/my_multiome/benchmark_report.html # Linux
+
+# Regenerate ONLY the HTML report & 220-DPI figures from an existing --output-dir
+# (skips loading .h5mu/.h5ad and skips all benchmark computations):
+uv run rna2atac report --output-dir results/my_multiome
+# Equivalent via benchmark flag:
+# uv run rna2atac benchmark --report-only --output-dir results/my_multiome
 ```
 
 ### Scaling to Large Multi-Sample Cohorts (50k–200k+ Cells)

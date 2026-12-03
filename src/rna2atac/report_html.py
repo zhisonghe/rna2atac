@@ -33,13 +33,41 @@ _STRATEGY_STYLES: dict[str, tuple[str, str, str]] = {
 
 _FLAGSHIP_PREFERENCE: tuple[tuple[str, str], ...] = (
     ("S1_GA_CCA_Harmony", "S1: GA CCA+H"),
+    ("S1_GA_PCA_Harmony", "S1: GA PCA+H"),
+    ("S1_GA_CCA", "S1: GA CCA"),
     ("S2_AG2_Spectral_Harmony", "S2: AG2 Spec+H"),
     ("S2_AG2_SVD_Harmony", "S2: AG2 SVD+H"),
+    ("S2_AG2_SVD_Direct", "S2: AG2 SVD"),
     ("S3_Hybrid_CCA_SVD_Harmony", "S3: Hyb SVD+H"),
     ("S3_Hybrid_CCA_Spectral_Harmony", "S3: Hyb Spec+H"),
+    ("S3_Hybrid_PostHarmony_Concat", "S3: Hyb PostH"),
     ("S4_GLUE", "S4: GLUE"),
-    ("S4_GA_CCA_MNN", "S4: GA MNN"),
     ("S4_Hybrid_Sinkhorn_OT", "S4: Hyb OT"),
+    ("S4_AG2_Sinkhorn_OT", "S4: AG2 OT"),
+    ("S4_GA_CCA_MNN", "S4: GA MNN"),
+)
+
+_FLAGSHIP_FAMILY_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("S1_GA_CCA_Harmony", "S1_GA_PCA_Harmony", "S1_GA_CCA"),
+    ("S2_AG2_Spectral_Harmony", "S2_AG2_SVD_Harmony", "S2_AG2_SVD_Direct"),
+    (
+        "S3_Hybrid_CCA_SVD_Harmony",
+        "S3_Hybrid_CCA_Spectral_Harmony",
+        "S3_Hybrid_PostHarmony_Concat",
+    ),
+    ("S4_GLUE", "S4_Hybrid_Sinkhorn_OT", "S4_AG2_Sinkhorn_OT", "S4_GA_CCA_MNN"),
+)
+
+_FLAGSHIP_SECONDARY_ORDER: tuple[str, ...] = (
+    "S3_Hybrid_CCA_Spectral_Harmony",
+    "S2_AG2_SVD_Harmony",
+    "S4_Hybrid_Sinkhorn_OT",
+    "S4_GA_CCA_MNN",
+    "S3_Hybrid_PostHarmony_Concat",
+    "S1_GA_PCA_Harmony",
+    "S4_AG2_Sinkhorn_OT",
+    "S2_AG2_SVD_Direct",
+    "S1_GA_CCA",
 )
 
 
@@ -119,18 +147,36 @@ def _fmt_num(val: Any, digits: int = 3, pct: bool = False) -> str:
 
 
 def _pick_flagships(available_methods: list[str], *, max_n: int = 5) -> list[tuple[str, str]]:
-    """Select up to `max_n` diverse flagship methods covering all available strategies."""
-    chosen: list[tuple[str, str]] = []
+    """Select up to `max_n` strategy-balanced flagship methods covering S1, S2, S3, and S4."""
     avail_set = set(available_methods)
-    for m_key, short_lbl in _FLAGSHIP_PREFERENCE:
-        if m_key in avail_set:
-            chosen.append((m_key, short_lbl))
-        if len(chosen) >= max_n:
+    label_map = dict(_FLAGSHIP_PREFERENCE)
+    rank_map = {m_key: idx for idx, (m_key, _) in enumerate(_FLAGSHIP_PREFERENCE)}
+
+    picked: list[str] = []
+    # Pass 1: guarantee at least one flagship from each available strategy family (S1..S4).
+    for family_candidates in _FLAGSHIP_FAMILY_GROUPS:
+        for m_key in family_candidates:
+            if m_key in avail_set:
+                picked.append(m_key)
+                break
+        if len(picked) >= max_n:
             break
-    if not chosen:
-        for m_key in available_methods[:max_n]:
-            chosen.append((m_key, m_key[:18]))
-    return chosen
+
+    # Pass 2: fill remaining slots with top secondary flagships (e.g. S3 Spec+H, S2 SVD+H).
+    picked_set = set(picked)
+    for m_key in _FLAGSHIP_SECONDARY_ORDER:
+        if len(picked) >= max_n:
+            break
+        if m_key in avail_set and m_key not in picked_set:
+            picked.append(m_key)
+            picked_set.add(m_key)
+
+    if not picked:
+        return [(m_key, m_key[:18]) for m_key in available_methods[:max_n]]
+
+    # Sort canonically by strategy family order S1 -> S2 -> S3 -> S4.
+    picked.sort(key=lambda m: rank_map.get(m, len(rank_map)))
+    return [(m_key, label_map.get(m_key, m_key[:18])) for m_key in picked]
 
 
 def _render_setup1_figure(

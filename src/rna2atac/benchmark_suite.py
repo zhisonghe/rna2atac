@@ -26,7 +26,7 @@ import os
 import time
 import warnings
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 
@@ -410,6 +410,266 @@ class MultiomeBenchmarkResult:
                     stacklevel=2,
                 )
         return out
+
+    @classmethod
+    def load(cls, output_dir: str | Path) -> MultiomeBenchmarkResult:
+        """Reload a previously saved `MultiomeBenchmarkResult` from `output_dir` for report rendering."""
+        return load_benchmark_result(output_dir)
+
+
+def _config_from_saved_dict(raw_cfg: dict[str, Any] | None) -> BenchmarkConfig:
+    """Reconstruct a `BenchmarkConfig` from `metadata.json['config']`, ignoring unknown keys."""
+    if not isinstance(raw_cfg, dict):
+        return BenchmarkConfig()
+    valid_names = {f.name for f in fields(BenchmarkConfig)}
+    tuple_fields = {
+        "setups",
+        "ccre_classes",
+        "open_ccre_chroms",
+        "ablation_k_values",
+        "ablation_weight_methods",
+    }
+    kwargs: dict[str, Any] = {}
+    for k, v in raw_cfg.items():
+        if k not in valid_names:
+            continue
+        if k in tuple_fields and isinstance(v, list):
+            kwargs[k] = tuple(v)
+        else:
+            kwargs[k] = v
+    return BenchmarkConfig(**kwargs)
+
+
+def load_benchmark_result(output_dir: str | Path) -> MultiomeBenchmarkResult:
+    """Load saved CSV tables, embeddings `.npz`, WNN gold standard, and metadata from `output_dir`.
+
+    Enables instant regeneration of `benchmark_report.html` and standalone 220-DPI PNG figures
+    without re-loading `.h5mu`/`.h5ad` inputs or re-running any benchmark calculations.
+    """
+    out = Path(output_dir).expanduser()
+    if not out.is_dir():
+        raise FileNotFoundError(f"Benchmark output directory does not exist: {out}")
+
+    meta_raw: dict[str, Any] = {}
+    meta_path = out / "metadata.json"
+    if meta_path.is_file():
+        meta_raw = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    cfg = _config_from_saved_dict(meta_raw.get("config"))
+    cfg.output_dir = out
+    metadata: dict[str, Any] = dict(meta_raw.get("metadata") or {})
+    metadata.setdefault("dry_run", False)
+
+    def _read_csv_opt(name: str, *, index_col: int | None = None) -> pd.DataFrame | None:
+        path = out / name
+        if not path.is_file():
+            return None
+        df = pd.read_csv(path, index_col=index_col)
+        if index_col == 0 and df.index.name is None:
+            df.index.name = "method"
+        return df
+
+    budget_table = _read_csv_opt("budget_summary.csv")
+    if budget_table is None:
+        budget_table = pd.DataFrame()
+
+    setup1_per_sample = _read_csv_opt("setup1_per_sample.csv")
+    setup1_summary = _read_csv_opt("setup1_summary.csv", index_col=0)
+    if setup1_summary is None and setup1_per_sample is not None and len(setup1_per_sample) > 0:
+        setup1_summary = _aggregate_setup1_tables(setup1_per_sample)
+    setup1_raw_per_sample = _read_csv_opt("setup1_raw_per_sample.csv")
+    setup1_raw_summary = _read_csv_opt("setup1_raw_summary.csv", index_col=0)
+    setup1_wnn_per_sample = _read_csv_opt("setup1_wnn_per_sample.csv")
+    setup1_wnn_summary = _read_csv_opt("setup1_wnn_summary.csv", index_col=0)
+    if (
+        setup1_wnn_summary is None
+        and setup1_wnn_per_sample is not None
+        and len(setup1_wnn_per_sample) > 0
+    ):
+        setup1_wnn_summary = _aggregate_setup1_tables(setup1_wnn_per_sample)
+
+    setup2_summary = _read_csv_opt("setup2_all_independent.csv", index_col=0)
+    setup2_raw_summary = _read_csv_opt("setup2_raw_all_independent.csv", index_col=0)
+    setup2_wnn_summary = _read_csv_opt("setup2_wnn_all_independent.csv", index_col=0)
+    dataset_summary = _read_csv_opt("dataset_summary.csv")
+    ablation_weight = _read_csv_opt("ablation_weight_methods.csv", index_col=0)
+    ablation_denoising = _read_csv_opt("ablation_denoising.csv", index_col=0)
+    ablation_k_sweep = _read_csv_opt("ablation_k_sweep.csv", index_col=0)
+
+    # Reconstruct sample list from metadata.json, setup1_per_sample, or budget_summary.
+    samples: list[str] = [str(s) for s in (meta_raw.get("samples") or [])]
+    if not samples and setup1_per_sample is not None and "sample" in setup1_per_sample.columns:
+        samples = list(dict.fromkeys(setup1_per_sample["sample"].astype(str).tolist()))
+    if not samples and "sample" in budget_table.columns:
+        samples = list(dict.fromkeys(budget_table["sample"].astype(str).tolist()))
+    if not samples:
+        samples = ["sample_0"]
+
+    if (
+        setup1_summary is None
+        and setup2_summary is None
+        and not (out / "open_ccre_overall.csv").is_file()
+    ):
+        raise FileNotFoundError(
+            f"No benchmark summary tables (setup1_summary.csv, setup2_all_independent.csv, "
+            f"or open_ccre_overall.csv) found in {out}."
+        )
+
+    # Reload embeddings (.npz), observation labels (rna_obs_eval / atac_obs_eval), and Gold Std WNN.
+    setup1_results: dict[str, dict[str, DisjointIntegrationResult]] = {}
+    setup2_results: dict[str, DisjointIntegrationResult] = {}
+    rna_obs_eval: pd.DataFrame | None = None
+    atac_obs_eval: pd.DataFrame | None = None
+    gold_standard_wnn: PairedWNNGoldStandard | None = None
+
+    emb_path_s2 = out / "setup2_embeddings.npz"
+    emb_path_s1 = out / "setup1_embeddings.npz"
+    active_emb_path = (
+        emb_path_s2
+        if emb_path_s2.is_file()
+        else (emb_path_s1 if emb_path_s1.is_file() else None)
+    )
+    if active_emb_path is not None:
+        with np.load(active_emb_path, allow_pickle=False) as zf:
+            files_set = set(zf.files)
+            # Determine RNA & ATAC cell names and counts.
+            if "rna_cell_names" in files_set and "atac_cell_names" in files_set:
+                rna_names = [str(x) for x in zf["rna_cell_names"].tolist()]
+                atac_names = [str(x) for x in zf["atac_cell_names"].tolist()]
+            else:
+                first_r_key = next((k for k in zf.files if k.endswith("__rna")), None)
+                first_a_key = next((k for k in zf.files if k.endswith("__atac")), None)
+                n_r_inf = int(zf[first_r_key].shape[0]) if first_r_key else 0
+                n_a_inf = int(zf[first_a_key].shape[0]) if first_a_key else 0
+                rna_names = [f"rna_{i}" for i in range(n_r_inf)]
+                atac_names = [f"atac_{i}" for i in range(n_a_inf)]
+            n_rna = len(rna_names)
+            n_atac = len(atac_names)
+
+            # Reconstruct rna_obs_eval / atac_obs_eval for UMAP coloring.
+            active_ct_key = metadata.get("active_cell_type_key", cfg.cell_type_key)
+            wnn_col_key = metadata.get("wnn_cluster_key")
+            rna_obs_cols: dict[str, Any] = {}
+            atac_obs_cols: dict[str, Any] = {}
+            for key_name, col_key in (
+                ("samples", cfg.sample_key),
+                ("cell_types", active_ct_key),
+                ("wnn_clusters", wnn_col_key),
+            ):
+                rk, ak = f"rna_{key_name}", f"atac_{key_name}"
+                if col_key is not None and rk in files_set and ak in files_set:
+                    rna_obs_cols[str(col_key)] = [str(x) for x in zf[rk].tolist()]
+                    atac_obs_cols[str(col_key)] = [str(x) for x in zf[ak].tolist()]
+            if rna_obs_cols:
+                rna_obs_eval = pd.DataFrame(rna_obs_cols, index=pd.Index(rna_names))
+                atac_obs_eval = pd.DataFrame(atac_obs_cols, index=pd.Index(atac_names))
+
+            # Reconstruct Paired WNN Gold Standard reference if present.
+            if "Gold_Standard_WNN__rna" in files_set and "Gold_Standard_WNN__atac" in files_set:
+                gs_emb_r = np.asarray(zf["Gold_Standard_WNN__rna"], dtype=np.float64)
+                gs_emb_a = np.asarray(zf["Gold_Standard_WNN__atac"], dtype=np.float64)
+                gs_umap = (
+                    np.asarray(zf["Gold_Standard_WNN__umap"], dtype=np.float64)
+                    if "Gold_Standard_WNN__umap" in files_set
+                    else None
+                )
+                gs_metrics_ct: dict[str, float] = {}
+                gs_metrics_wnn: dict[str, float] = {}
+                gs_backend = str(metadata.get("wnn_cluster_backend") or "muon_wnn")
+                gs_df = _read_csv_opt("gold_standard_wnn.csv")
+                if gs_df is not None and "label_space" in gs_df.columns:
+                    for _, grow in gs_df.iterrows():
+                        if "backend" in grow.index and pd.notna(grow["backend"]):
+                            gs_backend = str(grow["backend"])
+                        target_dict = (
+                            gs_metrics_ct
+                            if str(grow["label_space"]) == "provided_cell_type"
+                            else gs_metrics_wnn
+                        )
+                        for col, val in grow.items():
+                            if str(col) in {"label_space", "backend"}:
+                                continue
+                            with contextlib.suppress(TypeError, ValueError):
+                                fv = float(val)
+                                if np.isfinite(fv):
+                                    target_dict[str(col)] = fv
+                gold_standard_wnn = PairedWNNGoldStandard(
+                    emb_rna=gs_emb_r,
+                    emb_atac=gs_emb_a,
+                    umap_coords=gs_umap,
+                    rna_cell_names=rna_names,
+                    atac_cell_names=atac_names,
+                    metrics_cell_type=gs_metrics_ct,
+                    metrics_wnn=gs_metrics_wnn,
+                    backend=gs_backend,
+                )
+
+        if active_emb_path == emb_path_s2 and setup2_summary is not None:
+            reloaded_s2 = _reconstruct_results_from_checkpoint(
+                setup2_summary,
+                emb_path_s2,
+                n_rna=n_rna,
+                n_atac=n_atac,
+                rna_cell_names=rna_names,
+                atac_cell_names=atac_names,
+            )
+            if reloaded_s2 is not None:
+                setup2_results = reloaded_s2
+        elif active_emb_path == emb_path_s1 and setup1_per_sample is not None and len(samples) == 1:
+            s0 = samples[0]
+            s0_df = setup1_per_sample[setup1_per_sample["sample"].astype(str) == s0].set_index(
+                "method"
+            )
+            reloaded_s1 = _reconstruct_results_from_checkpoint(
+                s0_df,
+                emb_path_s1,
+                n_rna=n_rna,
+                n_atac=n_atac,
+                rna_cell_names=rna_names,
+                atac_cell_names=atac_names,
+            )
+            if reloaded_s1 is not None:
+                setup1_results[s0] = reloaded_s1
+
+    # Reload optional open-cCRE recovery tables.
+    open_ccre_recovery: OpenCCRERecoveryResult | None = None
+    open_overall = _read_csv_opt("open_ccre_overall.csv", index_col=0)
+    if open_overall is not None:
+        open_per_ct = _read_csv_opt("open_ccre_per_cell_type.csv", index_col=0)
+        open_cross_ct = _read_csv_opt("open_ccre_cross_ct_auroc.csv", index_col=0)
+        open_ccre_recovery = OpenCCRERecoveryResult(
+            overall_table=open_overall,
+            per_cell_type_table=open_per_ct,
+            ccre_scores_df=pd.DataFrame(),
+            metadata={},
+            cross_ct_auroc_matrix=open_cross_ct,
+        )
+
+    return MultiomeBenchmarkResult(
+        config=cfg,
+        samples=samples,
+        budget_table=budget_table,
+        setup1_per_sample=setup1_per_sample,
+        setup1_summary=setup1_summary,
+        setup1_results=setup1_results,
+        setup1_raw_per_sample=setup1_raw_per_sample,
+        setup1_raw_summary=setup1_raw_summary,
+        setup1_wnn_per_sample=setup1_wnn_per_sample,
+        setup1_wnn_summary=setup1_wnn_summary,
+        setup2_summary=setup2_summary,
+        setup2_results=setup2_results,
+        setup2_raw_summary=setup2_raw_summary,
+        setup2_wnn_summary=setup2_wnn_summary,
+        open_ccre_recovery=open_ccre_recovery,
+        dataset_summary=dataset_summary,
+        gold_standard_wnn=gold_standard_wnn,
+        ablation_weight_methods=ablation_weight,
+        ablation_denoising=ablation_denoising,
+        ablation_k_sweep=ablation_k_sweep,
+        rna_obs_eval=rna_obs_eval,
+        atac_obs_eval=atac_obs_eval,
+        metadata=metadata,
+    )
 
 
 def _resolve_mudata_mod_key(
