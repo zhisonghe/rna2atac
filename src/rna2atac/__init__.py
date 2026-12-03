@@ -48,6 +48,7 @@ from rna2atac.denoise import (
 from rna2atac.disjoint_benchmark import (
     DisjointIntegrationResult,
     DisjointMultiomeSplit,
+    add_scib_minmax_scores,
     evaluate_disjoint_integration,
     run_disjoint_vertical_benchmark,
     split_multiome_disjoint,
@@ -118,6 +119,7 @@ __all__ = [
     "SequoiaATACPredictor",
     "SequoiaAccessibilityProtocol",
     "SequoiaModelBundle",
+    "add_scib_minmax_scores",
     "annotate_ccre_peak_overlaps",
     "annotate_pbmc_cell_types",
     "build_metacells",

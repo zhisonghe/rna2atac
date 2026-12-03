@@ -56,6 +56,7 @@ from rna2atac.disjoint_benchmark import (
     _harmonize_embedding_across_batches,
     _log_progress,
     _redirect_noisy_block_to_log,
+    add_scib_minmax_scores,
     evaluate_disjoint_integration,
     run_disjoint_glue_only,
     run_disjoint_vertical_benchmark,
@@ -474,23 +475,63 @@ def load_benchmark_result(output_dir: str | Path) -> MultiomeBenchmarkResult:
         budget_table = pd.DataFrame()
 
     setup1_per_sample = _read_csv_opt("setup1_per_sample.csv")
+    if setup1_per_sample is not None and len(setup1_per_sample) > 0:
+        setup1_per_sample = add_scib_minmax_scores(setup1_per_sample, group_col="sample")
     setup1_summary = _read_csv_opt("setup1_summary.csv", index_col=0)
-    if setup1_summary is None and setup1_per_sample is not None and len(setup1_per_sample) > 0:
+    if (
+        setup1_per_sample is not None
+        and len(setup1_per_sample) > 0
+        and (
+            setup1_summary is None
+            or (
+                "scib_overall_minmax" in setup1_per_sample.columns
+                and "scib_overall_minmax_mean" not in setup1_summary.columns
+            )
+        )
+    ):
         setup1_summary = _aggregate_setup1_tables(setup1_per_sample)
     setup1_raw_per_sample = _read_csv_opt("setup1_raw_per_sample.csv")
+    if setup1_raw_per_sample is not None and len(setup1_raw_per_sample) > 0:
+        setup1_raw_per_sample = add_scib_minmax_scores(setup1_raw_per_sample, group_col="sample")
     setup1_raw_summary = _read_csv_opt("setup1_raw_summary.csv", index_col=0)
+    if (
+        setup1_raw_per_sample is not None
+        and len(setup1_raw_per_sample) > 0
+        and (
+            setup1_raw_summary is None
+            or (
+                "scib_overall_minmax" in setup1_raw_per_sample.columns
+                and "scib_overall_minmax_mean" not in setup1_raw_summary.columns
+            )
+        )
+    ):
+        setup1_raw_summary = _aggregate_setup1_tables(setup1_raw_per_sample)
     setup1_wnn_per_sample = _read_csv_opt("setup1_wnn_per_sample.csv")
+    if setup1_wnn_per_sample is not None and len(setup1_wnn_per_sample) > 0:
+        setup1_wnn_per_sample = add_scib_minmax_scores(setup1_wnn_per_sample, group_col="sample")
     setup1_wnn_summary = _read_csv_opt("setup1_wnn_summary.csv", index_col=0)
     if (
-        setup1_wnn_summary is None
-        and setup1_wnn_per_sample is not None
+        setup1_wnn_per_sample is not None
         and len(setup1_wnn_per_sample) > 0
+        and (
+            setup1_wnn_summary is None
+            or (
+                "scib_overall_minmax" in setup1_wnn_per_sample.columns
+                and "scib_overall_minmax_mean" not in setup1_wnn_summary.columns
+            )
+        )
     ):
         setup1_wnn_summary = _aggregate_setup1_tables(setup1_wnn_per_sample)
 
     setup2_summary = _read_csv_opt("setup2_all_independent.csv", index_col=0)
+    if setup2_summary is not None and len(setup2_summary) > 0:
+        setup2_summary = add_scib_minmax_scores(setup2_summary)
     setup2_raw_summary = _read_csv_opt("setup2_raw_all_independent.csv", index_col=0)
+    if setup2_raw_summary is not None and len(setup2_raw_summary) > 0:
+        setup2_raw_summary = add_scib_minmax_scores(setup2_raw_summary)
     setup2_wnn_summary = _read_csv_opt("setup2_wnn_all_independent.csv", index_col=0)
+    if setup2_wnn_summary is not None and len(setup2_wnn_summary) > 0:
+        setup2_wnn_summary = add_scib_minmax_scores(setup2_wnn_summary)
     dataset_summary = _read_csv_opt("dataset_summary.csv")
     ablation_weight = _read_csv_opt("ablation_weight_methods.csv", index_col=0)
     ablation_denoising = _read_csv_opt("ablation_denoising.csv", index_col=0)
@@ -2464,7 +2505,7 @@ def _rescore_results_with_labels(
             if wf_key in res.metrics:
                 merged_metrics[wf_key] = res.metrics[wf_key]
         rows.append({"method": method_name, "strategy": res.strategy_group, **merged_metrics})
-    return pd.DataFrame(rows).set_index("method")
+    return add_scib_minmax_scores(pd.DataFrame(rows).set_index("method"))
 
 
 def _expected_required_methods(
@@ -3437,12 +3478,17 @@ def _run_multiome_benchmark_body(
                     ckpt_dir / "setup1_per_sample.csv", index=False
                 )
 
-        setup1_per_sample = pd.concat(s1_rows, ignore_index=True)
+        setup1_per_sample = add_scib_minmax_scores(
+            pd.concat(s1_rows, ignore_index=True, sort=False), group_col="sample"
+        )
         setup1_summary = _aggregate_setup1_tables(setup1_per_sample)
         if s1_raw_rows:
-            setup1_raw_per_sample = pd.concat(s1_raw_rows, ignore_index=True)
+            setup1_raw_per_sample = add_scib_minmax_scores(
+                pd.concat(s1_raw_rows, ignore_index=True, sort=False), group_col="sample"
+            )
             setup1_raw_summary = _aggregate_setup1_tables(setup1_raw_per_sample)
         if ckpt_dir is not None:
+            setup1_per_sample.to_csv(ckpt_dir / "setup1_per_sample.csv", index=False)
             setup1_summary.to_csv(ckpt_dir / "setup1_summary.csv")
             if setup1_raw_per_sample is not None:
                 setup1_raw_per_sample.to_csv(ckpt_dir / "setup1_raw_per_sample.csv", index=False)
@@ -3482,6 +3528,7 @@ def _run_multiome_benchmark_body(
 
         if resumed_s2_loaded is not None and ckpt_dir is not None:
             setup2_summary, setup2_results = resumed_s2_loaded
+            setup2_summary = add_scib_minmax_scores(setup2_summary)
             resumed_s2 = True
             _log_progress(
                 f"[Setup 2] Resumed {len(setup2_results)} method(s) from "
@@ -3530,6 +3577,7 @@ def _run_multiome_benchmark_body(
             )
             setup2_summary = pd.concat([base_s2_df, df_glue_s2], sort=False)
             setup2_summary.index.name = "method"
+            setup2_summary = add_scib_minmax_scores(setup2_summary)
             setup2_results = {**base_s2_res, "S4_GLUE": res_glue_s2}
             resumed_s2 = True
             _log_progress(
@@ -3733,7 +3781,9 @@ def _run_multiome_benchmark_body(
                     s1_wnn_rows.append(df_wnn_out)
 
                 if s1_wnn_rows:
-                    setup1_wnn_per_sample = pd.concat(s1_wnn_rows, ignore_index=True)
+                    setup1_wnn_per_sample = add_scib_minmax_scores(
+                        pd.concat(s1_wnn_rows, ignore_index=True, sort=False), group_col="sample"
+                    )
                     setup1_wnn_summary = _aggregate_setup1_tables(setup1_wnn_per_sample)
 
             if run_setup2 and setup2_results:

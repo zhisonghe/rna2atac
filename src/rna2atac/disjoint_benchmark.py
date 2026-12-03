@@ -574,6 +574,112 @@ def _build_ground_truth_eval_spaces(
     return gt_rna_a, gt_rna_b, gt_atac_a, gt_atac_b
 
 
+def _minmax_scale_array(values: Float64Array) -> Float64Array:
+    """Min-max scale a 1D metric vector across methods into `[0, 1]` (scIB convention).
+
+    Preserves NaN entries. When fewer than two finite values exist or all methods tie
+    (`max - min <= 1e-12`), retains values clipped to `[0, 1]` rather than collapsing ties
+    to zero.
+    """
+    arr = np.asarray(values, dtype=np.float64).copy()
+    finite = np.isfinite(arr)
+    if int(finite.sum()) < 2:
+        arr[finite] = np.clip(arr[finite], 0.0, 1.0)
+        return arr
+    vmin = float(np.min(arr[finite]))
+    vmax = float(np.max(arr[finite]))
+    if vmax - vmin <= 1e-12:
+        arr[finite] = np.clip(arr[finite], 0.0, 1.0)
+        return arr
+    arr[finite] = (arr[finite] - vmin) / (vmax - vmin)
+    return arr
+
+
+def _apply_scib_minmax_single_table(df: pd.DataFrame) -> pd.DataFrame:
+    """Compute scIB-style cross-method min-max normalized Bio, Mixing, and Overall scores."""
+    out = df.copy()
+    if len(out) == 0:
+        return out
+
+    def _num_col(col: str) -> Float64Array | None:
+        if col not in out.columns:
+            return None
+        arr = pd.to_numeric(out[col], errors="coerce").to_numpy(dtype=np.float64)
+        return arr if np.any(np.isfinite(arr)) else None
+
+    bio_scaled: list[Float64Array] = []
+    acc_r2a = _num_col("lt_acc_rna2atac")
+    acc_a2r = _num_col("lt_acc_atac2rna")
+    if acc_r2a is not None and acc_a2r is not None:
+        bio_scaled.append(_minmax_scale_array(0.5 * (acc_r2a + acc_a2r)))
+    f1_r2a = _num_col("lt_f1_rna2atac")
+    f1_a2r = _num_col("lt_f1_atac2rna")
+    if f1_r2a is not None and f1_a2r is not None:
+        bio_scaled.append(_minmax_scale_array(0.5 * (f1_r2a + f1_a2r)))
+    for col in ("asw_cell_type", "clisi_norm", "leiden_nmi"):
+        arr = _num_col(col)
+        if arr is not None:
+            bio_scaled.append(_minmax_scale_array(arr))
+
+    mix_scaled: list[Float64Array] = []
+    for col in ("ilisi_norm", "asw_modality"):
+        arr = _num_col(col)
+        if arr is not None:
+            mix_scaled.append(_minmax_scale_array(arr))
+
+    batch_mix_scaled: list[Float64Array] = []
+    for col in ("ilisi_batch_norm", "asw_batch"):
+        arr = _num_col(col)
+        if arr is not None:
+            batch_mix_scaled.append(_minmax_scale_array(arr))
+
+    def _row_nanmean(parts: list[Float64Array]) -> Float64Array:
+        stacked = np.vstack(parts)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            return np.asarray(np.nanmean(stacked, axis=0), dtype=np.float64)
+
+    if bio_scaled and mix_scaled:
+        bio_mm = _row_nanmean(bio_scaled)
+        mix_mm = _row_nanmean(mix_scaled)
+        out["bio_score_minmax"] = bio_mm
+        out["mixing_score_minmax"] = mix_mm
+        out["scib_overall_minmax"] = 0.6 * bio_mm + 0.4 * mix_mm
+        if batch_mix_scaled:
+            bmix_mm = _row_nanmean(batch_mix_scaled)
+            out["batch_mixing_score_minmax"] = bmix_mm
+            out["scib_overall_batch_minmax"] = 0.6 * bio_mm + 0.4 * bmix_mm
+    elif batch_mix_scaled:
+        out["batch_mixing_score_minmax"] = _row_nanmean(batch_mix_scaled)
+
+    return out
+
+
+def add_scib_minmax_scores(
+    summary_df: pd.DataFrame,
+    *,
+    group_col: str | None = None,
+) -> pd.DataFrame:
+    """Add scIB-style cross-method min-max normalized summary columns alongside raw scores.
+
+    Computes per-metric min-max normalization across benchmarked methods (within each sample
+    when `group_col` is provided, e.g. `group_col="sample"` for Setup 1) and aggregates:
+      - `bio_score_minmax`: mean of min-max scaled Bio metrics (Acc, F1, ASW_CT, cLISI, NMI)
+      - `mixing_score_minmax`: mean of min-max scaled Modality Mixing metrics (iLISI, ASW_Mod)
+      - `scib_overall_minmax`: `0.6 * bio_score_minmax + 0.4 * mixing_score_minmax`
+      - `batch_mixing_score_minmax` & `scib_overall_batch_minmax` (when 2S-batch metrics exist)
+    """
+    if len(summary_df) == 0:
+        return summary_df.copy()
+    if group_col is not None and group_col in summary_df.columns:
+        parts: list[pd.DataFrame] = []
+        for _, grp in summary_df.groupby(group_col, sort=False, observed=True):
+            parts.append(_apply_scib_minmax_single_table(grp))
+        merged = pd.concat(parts, axis=0)
+        return merged.loc[summary_df.index]
+    return _apply_scib_minmax_single_table(summary_df)
+
+
 def evaluate_disjoint_integration(
     emb_rna: Float64Array,
     emb_atac: Float64Array,
@@ -1775,7 +1881,7 @@ def run_disjoint_vertical_benchmark(
         {"method": name, "strategy": res.strategy_group, **res.metrics}
         for name, res in results.items()
     ]
-    summary_df = pd.DataFrame(summary_rows).set_index("method")
+    summary_df = add_scib_minmax_scores(pd.DataFrame(summary_rows).set_index("method"))
     return summary_df, results
 
 

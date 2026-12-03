@@ -1647,9 +1647,20 @@ def test_strategy_balanced_umap_flagships_and_report_only_regeneration(tmp_path:
     reloaded = rna2atac.load_benchmark_result(out_dir)
     assert reloaded.setup1_summary is not None
     assert reloaded.setup2_summary is not None
+    assert "scib_overall_minmax_mean" in reloaded.setup1_summary.columns
+    assert "scib_overall_minmax" in reloaded.setup2_summary.columns
     assert len(reloaded.setup2_results) == len(reloaded.setup2_summary)
     assert reloaded.rna_obs_eval is not None and "cell_type" in reloaded.rna_obs_eval.columns
     assert "sample" in reloaded.rna_obs_eval.columns
+
+    # Simulate legacy CSVs without *_minmax columns -> load_benchmark_result computes them on the fly!
+    s2_legacy = pd.read_csv(out_dir / "setup2_all_independent.csv", index_col=0)
+    s2_legacy.drop(columns=[c for c in s2_legacy.columns if "minmax" in c]).to_csv(
+        out_dir / "setup2_all_independent.csv"
+    )
+    reloaded_legacy = rna2atac.load_benchmark_result(out_dir)
+    assert reloaded_legacy.setup2_summary is not None
+    assert "scib_overall_minmax" in reloaded_legacy.setup2_summary.columns
 
     # Test `rna2atac report --output-dir ...`
     parser = build_parser()
@@ -1662,7 +1673,8 @@ def test_strategy_balanced_umap_flagships_and_report_only_regeneration(tmp_path:
     html_text = html_path.read_text(encoding="utf-8")
     assert "Regen Test" in html_text
     assert "Setup 1" in html_text and "Setup 2" in html_text
-    assert (out_dir / "figures").is_dir()
+    assert "scIB Min-Max Ranking" in html_text
+    assert (out_dir / "figures" / "fig_scib_minmax_ranking.png").is_file()
 
     # Test `rna2atac benchmark --report-only --output-dir ...` (without needing --h5mu!).
     custom_html = tmp_path / "custom_only.html"

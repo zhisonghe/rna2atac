@@ -366,6 +366,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
                 "mixing_score_mean",
                 "scib_overall_mean",
                 "scib_overall_std",
+                "scib_overall_minmax_mean",
             ]
             if c in report.setup1_summary.columns
         ]
@@ -389,6 +390,8 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
                 "batch_mixing_score",
                 "scib_overall",
                 "scib_overall_batch",
+                "scib_overall_minmax",
+                "scib_overall_batch_minmax",
             ]
             if c in report.setup2_summary.columns
         ]
@@ -436,6 +439,8 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
                 "mixing_score",
                 "scib_overall",
                 "scib_overall_batch",
+                "scib_overall_minmax",
+                "scib_overall_batch_minmax",
             ]
             if c in report.setup2_wnn_summary.columns
         ]

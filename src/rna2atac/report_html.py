@@ -755,6 +755,119 @@ def _render_wnn_pareto_figure(
     return _fig_to_data_uri(fig, save_path=save_path)
 
 
+def _render_scib_minmax_figure(
+    mpl_tools: tuple[Any, Any, Any, Any],
+    setup1_summary: pd.DataFrame | None,
+    setup2_summary: pd.DataFrame | None,
+    *,
+    save_path: Path | None = None,
+) -> str | None:
+    """Render scIB min-max normalized ranking chart (`0.6*Bio_MM + 0.4*Mix_MM`) with raw refs."""
+    _, figure_cls, canvas_cls, _ = mpl_tools
+
+    panels: list[tuple[str, pd.DataFrame, str, str, str, str]] = []
+    if (
+        setup1_summary is not None
+        and "scib_overall_minmax_mean" in setup1_summary.columns
+        and "bio_score_minmax_mean" in setup1_summary.columns
+        and "mixing_score_minmax_mean" in setup1_summary.columns
+    ):
+        panels.append(
+            (
+                "Setup 1 (Per-Sample Mean) — scIB Min-Max Ranking",
+                setup1_summary,
+                "bio_score_minmax_mean",
+                "mixing_score_minmax_mean",
+                "scib_overall_minmax_mean",
+                "scib_overall_mean",
+            )
+        )
+    if setup2_summary is not None:
+        if (
+            "scib_overall_batch_minmax" in setup2_summary.columns
+            and "bio_score_minmax" in setup2_summary.columns
+            and "batch_mixing_score_minmax" in setup2_summary.columns
+        ):
+            panels.append(
+                (
+                    "Setup 2 (2S Independent Batches) — scIB Min-Max Ranking",
+                    setup2_summary,
+                    "bio_score_minmax",
+                    "batch_mixing_score_minmax",
+                    "scib_overall_batch_minmax",
+                    "scib_overall_batch",
+                )
+            )
+        elif (
+            "scib_overall_minmax" in setup2_summary.columns
+            and "bio_score_minmax" in setup2_summary.columns
+            and "mixing_score_minmax" in setup2_summary.columns
+        ):
+            panels.append(
+                (
+                    "Setup 2 (Modality) — scIB Min-Max Ranking",
+                    setup2_summary,
+                    "bio_score_minmax",
+                    "mixing_score_minmax",
+                    "scib_overall_minmax",
+                    "scib_overall",
+                )
+            )
+
+    if not panels:
+        return None
+
+    n_panels = len(panels)
+    max_rows = max(len(p[1]) for p in panels)
+    fig_h = max(4.2, 0.34 * max_rows + 1.4)
+    fig = figure_cls(figsize=(6.8 * n_panels, fig_h), constrained_layout=True)
+    canvas_cls(fig)
+    axes = [fig.add_subplot(1, n_panels, idx + 1) for idx in range(n_panels)]
+
+    for ax, (panel_title, df_src, bio_col, mix_col, tot_col, raw_col) in zip(
+        axes, panels, strict=True
+    ):
+        valid_df = df_src.dropna(subset=[tot_col]).sort_values(tot_col, ascending=True)
+        if len(valid_df) == 0:
+            ax.set_axis_off()
+            continue
+        y_pos = np.arange(len(valid_df))
+        bio_part = 0.6 * pd.to_numeric(valid_df[bio_col], errors="coerce").to_numpy(dtype=float)
+        mix_part = 0.4 * pd.to_numeric(valid_df[mix_col], errors="coerce").to_numpy(dtype=float)
+        tot_vals = pd.to_numeric(valid_df[tot_col], errors="coerce").to_numpy(dtype=float)
+        raw_vals = (
+            pd.to_numeric(valid_df[raw_col], errors="coerce").to_numpy(dtype=float)
+            if raw_col in valid_df.columns
+            else np.full(len(valid_df), np.nan)
+        )
+
+        ax.barh(y_pos, bio_part, color="#059669", alpha=0.88, height=0.68, label="0.6 × Bio (MM)")
+        ax.barh(
+            y_pos,
+            mix_part,
+            left=bio_part,
+            color="#d97706",
+            alpha=0.88,
+            height=0.68,
+            label="0.4 × Mix (MM)",
+        )
+        for yi, tv, rv in zip(y_pos, tot_vals, raw_vals, strict=True):
+            lbl = f" {tv:.3f} (raw {rv:.3f})" if np.isfinite(rv) else f" {tv:.3f}"
+            ax.text(float(tv), float(yi), lbl, va="center", ha="left", fontsize=7.6, color="#0f172a")
+
+        ax.set_yticks(y_pos)
+        ax.set_yticklabels([str(m) for m in valid_df.index], fontsize=8.0)
+        ax.set_xlim(0.0, max(1.26, float(np.nanmax(tot_vals)) + 0.30))
+        ax.set_xlabel("scIB Min-Max Overall Score (0.6·Bio_MM + 0.4·Mix_MM) ↑")
+        ax.set_title(panel_title, fontsize=10.5)
+        ax.grid(axis="x", linestyle=":", alpha=0.45)
+        ax.legend(
+            loc="lower right", frameon=True, facecolor="white", edgecolor="#e2e8f0", fontsize=7.6
+        )
+
+    return _fig_to_data_uri(fig, save_path=save_path)
+
+
 def _render_umap_grid(
     mpl_tools: tuple[Any, Any, Any, Any],
     results_dict: dict[str, DisjointIntegrationResult],
@@ -1662,6 +1775,7 @@ def generate_benchmark_html_report(
     fig_ds_uri: str | None = None
     fig_s1_uri: str | None = None
     fig_s2_uri: str | None = None
+    fig_mm_uri: str | None = None
     fig_wnn_uri: str | None = None
     fig_umap_uri: str | None = None
     fig_open_uri: str | None = None
@@ -1725,6 +1839,23 @@ def generate_benchmark_html_report(
                 except Exception as exc:
                     warnings.warn(
                         f"Skipping Setup 2 figure due to plotting error ({type(exc).__name__}: {exc}).",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+            if report.setup1_summary is not None or report.setup2_summary is not None:
+                try:
+                    t_mm = _target_png("fig_scib_minmax_ranking.png")
+                    mm_uri = _render_scib_minmax_figure(
+                        mpl_tools,
+                        report.setup1_summary,
+                        report.setup2_summary,
+                        save_path=t_mm,
+                    )
+                    if mm_uri is not None:
+                        fig_mm_uri = _record_fig("scib_minmax_ranking", mm_uri, t_mm)
+                except Exception as exc:
+                    warnings.warn(
+                        f"Skipping scIB min-max ranking figure due to plotting error ({type(exc).__name__}: {exc}).",
                         UserWarning,
                         stacklevel=2,
                     )
@@ -2032,8 +2163,11 @@ def generate_benchmark_html_report(
             ("asw_modality_mean", "ASW_Mod", 3, False),
             ("bio_score_mean", "Bio", 3, False),
             ("mixing_score_mean", "Mix", 3, False),
-            ("scib_overall_mean", "scIB Mean ↑", 4, False),
+            ("scib_overall_mean", "scIB Raw ↑", 4, False),
             ("scib_overall_std", "scIB SD", 4, False),
+            ("bio_score_minmax_mean", "Bio (MM)", 3, False),
+            ("mixing_score_minmax_mean", "Mix (MM)", 3, False),
+            ("scib_overall_minmax_mean", "scIB (MM) ↑", 4, False),
         ]
         s1_table = _df_to_html_table(s1_df, columns=s1_cols, highlight_index=best_s1_name)
         s1_fig_html = (
@@ -2055,7 +2189,8 @@ def generate_benchmark_html_report(
                 ("ilisi_norm", "iLISI", 3, False),
                 ("bio_score", "Bio", 3, False),
                 ("mixing_score", "Mix", 3, False),
-                ("scib_overall", "scIB", 4, False),
+                ("scib_overall", "scIB Raw", 4, False),
+                ("scib_overall_minmax", "scIB (MM)", 4, False),
             ]
             ps_html = _df_to_html_table(
                 report.setup1_per_sample.set_index("method"),
@@ -2107,6 +2242,10 @@ def generate_benchmark_html_report(
             ("batch_mixing_score", "Mix_2S", 3, False),
             ("scib_overall", "scIB_Mod ↑", 4, False),
             ("scib_overall_batch", "scIB_2S ↑", 4, False),
+            ("bio_score_minmax", "Bio (MM)", 3, False),
+            ("batch_mixing_score_minmax", "Mix_2S (MM)", 3, False),
+            ("scib_overall_minmax", "scIB_Mod (MM) ↑", 4, False),
+            ("scib_overall_batch_minmax", "scIB_2S (MM) ↑", 4, False),
         ]
         s2_table = _df_to_html_table(s2_df, columns=s2_cols, highlight_index=best_s2_name)
         s2_fig_html = (
@@ -2120,10 +2259,28 @@ def generate_benchmark_html_report(
 <section class="card" id="sec-setup2">
   <h2 class="section-title"><span class="sec-num">3</span>Setup 2 — All RNA &amp; ATAC Samples as {2 * n_samples} Independent Batches</h2>
   <p class="section-lead">
-    All {n_samples} RNA halves and {n_samples} ATAC halves are treated as {2 * n_samples} independent batches (per-sample ATAC denoising, {2 * n_samples}-batch Harmony, and batch-aware GLUE).
+    All {n_samples} RNA halves and {n_samples} ATAC halves are treated as {2 * n_samples} independent batches (per-sample ATAC denoising, {2 * n_samples}-batch Harmony, and batch-aware GLUE). Both raw intrinsic [0, 1] and scIB-style cross-method min-max normalized (<code>MM</code>) summaries are reported.
   </p>
   {s2_table}
   {s2_fig_html}
+</section>
+"""
+        )
+
+    # scIB Min-Max Normalized Ranking Section
+    if fig_mm_uri is not None:
+        toc_links.append('<a href="#sec-scib-minmax">scIB Min-Max Ranking</a>')
+        sections_html.append(
+            f"""
+<section class="card" id="sec-scib-minmax">
+  <h2 class="section-title"><span class="sec-num">M</span>scIB Min-Max Normalized Ranking (Luecken et al. Convention)</h2>
+  <p class="section-lead">
+    Following standard <code>scib-metrics</code> practice, each component metric (Bio: bidirectional Acc, Macro-F1, ASW_CT, cLISI, NMI; Mixing: iLISI, ASW_Mod/Batch) is min-max scaled to [0, 1] across the benchmarked methods (within each sample for Setup 1, then averaged across samples) before applying <code>0.6 × Bio (MM) + 0.4 × Mix (MM)</code>. Raw intrinsic [0, 1] scIB scores are shown in parentheses for reference.
+  </p>
+  <figure class="chart">
+    <img src="{fig_mm_uri}" alt="scIB min-max normalized ranking across benchmarked methods" />
+    <figcaption><strong>scIB Min-Max Normalized Overall Ranking.</strong> Equalizes dynamic range across metrics; excludes the paired multiome WNN reference from min/max bounds.</figcaption>
+  </figure>
 </section>
 """
         )
@@ -2155,6 +2312,7 @@ def generate_benchmark_html_report(
                 ("bio_score_mean", "Bio", 3, False),
                 ("mixing_score_mean", "Mix", 3, False),
                 ("scib_overall_mean", "scIB (WNN) ↑", 4, False),
+                ("scib_overall_minmax_mean", "scIB (WNN MM) ↑", 4, False),
             ]
             w1_html = _df_to_html_table(w1_df, columns=w1_cols, highlight_index=best_w1)
             wnn_blocks.append(
@@ -2183,6 +2341,8 @@ def generate_benchmark_html_report(
                 ("mixing_score", "Mix", 3, False),
                 ("scib_overall", "scIB_Mod (WNN) ↑", 4, False),
                 ("scib_overall_batch", "scIB_2S (WNN) ↑", 4, False),
+                ("scib_overall_minmax", "scIB_Mod (MM) ↑", 4, False),
+                ("scib_overall_batch_minmax", "scIB_2S (MM) ↑", 4, False),
             ]
             w2_html = _df_to_html_table(w2_df, columns=w2_cols, highlight_index=best_w2)
             wnn_blocks.append(

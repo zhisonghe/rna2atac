@@ -278,3 +278,86 @@ def test_matrix_free_cca_precomputed_lisi_and_blas_guard(monkeypatch: pytest.Mon
     assert os.environ["OPENBLAS_NUM_THREADS"] == str(cap)
     assert os.environ["OMP_NUM_THREADS"] == "4"
 
+
+def test_add_scib_minmax_scores_single_and_per_sample() -> None:
+    """Verify scIB min-max normalization matches Luecken et al. (0.6 Bio + 0.4 Mix) per table & per sample."""
+    import pandas as pd
+
+    df = pd.DataFrame(
+        [
+            {
+                "method": "M_bio",
+                "strategy": "2_ATACSpace",
+                "lt_acc_rna2atac": 0.90,
+                "lt_acc_atac2rna": 0.90,
+                "lt_f1_rna2atac": 0.85,
+                "lt_f1_atac2rna": 0.85,
+                "asw_cell_type": 0.80,
+                "clisi_norm": 0.98,
+                "leiden_nmi": 0.80,
+                "ilisi_norm": 0.10,
+                "asw_modality": 0.60,
+                "ilisi_batch_norm": 0.05,
+                "asw_batch": 0.55,
+            },
+            {
+                "method": "M_mix",
+                "strategy": "4_Other",
+                "lt_acc_rna2atac": 0.70,
+                "lt_acc_atac2rna": 0.70,
+                "lt_f1_rna2atac": 0.65,
+                "lt_f1_atac2rna": 0.65,
+                "asw_cell_type": 0.60,
+                "clisi_norm": 0.90,
+                "leiden_nmi": 0.60,
+                "ilisi_norm": 0.50,
+                "asw_modality": 0.90,
+                "ilisi_batch_norm": 0.45,
+                "asw_batch": 0.85,
+            },
+            {
+                "method": "M_hyb",
+                "strategy": "3_Hybrid",
+                "lt_acc_rna2atac": 0.85,
+                "lt_acc_atac2rna": 0.85,
+                "lt_f1_rna2atac": 0.80,
+                "lt_f1_atac2rna": 0.80,
+                "asw_cell_type": 0.75,
+                "clisi_norm": 0.96,
+                "leiden_nmi": 0.75,
+                "ilisi_norm": 0.40,
+                "asw_modality": 0.825,
+                "ilisi_batch_norm": 0.35,
+                "asw_batch": 0.775,
+            },
+        ]
+    ).set_index("method")
+
+    out = rna2atac.add_scib_minmax_scores(df)
+    # M_bio leads every Bio metric (bio_mm=1.0) and trails every Mix metric (mix_mm=0.0) -> 0.6.
+    assert np.isclose(out.loc["M_bio", "bio_score_minmax"], 1.0)
+    assert np.isclose(out.loc["M_bio", "mixing_score_minmax"], 0.0)
+    assert np.isclose(out.loc["M_bio", "scib_overall_minmax"], 0.6)
+    assert np.isclose(out.loc["M_bio", "scib_overall_batch_minmax"], 0.6)
+    # M_mix trails every Bio metric (0.0) and leads every Mix metric (1.0) -> 0.4.
+    assert np.isclose(out.loc["M_mix", "bio_score_minmax"], 0.0)
+    assert np.isclose(out.loc["M_mix", "mixing_score_minmax"], 1.0)
+    assert np.isclose(out.loc["M_mix", "scib_overall_minmax"], 0.4)
+    # M_hyb is at 0.75 across every Bio & Mix metric -> 0.6*0.75 + 0.4*0.75 = 0.75.
+    assert np.isclose(out.loc["M_hyb", "bio_score_minmax"], 0.75)
+    assert np.isclose(out.loc["M_hyb", "mixing_score_minmax"], 0.75)
+    assert np.isclose(out.loc["M_hyb", "scib_overall_minmax"], 0.75)
+    assert np.isclose(out.loc["M_hyb", "scib_overall_batch_minmax"], 0.75)
+
+    # Per-sample grouping scales strictly within each sample.
+    s1 = df.reset_index().assign(sample="S1")
+    s2 = df.reset_index().assign(sample="S2")
+    s2["ilisi_norm"] = s2["ilisi_norm"] * 0.5
+    per_sample = pd.concat([s1, s2], ignore_index=True)
+    ps_mm = rna2atac.add_scib_minmax_scores(per_sample, group_col="sample")
+    assert np.allclose(
+        ps_mm[ps_mm["sample"] == "S1"]["scib_overall_minmax"].to_numpy(),
+        ps_mm[ps_mm["sample"] == "S2"]["scib_overall_minmax"].to_numpy(),
+    )
+
+
